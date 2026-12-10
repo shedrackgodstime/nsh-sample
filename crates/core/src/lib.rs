@@ -15,7 +15,7 @@
 //! both and adopts `queries` via `QueryManager::new_with_source` —
 //! see `queries` module docs and `tests/foreign.rs`.
 
-pub mod composition;
+pub mod app;
 pub mod error;
 pub mod ports;
 pub mod queries;
@@ -24,7 +24,6 @@ mod runtime;
 mod services;
 
 pub use error::{AppError, AppResult, RepoError};
-pub use composition::{compose, ComposedApp};
 pub use ports::{Connectivity, PushNotification, PushRegistrar};
 pub use repository::{DataKey, Repository};
 

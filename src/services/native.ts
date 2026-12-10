@@ -13,10 +13,5 @@ export type {
   StatusValue,
 } from "nsh-sample-native";
 
-/**
- * The one composed native app instance. Its core was loaded
- * store-first at construction; every section snapshot and write
- * goes through it. (Hot reload recreates it — durable state lives
- * in the core's store, not in this handle.)
- */
+/** The one Rust application instance exposed to the TSX layer. */
 export const nativeApp = new NativeApp();

@@ -1,36 +1,31 @@
-//! Thin NSH adapter over the pure `sample-core` — composition and
-//! registry only. Everything else lives in focused modules:
+//! NSH host adapter over the Rust-owned `sample-core` application API.
+//! Everything here translates between NSH and the application API:
 //!
-//! - `snapshots` — JsObject snapshot types + core→TS conversion
-//! - `operations` — the TSX-facing surface (subscriptions + calls)
-//! - `platform/` — NSH capability implementations behind core-owned
-//!   ports (connectivity, push, …), one file per capability;
-//!   generic plumbing only, no app-section knowledge
-//! - `demo` — sample-only payload fixtures (deleted with real
-//!   transports in a real app)
+//! - `snapshots` — JsObject snapshot types + app→TS conversion
+//! - `operations` — the TSX-facing binding surface
+//! - `platform/` — NSH implementations of application capabilities
+//! - `host` — application creation plus NSH capability installation
 //!
-//! This crate owns no application state and no policy: it holds the
-//! composed `ComposedApp` (built by core's `compose()`), forwards
-//! its snapshots, and implements the ports core defines. It never
-//! names a concrete store — composition lives in core. Replacing
-//! NSH means replacing this crate; `crates/` does not change.
+//! It owns no use-case orchestration or application policy. Replacing
+//! NSH means replacing this adapter; the Rust application remains.
 
-mod composition;
-mod demo;
+mod host;
 mod operations;
 pub mod platform;
 mod snapshots;
 
 use nsh_core::prelude::*;
-use sample_core::ComposedApp;
-use std::sync::atomic::AtomicBool;
+use sample_core::app::demo::DemoApplication;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-/// The composed application core, as TSX sees it. Methods live in
+pub(crate) type Application = DemoApplication;
+
+/// The application facade, as TSX sees it. Methods live in
 /// `operations.rs`; capability wiring lives in `platform/`.
 #[class]
 pub struct NativeApp {
-    pub(crate) core: Arc<ComposedApp>,
+    pub(crate) app: Arc<Application>,
     pub(crate) connectivity_started: Arc<AtomicBool>,
 }
 

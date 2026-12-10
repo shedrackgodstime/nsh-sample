@@ -3,9 +3,10 @@
 //! this module only converts and forwards — field by field, no
 //! variant enumeration, no strings, no policy.
 
+use crate::Application;
 use nsh_core::platform::Network;
 use nsh_core::prelude::*;
-use sample_core::{ComposedApp, Connectivity};
+use sample_core::app::Connectivity;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,14 +23,11 @@ pub(crate) fn core_connectivity(network: Network) -> Connectivity {
 /// route changes and pushes the fact into core. Started once, on
 /// first connectivity subscription (the effect needs a reactive
 /// context, which a TS subscription call provides).
-pub(crate) fn start_reporting(
-    core: Arc<ComposedApp>,
-    started: &AtomicBool,
-) {
+pub(crate) fn start_reporting(app: Arc<Application>, started: &AtomicBool) {
     if started.swap(true, Ordering::SeqCst) {
         return;
     }
     effect(move || {
-        core.set_connectivity(core_connectivity(network()));
+        app.set_connectivity(core_connectivity(network()));
     });
 }

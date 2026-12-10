@@ -1,7 +1,6 @@
 [workspace]
-# Pure-core proof only. ext/nsh-sample-native has its own [workspace] in its
-# manifest and is deliberately NOT a member here: this workspace must build
-# and test with plain cargo, no NSH toolchain involved.
+# Pure Rust application workspace. The NSH adapter has its own [workspace] and
+# is deliberately NOT a member here, so app tests need no NSH toolchain.
 members = [
   "crates/domain",
   "crates/storage",

@@ -3,8 +3,9 @@
 //! snapshot verbatim, so TS can never see a state core didn't publish.
 
 use nsh_core::prelude::*;
-use sample_core::{Connectivity, QueryState, Status as CoreStatus};
-use sample_domain::{Bookmark, LessonView, Profile};
+use sample_core::app::{
+    Bookmark, Connectivity, LessonView, Profile, QueryState, Status as CoreStatus,
+};
 
 /// Lifecycle status as TS sees it (string union).
 #[derive(Clone, Copy, Debug, PartialEq, PropEnum)]

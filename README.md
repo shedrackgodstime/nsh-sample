@@ -1,21 +1,45 @@
 # nsh-sample
 
-A TSX app extended with Rust. `App.tsx` is the app (split it into modules under `src/` as it grows), and its Rust lives
-in `ext/`: `ext/nsh-sample-native` is an [nshm](https://nsh.dev/docs/nshm) of the app's own, listed in `nsh.json` `"dependencies"` by
-path, whose `#[native_module("nsh-sample-native")]` exports a component (`Badge`), a module (`Format`) and a class
-(`Counter`) that `App.tsx` imports from `nsh-sample-native`.
+A Rust-first sample application hosted by NSH. The Rust crates own the
+application; `ext/nsh-sample-native` adapts its API and host capabilities to
+NSH, while TSX presents the resulting state.
 
 ```text
-App.tsx              the entry
-src/                 the app's TSX modules
-ext/                 the app's Rust: one nshm crate per directory
+crates/
+├── domain/           application data types
+├── storage/          store abstraction and current sample implementation
+└── core/
+    └── src/
+        ├── app/
+        │   ├── mod.rs         public API exports
+        │   ├── application.rs application facade
+        │   ├── composition.rs dependency-injected app builder
+        │   └── demo.rs        explicit sample bootstrap and fake remote
+        ├── queries/
+        └── repository/
+ext/
 └── nsh-sample-native/
-    ├── Cargo.toml
-    └── src/lib.rs
-nsh.json             "dependencies": { "nsh-sample-native": { "path": "ext/nsh-sample-native" } }
+    └── src/
+        ├── host.rs   NSH capability setup
+        └── ...       NSH bindings and host capability adapters
+src/                  TSX presentation and NSH state subscriptions
+App.tsx               the NSH entry
+nsh.json              registers the native adapter
 ```
 
-Add another crate with `cargo new --lib ext/<name>` and `nsh add --path ext/<name>`.
+`sample-core` owns application behavior and exposes `compose_with(store, remote)`.
+Its explicitly named `compose_demo()` is only the sample bootstrap: it selects
+an in-memory store, starter records, and a fake remote. That seed is not
+production data; the in-memory store is the source of truth while the app runs
+and resets on restart. A production host calls `compose_with` with its persistent
+store and real remote. The NSH adapter depends only on the app API and translates
+it to JS and NSH platform capabilities.
+
+`scripts/check-boundaries.sh` enforces the layer boundaries, including a
+single-function, branch-free, 20-line limit for core composition.
+
+The root Cargo workspace contains only pure Rust crates, so their tests do not
+require the NSH toolchain. The NSH extension is an independent nshm crate.
 
 ```sh
 nsh run                      # this machine's backend; --target ios, android, web, macos, linux, windows or gpui
@@ -28,14 +52,10 @@ nsh package --target web     # or ios, android, macos, linux, windows
 TSX edits are hot updates; Rust edits rebuild and restart the app. The first build writes the crate's TypeScript declarations into
 `.nsh/types/nsh-sample-native.d.ts`, doc comments included.
 
-A function or a member runs the way its Rust signature says: one that is not `async` runs inside the TSX call and
-returns its value (`Format.times(2)`, `counter.count`); an `async fn` returns a Promise and runs as a task with NSH's
-services; a module function taking `cx: &mut ModuleCx` reaches the platform in order with the UI and returns a Promise.
-Register more in `ext/nsh-sample-native/src/lib.rs` with `registry.register::<…>()` (components), `registry.module::<…>()` and
-`registry.class::<…>()`.
-
-The `nsh` commands build the app's hosts with the nshm linked in, from the NSH crates its `Cargo.toml` depends on: crates.io's at the version of the
-`nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
+The extension exports `NativeApp` as the TSX bridge to the application facade.
+Its methods delegate operations, and its subscriptions translate Rust query
+snapshots to JS values. NSH-specific reactive effects and platform services stay
+in the adapter; app workflows stay in Rust crates.
 
 ## A title bar of your own
 

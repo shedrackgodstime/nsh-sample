@@ -1155,7 +1155,6 @@ dependencies = [
  "nsh-core",
  "nsh-extra",
  "sample-core",
- "sample-domain",
 ]
 
 [[package]]

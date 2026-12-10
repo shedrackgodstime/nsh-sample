@@ -1,38 +1,47 @@
-//! Push port: NSH's `nsh-extra` push feature behind core's
-//! `PushRegistrar` port. Registration is fire-and-forget into a
+//! NSH's `nsh-extra` implementation of the application's push
+//! registrar port. Registration is fire-and-forget into a
 //! task (the token may arrive later, offline); every platform
-//! event is forwarded into core verbatim as data — this module
+//! event is forwarded into the application as data — this module
 //! decides nothing about what notifications mean.
 
+use crate::Application;
 use nsh_core::prelude::*;
-use sample_core::{ComposedApp, PushNotification, PushRegistrar};
-use std::sync::Arc;
+use sample_core::app::{PushNotification, PushRegistrar};
+use std::sync::{Arc, Weak};
 
 pub struct NshPushRegistrar {
-    core: Arc<ComposedApp>,
+    app: Weak<Application>,
 }
 
 impl PushRegistrar for NshPushRegistrar {
     fn register_push(&self) -> Result<(), String> {
-        let core = self.core.clone();
+        let app = self.app.clone();
         spawn(async move {
             // Failure arrives as a registration-failed event via
             // `start_events` too; register()'s own error is the
-            // same fact — forward it verbatim into core state.
+            // same fact — forward it verbatim into app state.
             match nsh_extra::push::register().await {
-                Ok(token) => core.on_push_token(token.as_str().to_string()),
-                Err(e) => core.on_push_registration_failed(e.to_string()),
+                Ok(token) => {
+                    if let Some(app) = app.upgrade() {
+                        app.on_push_token(token.as_str().to_string());
+                    }
+                }
+                Err(e) => {
+                    if let Some(app) = app.upgrade() {
+                        app.on_push_registration_failed(e.to_string());
+                    }
+                }
             }
         });
         Ok(())
     }
 }
 
-/// The registrar injected into core at composition.
-pub(crate) fn registrar(
-    core: Arc<ComposedApp>,
-) -> Arc<dyn PushRegistrar> {
-    Arc::new(NshPushRegistrar { core })
+/// The registrar injected into the application at host setup.
+pub(crate) fn registrar(app: &Arc<Application>) -> Arc<dyn PushRegistrar> {
+    Arc::new(NshPushRegistrar {
+        app: Arc::downgrade(app),
+    })
 }
 
 fn to_core(n: &nsh_extra::push::RemoteNotification) -> PushNotification {
@@ -43,30 +52,34 @@ fn to_core(n: &nsh_extra::push::RemoteNotification) -> PushNotification {
     }
 }
 
-/// Forward every push event into core for the app's lifetime.
+/// Forward every push event into the application for its lifetime.
 /// (Observer registration is append-only in nsh-extra; starting it
 /// once at composition is the intended lifetime. Background
 /// deliveries complete as no-data: forwarding records the fact,
-/// core does no work yet — a feature handling them would report
+/// the application does no work yet — a feature handling them would report
 /// through the completion explicitly.)
-pub(crate) fn start_events(core: Arc<ComposedApp>) {
+pub(crate) fn start_events(app: &Arc<Application>) {
+    let app = Arc::downgrade(app);
     nsh_extra::push::on_event(move |event| {
+        let Some(app) = app.upgrade() else {
+            return;
+        };
         use nsh_extra::push::PushEvent;
         match event {
             PushEvent::Token(token) => {
-                core.on_push_token(token.as_str().to_string());
+                app.on_push_token(token.as_str().to_string());
             }
             PushEvent::RegistrationFailed(error) => {
-                core.on_push_registration_failed(error.to_string());
+                app.on_push_registration_failed(error.to_string());
             }
             PushEvent::Notification(notification) => {
-                core.on_push_notification(to_core(notification));
+                app.on_push_notification(to_core(notification));
             }
             PushEvent::Background { notification, .. } => {
-                core.on_push_notification(to_core(notification));
+                app.on_push_notification(to_core(notification));
             }
             PushEvent::Press(notification) => {
-                core.on_push_press(to_core(notification));
+                app.on_push_press(to_core(notification));
             }
             _ => {}
         }

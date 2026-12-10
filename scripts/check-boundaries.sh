@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Layer boundaries: crates own the app; ext/ adapts; src/ displays.
-#   crates/  — pure Rust, no NSH knowledge (must build/test without nsh)
-#   ext/     — thin NSH adapter over crates/core AppCore only:
-#              no Repository/Store direct use, no business rules
+#   crates/  — pure Rust application, no NSH knowledge
+#   ext/     — NSH bindings and host capability adapters only
 #   src/     — presentation only: no status branching outside ui/,
 #              no polling, no fetching, no imports beyond nsh +
 #              the ext specifier + relative paths
@@ -23,12 +22,12 @@ if grep -rn "nsh_core::\|nsh_base::\|use nsh_" crates/domain/src crates/storage/
   violation "crates source uses NSH APIs"
 fi
 
-# 2. ext must go through AppCore, never the repository/store directly.
-if grep -rn "sample_core::Repository\|core::repository" ext/nsh-sample-native/src; then
-  violation "ext uses Repository directly (AppCore only)"
+# 2. ext depends on the Rust application facade, never lower-level crates.
+if grep -rn "sample-domain\|sample-storage" ext/nsh-sample-native/Cargo.toml; then
+  violation "ext depends on lower-level app crates instead of sample-core"
 fi
-if grep -rn "\.put_\|\.get_profile()\|\.get_lessons()\|\.get_bookmarks()" ext/nsh-sample-native/src; then
-  violation "ext reads/writes the store directly (via AppCore ops)"
+if grep -rn "sample_domain::\|sample_storage::" ext/nsh-sample-native/src; then
+  violation "ext reaches below the application crate"
 fi
 
 # 3. src pages/services must not branch on snapshot status —
@@ -78,23 +77,38 @@ if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots.rs; then
   violation "snapshot converters invent defaults (copy core fields only)"
 fi
 
-# 9. operations.rs never names a concrete store — composition
-#    (the only place allowed to) lives in lib.rs.
-if grep -rn "sample_storage" ext/nsh-sample-native/src/operations.rs; then
-  violation "operations.rs names a concrete store (composition belongs in lib.rs)"
+# 9. NSH operations delegate workflows to the application facade.
+if grep -nE "begin_.*refresh|commit_.*refresh|fail_.*refresh|crate::demo" ext/nsh-sample-native/src/operations.rs; then
+  violation "operations.rs orchestrates application workflows"
 fi
 
 # 10. platform/ knows no app sections: no domain type names there
 #     (ports/capability types only — how a capability is used is
-#     decided in crates, wired in operations).
+#     decided in crates, wired in host adapters).
 if grep -rn "Lesson\|Profile\|Bookmark" ext/nsh-sample-native/src/platform; then
   violation "platform/ knows app sections (it must stay generic capability plumbing)"
 fi
 
-# 11. Ext never names a concrete store: composition (store choice)
-#     lives in core's compose(); ext only holds ComposedApp.
+# 11. Ext never names a concrete store; application composition owns it.
 if grep -rn "sample_storage" ext/nsh-sample-native/src; then
-  violation "ext names a concrete store (composition lives in core)"
+  violation "ext names a concrete store (composition lives in crates/core)"
+fi
+
+# Core composition is a deliberately small dependency builder:
+#     one function, no branching, and a hard size limit. Feature logic,
+#     demo data, and additional policy belong in their owning modules.
+composition=crates/core/src/app/composition.rs
+composition_lines=$(wc -l < "$composition")
+composition_functions=$(grep -Ec '^[[:space:]]*((pub(\([^)]*\))?)[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+' "$composition" || true)
+compose_with_count=$(grep -Ec '^[[:space:]]*pub[[:space:]]+fn[[:space:]]+compose_with[[:space:]]*<' "$composition" || true)
+if [ "$composition_lines" -gt 20 ] || [ "$composition_functions" != "1" ] || [ "$compose_with_count" != "1" ]; then
+  violation "core composition must stay <=20 lines and define only compose_with"
+fi
+if grep -nE '^[[:space:]]*(if|match|for|while|loop)[[:space:](]' "$composition"; then
+  violation "core composition branches or loops (put policy in its owning module)"
+fi
+if grep -nE 'MemoryStore|DemoRemote|Profile[[:space:]]*\{|Lesson[[:space:]]*\{|Bookmark[[:space:]]*\{' "$composition"; then
+  violation "core composition contains concrete demo data or implementations"
 fi
 
 # 11. Pages never import the ext specifier directly — services/
@@ -110,7 +124,7 @@ if grep -rnE '"(Online|Offline|Loading|Refreshing|Nothing|Something)' src/pages 
 fi
 
 # 12. operations.rs contains no transport/demo details: no timers,
-#     no demo content literals — wiring only.
+#     no demo content literals — bindings only.
 if grep -rn "Duration\|timer(" ext/nsh-sample-native/src/operations.rs; then
   violation "operations.rs contains transport timing (belongs in demo/platform)"
 fi
