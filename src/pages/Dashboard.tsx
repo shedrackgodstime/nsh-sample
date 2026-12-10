@@ -25,13 +25,18 @@ export function Dashboard() {
   const opError = signal<string | null>(null);
 
   // Operation failures (writes) are reported next to the control
-  // that caused them; query failures live in the section snapshot.
+  // that caused them, using core's error message verbatim; query
+  // failures live in the section snapshot.
   const act = (fn: () => void) => {
     try {
       fn();
       opError.set(null);
     } catch (e) {
-      opError.set(e instanceof Error ? e.message : String(e));
+      if (e instanceof Error) {
+        opError.set(e.message);
+      } else {
+        throw e;
+      }
     }
   };
 
@@ -96,21 +101,10 @@ export function Dashboard() {
                     size="sm"
                     testID={`bookmark-${lesson().id}`}
                     onPress={() =>
-                      act(() => {
-                        const bookmarked = bookmarks().data?.some(
-                          (b) => b.lessonId === lesson().id,
-                        );
-                        if (bookmarked) {
-                          nativeApp.removeBookmark(lesson().id);
-                        } else {
-                          nativeApp.bookmarkLesson(lesson().id);
-                        }
-                      })
+                      act(() => nativeApp.toggleBookmark(lesson().id))
                     }
                   >
-                    {bookmarks().data?.some((b) => b.lessonId === lesson().id)
-                      ? "Remove"
-                      : "Bookmark"}
+                    {lesson().bookmarked ? "Remove" : "Bookmark"}
                   </Button>
                 </View>
               )}

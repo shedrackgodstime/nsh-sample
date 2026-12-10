@@ -16,6 +16,14 @@ pub struct Lesson {
     pub title: String,
 }
 
+/// A lesson joined with its bookmark state — the shape lesson
+/// queries publish, so presentation never decides toggle state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LessonView {
+    pub lesson: Lesson,
+    pub bookmarked: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
     pub lesson_id: String,

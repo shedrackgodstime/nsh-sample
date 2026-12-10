@@ -1,6 +1,8 @@
 //! User-intent operations: writes initiated by the UI/user. They take
 //! exactly the same repository path as background writes, so
-//! dependents update through their queries either way.
+//! dependents update through their queries either way. Decisions
+//! (validate, toggle direction) live here in core — callers send
+//! unconditional intents and render resulting snapshots.
 
 use crate::{AppCore, AppError, AppResult, LessonQuery};
 use sample_domain::{Bookmark, Profile};
@@ -14,18 +16,39 @@ impl<S: Store> AppCore<S> {
     pub fn bookmark_lesson(&self, lesson_id: &str) -> AppResult<()> {
         // One-off read through the same definition the UI observes:
         // execute() once for validation, no subscription created.
-        let lesson = self
+        let view = self
             .obs
             .execute(LessonQuery {
                 id: lesson_id.to_string(),
             })
             .map_err(AppError::QueryFailed)?
             .ok_or_else(|| AppError::LessonNotFound(lesson_id.to_string()))?;
-        self.repo.save_bookmark(&Bookmark::for_lesson(&lesson))?;
+        self.repo.save_bookmark(&Bookmark::for_lesson(&view.lesson))?;
         Ok(())
     }
 
     pub fn remove_bookmark(&self, lesson_id: &str) -> AppResult<bool> {
         Ok(self.repo.remove_bookmark(lesson_id)?)
+    }
+
+    /// Toggle a lesson's bookmark: core decides direction from the
+    /// same joined view the UI renders, so intent is unconditional
+    /// ("toggle this lesson") and can never disagree with display.
+    /// Returns the new bookmarked state.
+    pub fn toggle_bookmark(&self, lesson_id: &str) -> AppResult<bool> {
+        let view = self
+            .obs
+            .execute(LessonQuery {
+                id: lesson_id.to_string(),
+            })
+            .map_err(AppError::QueryFailed)?
+            .ok_or_else(|| AppError::LessonNotFound(lesson_id.to_string()))?;
+        if view.bookmarked {
+            self.repo.remove_bookmark(lesson_id)?;
+            Ok(false)
+        } else {
+            self.repo.save_bookmark(&Bookmark::for_lesson(&view.lesson))?;
+            Ok(true)
+        }
     }
 }

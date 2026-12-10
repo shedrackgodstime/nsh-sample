@@ -14,6 +14,13 @@
 /// | `Empty`     | none       | either     | opt. msg   | load ran, authoritatively nothing    |
 /// | `Error`     | none       | false      | some       | load failed, nothing usable exists   |
 ///
+/// `can_retry` is true only for `Error` outcomes that a manual
+/// user retry could plausibly fix (online load failure with no
+/// usable data). Offline-gated and auto-recovered failures are
+/// `false`: reconnection retries automatically, so presentation
+/// must not offer a retry for them. Retry is never default —
+/// most sections never show one.
+///
 /// Transitions: loads complete `Unresolved → Ready|Empty|Error`
 /// directly (synchronous loaders never publish an intermediate
 /// `Loading`; it is observable only as refreshing-with-no-data).
@@ -49,8 +56,12 @@ pub struct QueryState<T> {
     pub error: Option<String>,
     /// Rust-owned explanation for an `Empty` outcome (from the
     /// query definition), so presentation never invents copy.
-    /// Preserved across refreshes of an empty section.
+    /// Preserved across refreshes of an empty section. Core also
+    /// sets this for transient states (`Loading`, `Refreshing`)
+    /// so presentation renders state text verbatim or not at all.
     pub message: Option<String>,
+    /// A manual user retry is meaningful for this outcome.
+    pub can_retry: bool,
 }
 
 impl<T> QueryState<T> {
@@ -61,6 +72,7 @@ impl<T> QueryState<T> {
             refreshing: false,
             error: None,
             message: None,
+            can_retry: false,
         }
     }
 }

@@ -100,14 +100,31 @@ impl NativeApp {
         self.core.save_profile(&demo_profile(&name)).map_err(app_error)
     }
 
-    /// Bookmarks a lesson by id, after validating it exists locally.
-    pub fn bookmark_lesson(&mut self, lesson_id: String) -> Result<(), String> {
-        self.core.bookmark_lesson(&lesson_id).map_err(app_error)
+    /// Toggles a lesson's bookmark; the direction decision is
+    /// core's. Returns the new bookmarked state.
+    pub fn toggle_bookmark(&mut self, lesson_id: String) -> Result<bool, String> {
+        self.core.toggle_bookmark(&lesson_id).map_err(app_error)
     }
 
-    /// Removes a bookmark; true when one was removed.
-    pub fn remove_bookmark(&mut self, lesson_id: String) -> Result<bool, String> {
-        self.core.remove_bookmark(&lesson_id).map_err(app_error)
+    /// Current profile snapshot, synchronously (seeds the TS mirror
+    /// with a real core snapshot — TS never fabricates one).
+    pub fn initial_profile(&self) -> ProfileSnapshot {
+        profile_snapshot(&self.core.observe_profile().snapshot())
+    }
+
+    /// Current lessons snapshot, synchronously; see `initial_profile`.
+    pub fn initial_lessons(&self) -> LessonsSnapshot {
+        lessons_snapshot(&self.core.observe_lessons().snapshot())
+    }
+
+    /// Current bookmarks snapshot, synchronously; see `initial_profile`.
+    pub fn initial_bookmarks(&self) -> BookmarksSnapshot {
+        bookmarks_snapshot(&self.core.observe_bookmarks().snapshot())
+    }
+
+    /// Current connectivity snapshot, synchronously; see `initial_profile`.
+    pub fn initial_connectivity(&self) -> ConnectivitySnapshot {
+        connectivity_snapshot(&self.core.connectivity().snapshot())
     }
 
     /// Refreshes the profile from the remote (demo fetch: returns

@@ -39,16 +39,39 @@ impl<S: Store> AppCore<S> {
             let token = self.lessons.begin_refresh();
             lock(&self.conn).pending_lessons = Some(fetch);
             self.lessons
-                .fail_refresh(token, "offline: no network route".to_string());
+                .fail_refresh_no_retry(token, "offline: no network route".to_string());
             return Ok(());
         }
-        let fetch2 = fetch.clone();
-        let result = self
-            .obs
-            .refresh(&self.lessons, move || fetch2(), |r, v| {
-                r.replace_lessons(v).map_err(|e| e.to_string())
-            })
-            .map_err(AppError::CommitFailed);
+        // Manual token flow (not obs.refresh): fetch/commit speak in
+        // raw lessons; the query publishes joined LessonViews on the
+        // commit's publication. Panic policy identical to manager.
+        let token = self.lessons.begin_refresh();
+        let fetched = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fetch()
+        })) {
+            Ok(r) => r,
+            Err(p) => Err(format!(
+                "refresh fetch panicked: {}",
+                crate::queries::query::panic_message(&p)
+            )),
+        };
+        let result = match fetched {
+            Ok(raw) => match self.repo.replace_lessons(&raw) {
+                Ok(()) => {
+                    self.obs.load(&self.lessons);
+                    Ok(())
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    self.lessons.fail_refresh(token, msg.clone());
+                    Err(AppError::CommitFailed(msg))
+                }
+            },
+            Err(message) => {
+                self.lessons.fail_refresh(token, message);
+                Ok(())
+            }
+        };
         // Ended in error while (now) offline: retry on reconnect.
         if self.lessons.snapshot().error.is_some() && self.known_offline() {
             lock(&self.conn).pending_lessons = Some(fetch);
@@ -64,7 +87,7 @@ impl<S: Store> AppCore<S> {
             let token = self.profile.begin_refresh();
             lock(&self.conn).pending_profile = Some(fetch);
             self.profile
-                .fail_refresh(token, "offline: no network route".to_string());
+                .fail_refresh_no_retry(token, "offline: no network route".to_string());
             return Ok(());
         }
         let fetch2 = fetch.clone();

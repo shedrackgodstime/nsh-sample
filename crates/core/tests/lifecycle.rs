@@ -43,12 +43,14 @@ fn check<T: std::fmt::Debug>(
     s: &QueryState<T>,
     status: Status,
     refreshing: bool,
+    can_retry: bool,
     has_data: bool,
     error: Option<&str>,
     message: Option<&str>,
 ) {
     assert_eq!(s.status, status, "{s:?}");
     assert_eq!(s.refreshing, refreshing, "{s:?}");
+    assert_eq!(s.can_retry, can_retry, "{s:?}");
     assert_eq!(s.data.is_some(), has_data, "{s:?}");
     match error {
         None => assert_eq!(s.error, None, "{s:?}"),
@@ -81,29 +83,29 @@ fn recorder<T: Clone + PartialEq + Send + Sync + 'static>(
 fn fresh_query_is_unresolved_and_replays() {
     let core = AppCore::new(seeded());
     let profile = core.observe_profile();
-    check(&profile.snapshot(), Status::Unresolved, false, false, None, None);
+    check(&profile.snapshot(), Status::Unresolved, false, false, false, None, None);
 
     let (log, _s) = recorder(&profile);
     assert_eq!(log.lock().unwrap().len(), 1);
-    check(&log.lock().unwrap()[0], Status::Unresolved, false, false, None, None);
+    check(&log.lock().unwrap()[0], Status::Unresolved, false, false, false, None, None);
     assert_eq!(log.lock().unwrap()[0], profile.snapshot());
 }
 
 #[test]
 fn initial_load_data_empty_and_list_semantics() {
     let (core, _store) = loaded();
-    check(&core.observe_profile().snapshot(), Status::Ready, false, true, None, None);
-    check(&core.observe_lessons().snapshot(), Status::Ready, false, true, None, None);
+    check(&core.observe_profile().snapshot(), Status::Ready, false, false, true, None, None);
+    check(&core.observe_lessons().snapshot(), Status::Ready, false, false, true, None, None);
 
     // Empty store: profile (Option) is authoritatively Empty,
     // lists (Vec) are Ready with an empty list — never Loading.
     let empty = AppCore::new(Arc::new(MemoryStore::new()));
     empty.load_initial();
-    check(&empty.observe_profile().snapshot(), Status::Empty, false, false, None, Some("No profile saved yet"));
+    check(&empty.observe_profile().snapshot(), Status::Empty, false, false, false, None, Some("No profile saved yet"));
     let lessons = empty.observe_lessons().snapshot();
-    check(&lessons, Status::Ready, false, true, None, None);
+    check(&lessons, Status::Ready, false, false, true, None, None);
     assert!(lessons.data.unwrap().is_empty());
-    check(&empty.observe_bookmarks().snapshot(), Status::Ready, false, true, None, None);
+    check(&empty.observe_bookmarks().snapshot(), Status::Ready, false, false, true, None, None);
 }
 
 #[test]
@@ -116,12 +118,12 @@ fn initial_load_failure_is_error_not_empty_then_recovers() {
     // Empty/absent-looking result caused by a failing read is an
     // honest Error — indistinguishable from "confirmed empty"
     // would be a lie.
-    check(&core.observe_profile().snapshot(), Status::Error, false, false, Some("reading"), None);
-    check(&core.observe_lessons().snapshot(), Status::Error, false, false, Some("reading"), None);
+    check(&core.observe_profile().snapshot(), Status::Error, false, true, false, Some("reading"), None);
+    check(&core.observe_lessons().snapshot(), Status::Error, false, true, false, Some("reading"), None);
 
     store.set_fail_reads(false);
     core.load_initial();
-    check(&core.observe_profile().snapshot(), Status::Ready, false, true, None, None);
+    check(&core.observe_profile().snapshot(), Status::Ready, false, false, true, None, None);
 }
 
 #[test]
@@ -130,26 +132,26 @@ fn begin_and_fail_refresh_from_each_state() {
     let fresh = AppCore::new(seeded());
     let p = fresh.observe_profile();
     let token = p.begin_refresh();
-    check(&p.snapshot(), Status::Loading, true, false, None, None);
+    check(&p.snapshot(), Status::Loading, true, false, false, None, Some("Loading"));
     p.fail_refresh(token, "net down".to_string());
-    check(&p.snapshot(), Status::Error, false, false, Some("net down"), None);
+    check(&p.snapshot(), Status::Error, false, true, false, Some("net down"), None);
 
     // Ready → Ready+refreshing → Ready+error (data kept)
     let (core, _s) = loaded();
     let p = core.observe_profile();
     let token = p.begin_refresh();
-    check(&p.snapshot(), Status::Ready, true, true, None, None);
+    check(&p.snapshot(), Status::Ready, true, false, true, None, Some("Refreshing"));
     p.fail_refresh(token, "net down".to_string());
-    check(&p.snapshot(), Status::Ready, false, true, Some("net down"), None);
+    check(&p.snapshot(), Status::Ready, false, false, true, Some("net down"), None);
 
     // Empty → Empty+refreshing → Empty+error
     let empty = AppCore::new(Arc::new(MemoryStore::new()));
     empty.load_initial();
     let p = empty.observe_profile();
     let token = p.begin_refresh();
-    check(&p.snapshot(), Status::Empty, true, false, None, Some("No profile saved yet"));
+    check(&p.snapshot(), Status::Empty, true, false, false, None, Some("No profile saved yet"));
     p.fail_refresh(token, "net down".to_string());
-    check(&p.snapshot(), Status::Empty, false, false, Some("net down"), Some("No profile saved yet"));
+    check(&p.snapshot(), Status::Empty, false, false, false, Some("net down"), Some("No profile saved yet"));
 
     // Error → Loading+refreshing (error cleared) → Error
     let store = seeded();
@@ -157,11 +159,11 @@ fn begin_and_fail_refresh_from_each_state() {
     let core = AppCore::new(store);
     core.load_initial();
     let p = core.observe_profile();
-    check(&p.snapshot(), Status::Error, false, false, Some("reading"), None);
+    check(&p.snapshot(), Status::Error, false, true, false, Some("reading"), None);
     let token = p.begin_refresh();
-    check(&p.snapshot(), Status::Loading, true, false, None, None);
+    check(&p.snapshot(), Status::Loading, true, false, false, None, Some("Loading"));
     p.fail_refresh(token, "still down".to_string());
-    check(&p.snapshot(), Status::Error, false, false, Some("still down"), None);
+    check(&p.snapshot(), Status::Error, false, true, false, Some("still down"), None);
 }
 
 #[test]
@@ -180,12 +182,12 @@ fn commit_reload_has_no_refreshing_intermediate_and_surfaces_read_failure() {
     // prior data and reports the read error.
     store.set_fail_reads(true);
     core.save_profile(&Profile { id: "u1".into(), name: "Cara".into() }).unwrap();
-    check(&core.observe_profile().snapshot(), Status::Ready, false, true, Some("reading"), None);
+    check(&core.observe_profile().snapshot(), Status::Ready, false, false, true, Some("reading"), None);
     assert_eq!(core.observe_profile().snapshot().data.unwrap().name, "Bello");
 
     store.set_fail_reads(false);
     core.save_profile(&Profile { id: "u1".into(), name: "Dara".into() }).unwrap();
-    check(&core.observe_profile().snapshot(), Status::Ready, false, true, None, None);
+    check(&core.observe_profile().snapshot(), Status::Ready, false, false, true, None, None);
     assert_eq!(core.observe_profile().snapshot().data.unwrap().name, "Dara");
 }
 
@@ -195,11 +197,11 @@ fn explicit_refresh_final_states() {
     let p = core.observe_profile();
 
     core.refresh_profile(|| Ok(Profile { id: "u1".into(), name: "Eli".into() })).unwrap();
-    check(&p.snapshot(), Status::Ready, false, true, None, None);
+    check(&p.snapshot(), Status::Ready, false, false, true, None, None);
     assert_eq!(p.snapshot().data.unwrap().name, "Eli");
 
     core.refresh_profile(|| Err("net down".to_string())).unwrap();
-    check(&p.snapshot(), Status::Ready, false, true, Some("net down"), None);
+    check(&p.snapshot(), Status::Ready, false, false, true, Some("net down"), None);
     assert_eq!(p.snapshot().data.unwrap().name, "Eli");
 
     // Commit failure after successful fetch: caller Err AND query
@@ -209,7 +211,7 @@ fn explicit_refresh_final_states() {
         .refresh_profile(|| Ok(Profile { id: "u1".into(), name: "Fay".into() }))
         .unwrap_err();
     assert!(err.to_string().contains("store"), "{err}");
-    check(&p.snapshot(), Status::Ready, false, true, Some("store"), None);
+    check(&p.snapshot(), Status::Ready, false, false, true, Some("store"), None);
     assert_eq!(p.snapshot().data.unwrap().name, "Eli");
 }
 
@@ -249,25 +251,25 @@ fn subscribe_replays_current_state_in_every_status() {
     // Unresolved
     let fresh = AppCore::new(seeded());
     let (log, _s) = recorder(&fresh.observe_profile());
-    check(&log.lock().unwrap()[0], Status::Unresolved, false, false, None, None);
+    check(&log.lock().unwrap()[0], Status::Unresolved, false, false, false, None, None);
 
     // Loading (begin_refresh on a fresh query)
     let fresh = AppCore::new(seeded());
     let p = fresh.observe_profile();
     let _token = p.begin_refresh();
     let (log, _s) = recorder(&p);
-    check(&log.lock().unwrap()[0], Status::Loading, true, false, None, None);
+    check(&log.lock().unwrap()[0], Status::Loading, true, false, false, None, Some("Loading"));
 
     // Ready
     let (core, _s2) = loaded();
     let (log, _s) = recorder(&core.observe_profile());
-    check(&log.lock().unwrap()[0], Status::Ready, false, true, None, None);
+    check(&log.lock().unwrap()[0], Status::Ready, false, false, true, None, None);
 
     // Empty
     let empty = AppCore::new(Arc::new(MemoryStore::new()));
     empty.load_initial();
     let (log, _s) = recorder(&empty.observe_profile());
-    check(&log.lock().unwrap()[0], Status::Empty, false, false, None, Some("No profile saved yet"));
+    check(&log.lock().unwrap()[0], Status::Empty, false, false, false, None, Some("No profile saved yet"));
 
     // Error
     let store = seeded();
@@ -275,7 +277,7 @@ fn subscribe_replays_current_state_in_every_status() {
     let core = AppCore::new(store);
     core.load_initial();
     let (log, _s) = recorder(&core.observe_profile());
-    check(&log.lock().unwrap()[0], Status::Error, false, false, Some("reading"), None);
+    check(&log.lock().unwrap()[0], Status::Error, false, true, false, Some("reading"), None);
 }
 
 #[test]
@@ -310,6 +312,50 @@ fn local_subscription_replays_updates_and_unsubscribes() {
     })
     .unwrap();
     assert_eq!(seen.lock().unwrap().len(), 2, "dropped local subscription is gone");
+}
+
+#[test]
+fn toggle_decides_in_core_and_lessons_carry_bookmarked() {
+    let (core, _store) = loaded();
+    let lessons = core.observe_lessons();
+
+    // Loader joins bookmark state: seeded with no bookmarks.
+    assert!(!lessons.snapshot().data.unwrap()[0].bookmarked);
+
+    assert!(core.toggle_bookmark("a").unwrap(), "now bookmarked");
+    assert!(lessons.snapshot().data.unwrap()[0].bookmarked);
+    assert_eq!(
+        core.observe_bookmarks().snapshot().data.unwrap().len(),
+        1
+    );
+
+    assert!(!core.toggle_bookmark("a").unwrap(), "now removed");
+    assert!(!lessons.snapshot().data.unwrap()[0].bookmarked);
+
+    // Validation still core-side: unknown lesson is an honest error.
+    let err = core.toggle_bookmark("missing").unwrap_err();
+    assert!(err.to_string().contains("'missing'"), "{err}");
+}
+
+#[test]
+fn offline_failure_offers_no_manual_retry() {
+    // can_retry=false: reconnect auto-retries, so presentation must
+    // not offer a retry button for offline-gated failures.
+    let (core, _store) = {
+        let store = Arc::new(MemoryStore::seeded(
+            None,
+            vec![lesson("a")],
+            vec![],
+        ));
+        let core = AppCore::new(store.clone());
+        core.load_initial();
+        (core, store)
+    };
+    core.set_connectivity(sample_core::Connectivity::offline());
+    core.refresh_lessons(|| Ok(vec![lesson("b")])).unwrap();
+    let state = core.observe_lessons().snapshot();
+    assert!(!state.can_retry, "{state:?}");
+    assert!(state.error.as_ref().unwrap().contains("offline"));
 }
 
 #[test]

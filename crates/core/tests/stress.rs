@@ -271,7 +271,7 @@ fn refresh_storm_settles_on_a_consistent_state() {
         .as_ref()
         .unwrap()
         .iter()
-        .map(|l| l.id.clone())
+        .map(|l| l.lesson.id.clone())
         .collect();
     assert!(
         ids == vec!["orig".to_string()]
@@ -328,7 +328,7 @@ fn fetch_panic_is_isolated_to_query_error() {
     let state = core.observe_lessons().snapshot();
     assert_eq!(state.status, Status::Ready);
     assert!(!state.refreshing);
-    assert_eq!(state.data.unwrap()[0].id, "a");
+    assert_eq!(state.data.unwrap()[0].lesson.id, "a");
     let err = state.error.clone().unwrap();
     assert!(err.contains("fetch panicked"), "{err}");
 }
@@ -358,7 +358,7 @@ fn slow_refresh_failure_dropped_after_newer_commit() {
     // newer commit's reload): no error clobbers the new data.
     let state = core.observe_lessons().snapshot();
     assert_eq!(state.status, Status::Ready);
-    assert_eq!(state.data.unwrap()[0].id, "new");
+    assert_eq!(state.data.unwrap()[0].lesson.id, "new");
     assert_eq!(state.error, None);
     assert!(!state.refreshing);
 }

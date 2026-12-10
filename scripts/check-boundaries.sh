@@ -45,7 +45,20 @@ if grep -rn "fetch(" src/pages src/ui src/services; then
   violation "UI fetches network directly (ext/runtime owns fetching)"
 fi
 
-# 5. src imports only NSH, the ext specifier, or relative paths.
+# 5b. No fallback copy in DataSlot/pages: every displayed string
+#     comes from a core snapshot (error/message fields) verbatim.
+#     (Design-system defaults in ui/button.tsx are not copy.)
+if grep -rnE '\?\? "[^"]' src/ui/data-slot.tsx src/pages --include="*.tsx" --include="*.ts"; then
+  violation "UI layer invents fallback copy (messages are core-owned)"
+fi
+
+# 5c. ext operations/platform compose no strings: conversion and
+#     forwarding only (sample composition in lib.rs is allowlisted).
+if grep -rn "format!" ext/nsh-sample-native/src/operations.rs ext/nsh-sample-native/src/platform; then
+  violation "ext composes strings (copy is core's; ext converts only)"
+fi
+
+# 6. src imports only NSH, the ext specifier, or relative paths.
 if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"

@@ -13,32 +13,26 @@ import type {
 } from "./native";
 
 /**
- * Section accessors: the TS mirror of each core query. The mirror
- * starts `undefined` (DataSlot renders that as Unresolved) and is
- * replaced by every posted snapshot, replay first. Subscription
- * lives exactly as long as the calling component (cleanup).
+ * Section accessors: the TS mirror of each core query, seeded
+ * synchronously from the real core snapshot (`initial_*`) and
+ * replaced by every posted snapshot after. No fabricated initial
+ * state exists in TS — the mirror always starts as a core fact.
+ * Subscription lives exactly as long as the calling component.
  */
 interface RawSnapshot<D> {
   status: SectionStatus;
   refreshing: boolean;
+  canRetry: boolean;
   error?: string | null;
   message?: string | null;
   data?: D | null;
 }
 
-function toView<D>(s: RawSnapshot<D> | undefined): SectionView<D> {
-  if (!s) {
-    return {
-      status: "unresolved",
-      refreshing: false,
-      error: null,
-      message: null,
-      data: null,
-    };
-  }
+function toView<D>(s: RawSnapshot<D>): SectionView<D> {
   return {
     status: s.status,
     refreshing: s.refreshing,
+    canRetry: s.canRetry,
     error: s.error ?? null,
     message: s.message ?? null,
     data: s.data ?? null,
@@ -46,21 +40,21 @@ function toView<D>(s: RawSnapshot<D> | undefined): SectionView<D> {
 }
 
 export function useProfile(): () => SectionView<ProfileData> {
-  const snap = signal<ProfileSnapshot | undefined>(undefined);
+  const snap = signal<ProfileSnapshot>(nativeApp.initialProfile());
   const stop = nativeApp.onProfile((s) => snap.set(s));
   cleanup(() => stop());
   return computed(() => toView<ProfileData>(snap()));
 }
 
 export function useLessons(): () => SectionView<LessonData[]> {
-  const snap = signal<LessonsSnapshot | undefined>(undefined);
+  const snap = signal<LessonsSnapshot>(nativeApp.initialLessons());
   const stop = nativeApp.onLessons((s) => snap.set(s));
   cleanup(() => stop());
   return computed(() => toView<LessonData[]>(snap()));
 }
 
 export function useConnectivity(): () => SectionView<ConnectivityData> {
-  const snap = signal<ConnectivitySnapshot | undefined>(undefined);
+  const snap = signal<ConnectivitySnapshot>(nativeApp.initialConnectivity());
   // onConnectivity takes cx on the Rust side (starting the network
   // effect needs a reactive runtime), so it returns a Promise:
   // load the stop handle once via resource, unsubscribe on cleanup.
@@ -74,7 +68,7 @@ export function useConnectivity(): () => SectionView<ConnectivityData> {
 }
 
 export function useBookmarks(): () => SectionView<BookmarkData[]> {
-  const snap = signal<BookmarksSnapshot | undefined>(undefined);
+  const snap = signal<BookmarksSnapshot>(nativeApp.initialBookmarks());
   const stop = nativeApp.onBookmarks((s) => snap.set(s));
   cleanup(() => stop());
   return computed(() => toView<BookmarkData[]>(snap()));

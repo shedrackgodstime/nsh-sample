@@ -29,7 +29,7 @@ pub use repository::{DataKey, Repository};
 pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};
 pub use queries::{ChangeBus, ChangeSet, Query, QueryManager, QueryState, Status};
 
-use sample_domain::{Bookmark, Lesson, Profile};
+use sample_domain::{Bookmark, Lesson, LessonView, Profile};
 use sample_storage::Store;
 use std::sync::{Arc, Mutex};
 
@@ -53,7 +53,7 @@ pub struct AppCore<S: Store> {
     repo: Arc<Repository<S>>,
     obs: QueryManager<Repository<S>, DataKey>,
     profile: ObservableQuery<Profile>,
-    lessons: ObservableQuery<Vec<Lesson>>,
+    lessons: ObservableQuery<Vec<LessonView>>,
     bookmarks: ObservableQuery<Vec<Bookmark>>,
     connectivity: ObservableQuery<Connectivity>,
     conn: Arc<Mutex<ConnState>>,
@@ -170,7 +170,7 @@ impl<S: Store> AppCore<S> {
         self.profile.clone()
     }
 
-    pub fn observe_lessons(&self) -> ObservableQuery<Vec<Lesson>> {
+    pub fn observe_lessons(&self) -> ObservableQuery<Vec<LessonView>> {
         self.lessons.clone()
     }
 
@@ -180,7 +180,7 @@ impl<S: Store> AppCore<S> {
 
     /// Observe one lesson by id (parameterized query). Call once and
     /// clone the handle to share it between consumers.
-    pub fn observe_lesson(&self, lesson_id: &str) -> ObservableQuery<Lesson> {
+    pub fn observe_lesson(&self, lesson_id: &str) -> ObservableQuery<LessonView> {
         let handle = self.obs.observe(LessonQuery {
             id: lesson_id.to_string(),
         });
@@ -221,14 +221,24 @@ impl<S: Store> Query<Repository<S>, DataKey> for ProfileQuery {
 pub struct LessonsQuery;
 
 impl<S: Store> Query<Repository<S>, DataKey> for LessonsQuery {
-    type Output = Vec<Lesson>;
+    type Output = Vec<LessonView>;
 
     fn dependencies(&self) -> Vec<DataKey> {
-        vec![DataKey::Lessons]
+        vec![DataKey::Lessons, DataKey::Bookmarks]
     }
 
-    fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<Lesson>>, String> {
-        repo.get_lessons().map(Some).map_err(|e| e.to_string())
+    fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<LessonView>>, String> {
+        let lessons = repo.get_lessons().map_err(|e| e.to_string())?;
+        let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
+        Ok(Some(
+            lessons
+                .into_iter()
+                .map(|lesson| LessonView {
+                    bookmarked: bookmarks.iter().any(|b| b.lesson_id == lesson.id),
+                    lesson,
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -253,7 +263,7 @@ pub struct LessonQuery {
 }
 
 impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
-    type Output = Lesson;
+    type Output = LessonView;
 
     fn dependencies(&self) -> Vec<DataKey> {
         vec![DataKey::Lessons]
@@ -263,7 +273,19 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
         Some(format!("Lesson {} is not available", self.id))
     }
 
-    fn execute(&self, repo: &Repository<S>) -> Result<Option<Lesson>, String> {
-        repo.get_lesson(&self.id).map_err(|e| e.to_string())
+    fn execute(&self, repo: &Repository<S>) -> Result<Option<LessonView>, String> {
+        let lesson = repo
+            .get_lesson(&self.id)
+            .map_err(|e| e.to_string())?;
+        Ok(match lesson {
+            Some(lesson) => {
+                let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
+                Some(LessonView {
+                    bookmarked: bookmarks.iter().any(|b| b.lesson_id == lesson.id),
+                    lesson,
+                })
+            }
+            None => None,
+        })
     }
 }

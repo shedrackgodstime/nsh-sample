@@ -50,7 +50,7 @@ fn offline_gate_skips_fetch_then_reconnect_retries() {
     let state = core.observe_lessons().snapshot();
     assert_eq!(state.status, Status::Ready, "data retained: {state:?}");
     assert!(state.error.as_ref().unwrap().contains("offline"), "{state:?}");
-    assert_eq!(state.data.unwrap()[0].id, "a");
+    assert_eq!(state.data.unwrap()[0].lesson.id, "a");
 
     // Reconnect: the deferred fetch runs and lands.
     core.set_connectivity(Connectivity {
@@ -61,7 +61,7 @@ fn offline_gate_skips_fetch_then_reconnect_retries() {
     });
     assert!(fetched.load(Ordering::SeqCst), "pending fetch retried");
     let state = core.observe_lessons().snapshot();
-    assert_eq!(state.data.unwrap()[0].id, "remote");
+    assert_eq!(state.data.unwrap()[0].lesson.id, "remote");
     assert_eq!(state.error, None);
 }
 
@@ -78,7 +78,7 @@ fn unknown_connectivity_does_not_gate() {
     })
     .unwrap();
     assert!(fetched.load(Ordering::SeqCst));
-    assert_eq!(core.observe_lessons().snapshot().data.unwrap()[0].id, "remote");
+    assert_eq!(core.observe_lessons().snapshot().data.unwrap()[0].lesson.id, "remote");
 }
 
 #[test]
@@ -108,7 +108,7 @@ fn failure_while_going_offline_is_retried_on_reconnect() {
     });
     assert_eq!(calls.load(Ordering::SeqCst), 2, "retried exactly once");
     let state = core.observe_lessons().snapshot();
-    assert_eq!(state.data.unwrap()[0].id, "remote");
+    assert_eq!(state.data.unwrap()[0].lesson.id, "remote");
     assert_eq!(state.error, None);
 }
 

@@ -160,6 +160,7 @@ fn next_from<T: Clone>(
             refreshing: false,
             error: None,
             message: None,
+            can_retry: false,
         },
         Ok(None) => QueryState {
             data: None,
@@ -167,13 +168,24 @@ fn next_from<T: Clone>(
             refreshing: false,
             error: None,
             message: empty_message,
+            can_retry: false,
         },
         Err(msg) => QueryState {
             data: prev.data.clone(),
             status: status_after_error(prev),
             refreshing: false,
             error: Some(msg),
-            message: prev.message.clone(),
+            // Transient labels (Loading/Refreshing) never leak into
+            // settled states; only Empty keeps its explanation.
+            message: if status_after_error(prev) == Status::Empty {
+                prev.message.clone()
+            } else {
+                None
+            },
+            // Manual retry only plausibly helps when nothing usable
+            // exists. (Offline-gated failures override this to false
+            // at the runtime layer, where connectivity is known.)
+            can_retry: prev.data.is_none() && status_after_error(prev) == Status::Error,
         },
     }
 }
@@ -402,7 +414,12 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 },
                 refreshing: true,
                 error: None,
-                message: prev.message.clone(),
+                message: match prev.status {
+                    Status::Empty => prev.message.clone(),
+                    Status::Ready => Some("Refreshing".to_string()),
+                    _ => Some("Loading".to_string()),
+                },
+                can_retry: false,
             };
             (token, next)
         };
@@ -412,7 +429,24 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
 
     /// Report a failed refresh under `token`: data is kept, the exact
     /// message is recorded. Dropped silently if superseded.
+    /// `can_retry` follows the default rule (nothing usable exists).
     pub fn fail_refresh(&self, token: u64, message: String) {
+        self.fail_refresh_inner(token, message, None);
+    }
+
+    /// Like `fail_refresh`, but explicitly suppresses the manual
+    /// retry offer — for failures that will auto-recover (offline:
+    /// reconnect retries pending refreshes, so no button).
+    pub(crate) fn fail_refresh_no_retry(&self, token: u64, message: String) {
+        self.fail_refresh_inner(token, message, Some(false));
+    }
+
+    fn fail_refresh_inner(
+        &self,
+        token: u64,
+        message: String,
+        can_retry: Option<bool>,
+    ) {
         let next = {
             let inner = lock(&self.inner);
             if token != inner.generation {
@@ -424,7 +458,14 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 status: status_after_error(prev),
                 refreshing: false,
                 error: Some(message),
-                message: prev.message.clone(),
+                message: if status_after_error(prev) == Status::Empty {
+                    prev.message.clone()
+                } else {
+                    None
+                },
+                can_retry: can_retry.unwrap_or(
+                    prev.data.is_none() && status_after_error(prev) == Status::Error,
+                ),
             }
         };
         self.swap_and_notify(next);

@@ -4,7 +4,7 @@
 
 use nsh_core::prelude::*;
 use sample_core::{Connectivity, LinkKind, QueryState, Status as CoreStatus};
-use sample_domain::{Bookmark, Lesson, Profile};
+use sample_domain::{Bookmark, LessonView, Profile};
 
 /// Lifecycle status as TS sees it (string union).
 #[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
@@ -40,6 +40,7 @@ pub struct ProfileData {
 pub struct ProfileSnapshot {
     pub status: StatusValue,
     pub refreshing: bool,
+    pub can_retry: bool,
     pub error: Option<String>,
     pub message: Option<String>,
     pub data: Option<ProfileData>,
@@ -50,6 +51,7 @@ pub struct ProfileSnapshot {
 pub struct LessonData {
     pub id: String,
     pub title: String,
+    pub bookmarked: bool,
 }
 
 /// Complete lessons-section snapshot.
@@ -57,6 +59,7 @@ pub struct LessonData {
 pub struct LessonsSnapshot {
     pub status: StatusValue,
     pub refreshing: bool,
+    pub can_retry: bool,
     pub error: Option<String>,
     pub message: Option<String>,
     pub data: Option<Vec<LessonData>>,
@@ -73,6 +76,7 @@ pub struct BookmarkData {
 pub struct BookmarksSnapshot {
     pub status: StatusValue,
     pub refreshing: bool,
+    pub can_retry: bool,
     pub error: Option<String>,
     pub message: Option<String>,
     pub data: Option<Vec<BookmarkData>>,
@@ -92,6 +96,7 @@ pub struct ConnectivityData {
 pub struct ConnectivitySnapshot {
     pub status: StatusValue,
     pub refreshing: bool,
+    pub can_retry: bool,
     pub error: Option<String>,
     pub message: Option<String>,
     pub data: Option<ConnectivityData>,
@@ -101,6 +106,7 @@ pub(crate) fn profile_snapshot(state: &QueryState<Profile>) -> ProfileSnapshot {
     ProfileSnapshot {
         status: status_value(state.status),
         refreshing: state.refreshing,
+        can_retry: state.can_retry,
         error: state.error.clone(),
         message: state.message.clone(),
         data: state.data.as_ref().map(|p| ProfileData {
@@ -110,18 +116,20 @@ pub(crate) fn profile_snapshot(state: &QueryState<Profile>) -> ProfileSnapshot {
     }
 }
 
-pub(crate) fn lessons_snapshot(state: &QueryState<Vec<Lesson>>) -> LessonsSnapshot {
+pub(crate) fn lessons_snapshot(state: &QueryState<Vec<LessonView>>) -> LessonsSnapshot {
     LessonsSnapshot {
         status: status_value(state.status),
         refreshing: state.refreshing,
+        can_retry: state.can_retry,
         error: state.error.clone(),
         message: state.message.clone(),
         data: state.data.as_ref().map(|lessons| {
             lessons
                 .iter()
                 .map(|l| LessonData {
-                    id: l.id.clone(),
-                    title: l.title.clone(),
+                    id: l.lesson.id.clone(),
+                    title: l.lesson.title.clone(),
+                    bookmarked: l.bookmarked,
                 })
                 .collect()
         }),
@@ -132,6 +140,7 @@ pub(crate) fn bookmarks_snapshot(state: &QueryState<Vec<Bookmark>>) -> Bookmarks
     BookmarksSnapshot {
         status: status_value(state.status),
         refreshing: state.refreshing,
+        can_retry: state.can_retry,
         error: state.error.clone(),
         message: state.message.clone(),
         data: state.data.as_ref().map(|bookmarks| {
@@ -149,6 +158,7 @@ pub(crate) fn connectivity_snapshot(state: &QueryState<Connectivity>) -> Connect
     ConnectivitySnapshot {
         status: status_value(state.status),
         refreshing: state.refreshing,
+        can_retry: state.can_retry,
         error: state.error.clone(),
         message: state.message.clone(),
         data: state.data.as_ref().map(|c| ConnectivityData {

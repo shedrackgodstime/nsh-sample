@@ -74,8 +74,8 @@ fn store_first_then_background_arrival_updates_only_dependents() {
     let events = lessons_log.lock().unwrap();
     assert_eq!(events.len(), 3, "replay + refreshing + ready: {events:?}");
     assert!(events[1].refreshing, "refresh keeps prior data visible");
-    assert_eq!(events[1].data.as_ref().unwrap()[0].id, "a");
-    assert_eq!(events[2].data.as_ref().unwrap()[0].id, "c");
+    assert_eq!(events[1].data.as_ref().unwrap()[0].lesson.id, "a");
+    assert_eq!(events[2].data.as_ref().unwrap()[0].lesson.id, "c");
     assert!(!events[2].refreshing);
     assert_eq!(events[2].error, None);
     drop(events);
@@ -106,7 +106,16 @@ fn user_intent_write_updates_dependents_immediately() {
         .iter()
         .any(|b| b.lesson_id == "a"));
     drop(events);
-    assert_eq!(len(&lessons_log), 1, "lessons section untouched");
+    // Lessons legitimately reloads too: its joined `bookmarked`
+    // flag flipped. One event, flagged view, no other fields move.
+    let lessons_events = lessons_log.lock().unwrap();
+    assert_eq!(lessons_events.len(), 2);
+    assert!(lessons_events[1]
+        .data
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|l| l.lesson.id == "a" && l.bookmarked));
 }
 
 #[test]
@@ -238,14 +247,14 @@ fn superseded_refresh_failure_cannot_clobber_newer_state() {
 
     let state = lessons.snapshot();
     assert_eq!(state.status, Status::Ready);
-    assert_eq!(state.data.unwrap()[0].id, "c");
+    assert_eq!(state.data.unwrap()[0].lesson.id, "c");
     assert_eq!(state.error, None);
     // events: replay, refreshing(token), ready. The refresh's own
     // begin_refresh is deduped (already refreshing), and the stale
     // fail_refresh adds nothing.
     assert_eq!(len(&lessons_log), 3);
     assert_eq!(lessons_log.lock().unwrap()[2].error, None);
-    assert_eq!(lessons_log.lock().unwrap()[2].data.as_ref().unwrap()[0].id, "c");
+    assert_eq!(lessons_log.lock().unwrap()[2].data.as_ref().unwrap()[0].lesson.id, "c");
 }
 
 #[test]
@@ -270,7 +279,7 @@ fn multi_key_commit_never_shows_torn_sections() {
         let lessons_now: Vec<String> = s
             .data
             .as_ref()
-            .map(|ls| ls.iter().map(|l| l.id.clone()).collect())
+            .map(|ls| ls.iter().map(|l| l.lesson.id.clone()).collect())
             .unwrap_or_default();
         let bookmarks_now: Vec<String> = bookmarks_handle
             .snapshot()
@@ -302,7 +311,7 @@ fn parameterized_query_observes_one_lesson() {
     // Same LessonQuery definition services execute() for validation.
     let one = core.observe_lesson("a");
     let (log, _s) = recorder(&one);
-    assert_eq!(one.snapshot().data.as_ref().unwrap().title, "Lesson a");
+    assert_eq!(one.snapshot().data.as_ref().unwrap().lesson.title, "Lesson a");
 
     // Unrelated section writes do not touch it.
     core.bookmark_lesson("b").unwrap();
