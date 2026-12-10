@@ -24,6 +24,13 @@ test("renaming the profile updates its section without a restart", async () => {
   await app.waitFor("text:Bello");
 });
 
+test("connectivity section follows reported network state", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("text:Online · unknown");
+  app.setNetworkState({ kind: "none" });
+  await app.waitFor("text:Offline");
+});
+
 test("refreshing lessons brings the newly published lesson", async () => {
   const app = await open("./App.tsx");
   await app.press("id:refresh-lessons");

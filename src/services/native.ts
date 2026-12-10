@@ -4,6 +4,8 @@ export { NativeApp };
 export type {
   BookmarkData,
   BookmarksSnapshot,
+  ConnectivityData,
+  ConnectivitySnapshot,
   LessonData,
   LessonsSnapshot,
   ProfileData,

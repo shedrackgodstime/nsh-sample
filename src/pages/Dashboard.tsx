@@ -3,7 +3,12 @@ import { Input } from "nsh/base";
 import { Button } from "../ui/button";
 import { DataSlot } from "../ui/data-slot";
 import { nativeApp } from "../services/native";
-import { useBookmarks, useLessons, useProfile } from "../services/sections";
+import {
+  useBookmarks,
+  useConnectivity,
+  useLessons,
+  useProfile,
+} from "../services/sections";
 
 /**
  * Sample dashboard proving the tunnel: three independent sections,
@@ -15,6 +20,7 @@ export function Dashboard() {
   const profile = useProfile();
   const lessons = useLessons();
   const bookmarks = useBookmarks();
+  const connectivity = useConnectivity();
   const name = signal("");
   const opError = signal<string | null>(null);
 
@@ -32,6 +38,14 @@ export function Dashboard() {
   return (
     <View class="flex-1 gap-6 bg-background p-6">
       <Text class="text-2xl font-semibold text-foreground">Today</Text>
+
+      <DataSlot testID="connectivity-section" snapshot={connectivity}>
+        <Text class="text-sm text-muted-foreground">
+          {connectivity().data?.online
+            ? `Online · ${connectivity().data?.kind}`
+            : "Offline"}
+        </Text>
+      </DataSlot>
 
       <View class="gap-2">
         <Text class="text-base font-semibold text-foreground">Profile</Text>

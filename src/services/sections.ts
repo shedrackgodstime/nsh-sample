@@ -4,6 +4,8 @@ import type { SectionStatus, SectionView } from "../ui/data-slot";
 import type {
   BookmarkData,
   BookmarksSnapshot,
+  ConnectivityData,
+  ConnectivitySnapshot,
   LessonData,
   LessonsSnapshot,
   ProfileData,
@@ -55,6 +57,13 @@ export function useLessons(): () => SectionView<LessonData[]> {
   const stop = nativeApp.onLessons((s) => snap.set(s));
   cleanup(() => stop());
   return computed(() => toView<LessonData[]>(snap()));
+}
+
+export function useConnectivity(): () => SectionView<ConnectivityData> {
+  const snap = signal<ConnectivitySnapshot | undefined>(undefined);
+  const stop = nativeApp.onConnectivity((s) => snap.set(s));
+  cleanup(() => stop());
+  return computed(() => toView<ConnectivityData>(snap()));
 }
 
 export function useBookmarks(): () => SectionView<BookmarkData[]> {

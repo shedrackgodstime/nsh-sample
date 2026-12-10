@@ -4,33 +4,80 @@
 //! through the repository (dependents update via the bus); failure
 //! touches no stored data and is reported only on that query, with
 //! its previous data retained.
+//!
+//! Connectivity port: when the host has reported offline, refreshes
+//! do not call the fetcher at all — the query fails honestly with
+//! "offline: no network route" and the fetcher is deferred until
+//! `set_connectivity` reports a route again (see `ports.rs`).
 
-use crate::{AppCore, AppError, AppResult, BookmarksQuery, DataKey};
+use crate::{lock, AppCore, AppError, AppResult, BookmarksQuery, DataKey};
 use sample_domain::{Bookmark, Lesson, Profile};
 use sample_storage::Store;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 impl<S: Store> AppCore<S> {
     pub fn refresh_lessons(
         &self,
-        fetch: impl FnOnce() -> Result<Vec<Lesson>, String>,
+        fetch: impl Fn() -> Result<Vec<Lesson>, String> + Send + Sync + 'static,
     ) -> AppResult<()> {
-        self.obs
-            .refresh(&self.lessons, fetch, |r, v| {
-                r.replace_lessons(v).map_err(|e| e.to_string())
-            })
-            .map_err(AppError::CommitFailed)
+        self.refresh_lessons_arc(Arc::new(fetch))
     }
 
     pub fn refresh_profile(
         &self,
-        fetch: impl FnOnce() -> Result<Profile, String>,
+        fetch: impl Fn() -> Result<Profile, String> + Send + Sync + 'static,
     ) -> AppResult<()> {
-        self.obs
-            .refresh(&self.profile, fetch, |r, v| {
+        self.refresh_profile_arc(Arc::new(fetch))
+    }
+
+    pub(crate) fn refresh_lessons_arc(
+        &self,
+        fetch: Arc<dyn Fn() -> Result<Vec<Lesson>, String> + Send + Sync>,
+    ) -> AppResult<()> {
+        if self.known_offline() {
+            let token = self.lessons.begin_refresh();
+            lock(&self.conn).pending_lessons = Some(fetch);
+            self.lessons
+                .fail_refresh(token, "offline: no network route".to_string());
+            return Ok(());
+        }
+        let fetch2 = fetch.clone();
+        let result = self
+            .obs
+            .refresh(&self.lessons, move || fetch2(), |r, v| {
+                r.replace_lessons(v).map_err(|e| e.to_string())
+            })
+            .map_err(AppError::CommitFailed);
+        // Ended in error while (now) offline: retry on reconnect.
+        if self.lessons.snapshot().error.is_some() && self.known_offline() {
+            lock(&self.conn).pending_lessons = Some(fetch);
+        }
+        result
+    }
+
+    pub(crate) fn refresh_profile_arc(
+        &self,
+        fetch: Arc<dyn Fn() -> Result<Profile, String> + Send + Sync>,
+    ) -> AppResult<()> {
+        if self.known_offline() {
+            let token = self.profile.begin_refresh();
+            lock(&self.conn).pending_profile = Some(fetch);
+            self.profile
+                .fail_refresh(token, "offline: no network route".to_string());
+            return Ok(());
+        }
+        let fetch2 = fetch.clone();
+        let result = self
+            .obs
+            .refresh(&self.profile, move || fetch2(), |r, v| {
                 r.save_profile(v).map_err(|e| e.to_string())
             })
-            .map_err(AppError::CommitFailed)
+            .map_err(AppError::CommitFailed);
+        if self.profile.snapshot().error.is_some() && self.known_offline() {
+            lock(&self.conn).pending_profile = Some(fetch);
+        }
+        result
     }
 
     /// Atomic two-section import: replace lessons and prune bookmarks

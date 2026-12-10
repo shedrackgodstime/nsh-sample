@@ -251,7 +251,8 @@ fn refresh_storm_settles_on_a_consistent_state() {
         let core = core.clone();
         handles.push(thread::spawn(move || {
             if i % 2 == 0 {
-                core.refresh_lessons(|| Ok(vec![lesson(&format!("t{i}"))]))
+                let id = format!("t{i}");
+                core.refresh_lessons(move || Ok(vec![lesson(&id)]))
                     .unwrap();
             } else {
                 core.refresh_lessons(|| Err("net fail".to_string())).unwrap();

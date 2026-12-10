@@ -16,12 +16,14 @@
 //! see `queries` module docs and `tests/foreign.rs`.
 
 pub mod error;
+pub mod ports;
 pub mod queries;
 pub mod repository;
 mod runtime;
 mod services;
 
 pub use error::{AppError, AppResult, RepoError};
+pub use ports::{Connectivity, LinkKind, PushRegistrar};
 pub use repository::{DataKey, Repository};
 
 pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};
@@ -29,7 +31,21 @@ pub use queries::{ChangeBus, ChangeSet, Query, QueryManager, QueryState, Status}
 
 use sample_domain::{Bookmark, Lesson, Profile};
 use sample_storage::Store;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// Connectivity-fed state: latest reported fact plus refresh
+/// fetchers deferred while offline (retried on reconnect).
+pub(crate) struct ConnState {
+    pub(crate) latest: Option<Connectivity>,
+    pub(crate) pending_lessons:
+        Option<Arc<dyn Fn() -> Result<Vec<Lesson>, String> + Send + Sync>>,
+    pub(crate) pending_profile:
+        Option<Arc<dyn Fn() -> Result<Profile, String> + Send + Sync>>,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Application core. Construct with any `Store` impl; the store and
 /// repository are never exposed — only operations and query handles.
@@ -39,6 +55,10 @@ pub struct AppCore<S: Store> {
     profile: ObservableQuery<Profile>,
     lessons: ObservableQuery<Vec<Lesson>>,
     bookmarks: ObservableQuery<Vec<Bookmark>>,
+    connectivity: ObservableQuery<Connectivity>,
+    conn: Arc<Mutex<ConnState>>,
+    push_registrar: Mutex<Option<Arc<dyn PushRegistrar>>>,
+    push_token: Mutex<Option<String>>,
 }
 
 impl<S: Store> AppCore<S> {
@@ -57,7 +77,86 @@ impl<S: Store> AppCore<S> {
             profile,
             lessons,
             bookmarks,
+            connectivity: ObservableQuery::new(),
+            conn: Arc::new(Mutex::new(ConnState {
+                latest: None,
+                pending_lessons: None,
+                pending_profile: None,
+            })),
+            push_registrar: Mutex::new(None),
+            push_token: Mutex::new(None),
         }
+    }
+
+    // --- Host capability ports (implemented in ext, owned here) ---
+
+    /// The connectivity query: `Unresolved` until the host first
+    /// reports a fact via `set_connectivity`.
+    pub fn connectivity(&self) -> ObservableQuery<Connectivity> {
+        self.connectivity.clone()
+    }
+
+    /// Inbound port: the host adapter reports a connectivity fact
+    /// (from the platform route monitor). Core records it, publishes
+    /// it to connectivity observers, and — on an offline→online
+    /// transition — retries refreshes deferred while offline.
+    pub fn set_connectivity(&self, next: Connectivity) {
+        let was_offline = {
+            let mut state = lock(&self.conn);
+            let was = state.latest.as_ref().map(|c| !c.online).unwrap_or(false);
+            state.latest = Some(next.clone());
+            was
+        };
+        self.connectivity.compute_next(Ok(Some(next.clone())), None);
+        if let Some(notification) = self.connectivity.activate_pending() {
+            self.connectivity.dispatch(notification);
+        }
+        if was_offline && next.online {
+            let (lessons, profile) = {
+                let mut state = lock(&self.conn);
+                (
+                    state.pending_lessons.take(),
+                    state.pending_profile.take(),
+                )
+            };
+            if let Some(fetch) = profile {
+                let _ = self.refresh_profile_arc(fetch);
+            }
+            if let Some(fetch) = lessons {
+                let _ = self.refresh_lessons_arc(fetch);
+            }
+        }
+    }
+
+    pub(crate) fn known_offline(&self) -> bool {
+        lock(&self.conn)
+            .latest
+            .as_ref()
+            .map(|c| !c.online)
+            .unwrap_or(false)
+    }
+
+    /// Inject the host's push registrar at composition.
+    pub fn set_push_registrar(&self, registrar: Arc<dyn PushRegistrar>) {
+        *lock(&self.push_registrar) = Some(registrar);
+    }
+
+    /// Ask the host to register for push notifications. Honest
+    /// error when no registrar was injected.
+    pub fn register_push(&self) -> Result<(), String> {
+        match lock(&self.push_registrar).clone() {
+            Some(registrar) => registrar.register_push(),
+            None => Err("push notifications are not configured in this host".to_string()),
+        }
+    }
+
+    /// Inbound port: the host adapter delivers the push token.
+    pub fn on_push_token(&self, token: String) {
+        *lock(&self.push_token) = Some(token);
+    }
+
+    pub fn push_token(&self) -> Option<String> {
+        lock(&self.push_token).clone()
     }
 
     /// Store-first initial load of every section.

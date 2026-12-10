@@ -7,8 +7,9 @@
 //! core services/runtime into the repository, whose publications
 //! reload the queries — this crate only converts and forwards.
 
+use nsh_core::platform::{Network, NetworkKind};
 use nsh_core::prelude::*;
-use sample_core::{AppCore, QueryState, Status as CoreStatus};
+use sample_core::{AppCore, Connectivity, LinkKind, QueryState, Status as CoreStatus};
 use sample_domain::{Bookmark, Lesson, Profile};
 use sample_storage::MemoryStore;
 use std::sync::Arc;
@@ -133,6 +134,66 @@ fn bookmarks_snapshot(state: &QueryState<Vec<Bookmark>>) -> BookmarksSnapshot {
     }
 }
 
+/// A connectivity fact as shown on screen.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct ConnectivityData {
+    pub online: bool,
+    pub kind: String,
+    pub expensive: bool,
+    pub constrained: bool,
+}
+
+/// Complete connectivity-section snapshot.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct ConnectivitySnapshot {
+    pub status: StatusValue,
+    pub refreshing: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub data: Option<ConnectivityData>,
+}
+
+fn connectivity_snapshot(state: &QueryState<Connectivity>) -> ConnectivitySnapshot {
+    ConnectivitySnapshot {
+        status: status_value(state.status),
+        refreshing: state.refreshing,
+        error: state.error.clone(),
+        message: state.message.clone(),
+        data: state.data.as_ref().map(|c| ConnectivityData {
+            online: c.online,
+            kind: match c.kind {
+                LinkKind::Wifi => "wifi".to_string(),
+                LinkKind::Cellular => "cellular".to_string(),
+                LinkKind::Wired => "wired".to_string(),
+                LinkKind::Other => "other".to_string(),
+                LinkKind::None => "none".to_string(),
+                LinkKind::Unknown => "unknown".to_string(),
+            },
+            expensive: c.expensive,
+            constrained: c.constrained,
+        }),
+    }
+}
+
+/// NSH's platform network fact → core's port type. This conversion
+/// is the entire connectivity implementation: core owns the policy
+/// (offline gate, reconnect retry), ext only reports facts.
+fn core_connectivity(network: Network) -> Connectivity {
+    Connectivity {
+        online: network.online(),
+        kind: match network.kind {
+            NetworkKind::Wifi => LinkKind::Wifi,
+            NetworkKind::Cellular => LinkKind::Cellular,
+            NetworkKind::Wired => LinkKind::Wired,
+            NetworkKind::Other => LinkKind::Other,
+            NetworkKind::None => LinkKind::None,
+            _ => LinkKind::Unknown,
+        },
+        expensive: network.expensive,
+        constrained: network.constrained,
+    }
+}
+
 fn app_error(e: sample_core::AppError) -> String {
     e.to_string()
 }
@@ -170,6 +231,7 @@ fn demo_remote_lessons() -> Vec<Lesson> {
 #[class]
 pub struct NativeApp {
     core: Arc<AppCore<Arc<MemoryStore>>>,
+    connectivity_started: bool,
 }
 
 #[class]
@@ -186,7 +248,33 @@ impl NativeApp {
         ));
         let core = Arc::new(AppCore::new(store));
         core.load_initial();
-        NativeApp { core }
+        // Initial connectivity fact (synchronous read); the live
+        // effect starts on first connectivity subscription below.
+        core.set_connectivity(core_connectivity(network()));
+        NativeApp {
+            core,
+            connectivity_started: false,
+        }
+    }
+
+    /// Subscribes to connectivity snapshots, and starts reporting
+    /// NSH's reactive `network()` fact into the core on first use.
+    pub fn on_connectivity(
+        &mut self,
+        listener: Callback<ConnectivitySnapshot>,
+    ) -> Stop {
+        if !self.connectivity_started {
+            self.connectivity_started = true;
+            let core = self.core.clone();
+            effect(move || {
+                core.set_connectivity(core_connectivity(network()));
+            });
+        }
+        let sub = self
+            .core
+            .connectivity()
+            .subscribe_local(move |state| listener.post(connectivity_snapshot(state)));
+        Stop::new(move || drop(sub))
     }
 
     /// Subscribes to profile snapshots. The listener is replayed the
