@@ -26,11 +26,6 @@ pub(crate) fn core_connectivity(network: Network) -> Connectivity {
     }
 }
 
-/// Report the current fact once, synchronously (composition time).
-pub(crate) fn report_initial(core: &AppCore<Arc<MemoryStore>>) {
-    core.set_connectivity(core_connectivity(network()));
-}
-
 /// Start live reporting: an effect re-runs whenever the platform
 /// route changes and pushes the fact into core. Started once, on
 /// first connectivity subscription (the effect needs a reactive

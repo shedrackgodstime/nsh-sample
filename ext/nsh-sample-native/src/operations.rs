@@ -32,7 +32,10 @@ impl NativeApp {
         ));
         let core = Arc::new(AppCore::new(store));
         core.load_initial();
-        platform::connectivity::report_initial(&core);
+        // NOTE: no reactive reads here — a sync constructor called
+        // from JS module scope has no reactive runtime (`network()`
+        // would panic). The initial connectivity fact arrives with
+        // the effect started by `on_connectivity`.
         core.set_push_registrar(platform::push::registrar(core.clone()));
         platform::push::start_events(core.clone());
         NativeApp {
