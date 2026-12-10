@@ -17,7 +17,7 @@ mod snapshots;
 
 use nsh_core::prelude::*;
 use sample_core::AppCore;
-use sample_domain::{Lesson, Profile};
+use sample_domain::{Bookmark, Lesson, Profile};
 use sample_storage::MemoryStore;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -57,6 +57,25 @@ pub(crate) fn demo_lessons() -> Vec<Lesson> {
 
 pub(crate) fn demo_remote_lessons() -> Vec<Lesson> {
     vec![demo_lesson("a"), demo_lesson("b"), demo_lesson("c")]
+}
+
+/// The composition root: the ONLY place in ext that names a
+/// concrete store or wires platform capabilities into core.
+/// (A real app constructs the same `AppCore` over its real store
+/// here; nothing else in ext changes.)
+pub(crate) fn compose_app() -> Arc<AppCore<Arc<MemoryStore>>> {
+    let store = Arc::new(MemoryStore::seeded(
+        Some(demo_profile("Amina")),
+        demo_lessons(),
+        vec![Bookmark {
+            lesson_id: "b".to_string(),
+        }],
+    ));
+    let core = Arc::new(AppCore::new(store));
+    core.load_initial();
+    core.set_push_registrar(platform::push::registrar(core.clone()));
+    platform::push::start_events(core.clone());
+    core
 }
 
 /// What TSX imports from `nsh-sample-native`.

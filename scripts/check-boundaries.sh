@@ -75,7 +75,13 @@ if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots.rs; then
   violation "snapshot converters invent defaults (copy core fields only)"
 fi
 
-# 9. src imports only NSH, the ext specifier, or relative paths.
+# 9. operations.rs never names a concrete store — composition
+#    (the only place allowed to) lives in lib.rs.
+if grep -rn "sample_storage" ext/nsh-sample-native/src/operations.rs; then
+  violation "operations.rs names a concrete store (composition belongs in lib.rs)"
+fi
+
+# 10. src imports only NSH, the ext specifier, or relative paths.
 if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"

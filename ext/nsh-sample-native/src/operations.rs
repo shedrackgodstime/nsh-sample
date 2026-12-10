@@ -1,8 +1,6 @@
 //! The whole TSX-facing surface of `NativeApp`: subscriptions
-//! (snapshot forwarding) and operations (core calls). Every method
-//! here is a one-line delegation to core — no logic of its own.
-
-//! The TSX-facing surface. Rules, enforced by
+//! (snapshot forwarding) and operations (core calls). Rules,
+//! enforced by
 //! `scripts/check-boundaries.sh`: every subscription goes through
 //! `subscribe_section`; every operation is a one-line delegation
 //! to core; no branching or string-formatting decisions here —
@@ -15,8 +13,6 @@ use crate::snapshots::{
 };
 use crate::{demo_profile, demo_remote_lessons, NativeApp};
 use nsh_core::prelude::*;
-use sample_core::AppCore;
-use sample_storage::MemoryStore;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -46,23 +42,12 @@ impl NativeApp {
     /// Creates the app core over a seeded in-memory store and runs
     /// the store-first initial load of every section.
     pub fn new() -> Self {
-        let store = Arc::new(MemoryStore::seeded(
-            Some(demo_profile("Amina")),
-            crate::demo_lessons(),
-            vec![sample_domain::Bookmark {
-                lesson_id: "b".to_string(),
-            }],
-        ));
-        let core = Arc::new(AppCore::new(store));
-        core.load_initial();
-        // NOTE: no reactive reads here — a sync constructor called
-        // from JS module scope has no reactive runtime (`network()`
-        // would panic). The initial connectivity fact arrives with
-        // the effect started by `on_connectivity`.
-        core.set_push_registrar(platform::push::registrar(core.clone()));
-        platform::push::start_events(core.clone());
+        // Composition (store choice + wiring) lives in lib.rs;
+        // this file never names a concrete store. No reactive
+        // reads here either: a sync constructor called from JS
+        // module scope has no reactive runtime.
         NativeApp {
-            core,
+            core: crate::compose_app(),
             connectivity_started: Arc::new(AtomicBool::new(false)),
         }
     }
