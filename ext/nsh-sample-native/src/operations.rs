@@ -2,6 +2,12 @@
 //! (snapshot forwarding) and operations (core calls). Every method
 //! here is a one-line delegation to core — no logic of its own.
 
+//! The TSX-facing surface. Rules, enforced by
+//! `scripts/check-boundaries.sh`: every subscription goes through
+//! `subscribe_section`; every operation is a one-line delegation
+//! to core; no branching or string-formatting decisions here —
+//! ext converts and forwards, crates decide.
+
 use crate::platform;
 use crate::snapshots::{
     bookmarks_snapshot, connectivity_snapshot, lessons_snapshot, profile_snapshot,
@@ -16,6 +22,23 @@ use std::sync::Arc;
 
 fn app_error(e: sample_core::AppError) -> String {
     e.to_string()
+}
+
+/// The one subscription path every section follows: subscribe to a
+/// core query, convert each snapshot, post it to TS. Sections add
+/// no variations of this — `check-boundaries.sh` enforces that this
+/// helper is the only `subscribe_local` call site in this file.
+fn subscribe_section<T, S>(
+    query: sample_core::ObservableQuery<T>,
+    convert: fn(&sample_core::QueryState<T>) -> S,
+    listener: Callback<S>,
+) -> Stop
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+    S: JsValue + 'static,
+{
+    let sub = query.subscribe_local(move |state| listener.post(convert(state)));
+    Stop::new(move || drop(sub))
 }
 
 #[class]
@@ -48,29 +71,17 @@ impl NativeApp {
     /// current snapshot, then receives every change. The returned
     /// stop function unsubscribes.
     pub fn on_profile(&mut self, listener: Callback<ProfileSnapshot>) -> Stop {
-        let sub = self
-            .core
-            .observe_profile()
-            .subscribe_local(move |state| listener.post(profile_snapshot(state)));
-        Stop::new(move || drop(sub))
+        subscribe_section(self.core.observe_profile(), profile_snapshot, listener)
     }
 
     /// Subscribes to lessons snapshots; see `on_profile`.
     pub fn on_lessons(&mut self, listener: Callback<LessonsSnapshot>) -> Stop {
-        let sub = self
-            .core
-            .observe_lessons()
-            .subscribe_local(move |state| listener.post(lessons_snapshot(state)));
-        Stop::new(move || drop(sub))
+        subscribe_section(self.core.observe_lessons(), lessons_snapshot, listener)
     }
 
     /// Subscribes to bookmarks snapshots; see `on_profile`.
     pub fn on_bookmarks(&mut self, listener: Callback<BookmarksSnapshot>) -> Stop {
-        let sub = self
-            .core
-            .observe_bookmarks()
-            .subscribe_local(move |state| listener.post(bookmarks_snapshot(state)));
-        Stop::new(move || drop(sub))
+        subscribe_section(self.core.observe_bookmarks(), bookmarks_snapshot, listener)
     }
 
     /// Subscribes to connectivity snapshots, and starts reporting
@@ -87,10 +98,11 @@ impl NativeApp {
                 app.core.clone(),
                 &app.connectivity_started,
             );
-            let sub = app.core.connectivity().subscribe_local(
-                move |state| listener.post(connectivity_snapshot(state)),
-            );
-            Stop::new(move || drop(sub))
+            subscribe_section(
+                app.core.connectivity(),
+                connectivity_snapshot,
+                listener,
+            )
         })
     }
 

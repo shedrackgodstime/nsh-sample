@@ -58,7 +58,24 @@ if grep -rn "format!" ext/nsh-sample-native/src/operations.rs ext/nsh-sample-nat
   violation "ext composes strings (copy is core's; ext converts only)"
 fi
 
-# 6. src imports only NSH, the ext specifier, or relative paths.
+# 6. Every ext subscription goes through the one helper in
+#    operations.rs (subscribe_section) — no per-section variants.
+count=$(grep -c "subscribe_local(" ext/nsh-sample-native/src/operations.rs || true)
+if [ "$count" != "1" ]; then
+  violation "ext subscriptions must all use subscribe_section (found $count subscribe_local calls)"
+fi
+
+# 7. operations.rs contains no decisions: no if/match (logic in crates).
+if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/operations.rs; then
+  violation "ext operations contain decisions (logic lives in crates)"
+fi
+
+# 8. Snapshot converters copy core fields only — no invented defaults.
+if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots.rs; then
+  violation "snapshot converters invent defaults (copy core fields only)"
+fi
+
+# 9. src imports only NSH, the ext specifier, or relative paths.
 if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"
