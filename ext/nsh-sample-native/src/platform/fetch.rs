@@ -5,12 +5,11 @@
 //! `lib.rs` — a real transport fetches real bytes instead.
 
 use nsh_core::prelude::*;
-use sample_core::AppCore;
-use sample_storage::MemoryStore;
+use sample_core::ComposedApp;
 use std::sync::Arc;
 use std::time::Duration;
 
-type Core = Arc<AppCore<Arc<MemoryStore>>>;
+type Core = Arc<ComposedApp>;
 
 fn app_error(e: sample_core::AppError) -> String {
     e.to_string()
@@ -25,7 +24,7 @@ pub(crate) async fn refresh_lessons(core: Core) -> Result<(), String> {
         Err(_) => return Ok(()),
     };
     timer(Duration::from_millis(30)).await;
-    core.commit_lessons(crate::demo_remote_lessons())
+    core.commit_lessons(demo_remote_lessons())
         .map_err(app_error)
         .inspect_err(|e| core.fail_lessons_refresh(token, e.clone()))
 }
@@ -37,7 +36,35 @@ pub(crate) async fn refresh_profile(core: Core) -> Result<(), String> {
         Err(_) => return Ok(()),
     };
     timer(Duration::from_millis(30)).await;
-    core.commit_profile(crate::demo_profile("Amina"))
+    core.commit_profile(demo_profile("Amina"))
         .map_err(app_error)
         .inspect_err(|e| core.fail_profile_refresh(token, e.clone()))
+}
+
+// Demo transport payloads (sample only): a real transport returns
+// the server's actual values instead. Kept here, with fetching,
+// never in operations or core logic.
+
+fn demo_profile(name: &str) -> sample_domain::Profile {
+    sample_domain::Profile {
+        id: "u1".to_string(),
+        name: name.to_string(),
+    }
+}
+
+fn demo_remote_lessons() -> Vec<sample_domain::Lesson> {
+    vec![
+        sample_domain::Lesson {
+            id: "a".to_string(),
+            title: "Lesson a".to_string(),
+        },
+        sample_domain::Lesson {
+            id: "b".to_string(),
+            title: "Lesson b".to_string(),
+        },
+        sample_domain::Lesson {
+            id: "c".to_string(),
+            title: "Lesson c".to_string(),
+        },
+    ]
 }

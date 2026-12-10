@@ -7,12 +7,11 @@
 //! core is deferred until core handles those events.
 
 use nsh_core::prelude::*;
-use sample_core::{AppCore, PushRegistrar};
-use sample_storage::MemoryStore;
+use sample_core::{ComposedApp, PushRegistrar};
 use std::sync::Arc;
 
 pub struct NshPushRegistrar {
-    core: Arc<AppCore<Arc<MemoryStore>>>,
+    core: Arc<ComposedApp>,
 }
 
 impl PushRegistrar for NshPushRegistrar {
@@ -30,7 +29,7 @@ impl PushRegistrar for NshPushRegistrar {
 
 /// The registrar injected into core at composition.
 pub(crate) fn registrar(
-    core: Arc<AppCore<Arc<MemoryStore>>>,
+    core: Arc<ComposedApp>,
 ) -> Arc<dyn PushRegistrar> {
     Arc::new(NshPushRegistrar { core })
 }
@@ -38,7 +37,7 @@ pub(crate) fn registrar(
 /// Forward push-token events into core for the app's lifetime.
 /// (Observer registration is append-only in nsh-extra; starting it
 /// once at composition is the intended lifetime.)
-pub(crate) fn start_events(core: Arc<AppCore<Arc<MemoryStore>>>) {
+pub(crate) fn start_events(core: Arc<ComposedApp>) {
     nsh_extra::push::on_event(move |event| {
         if let nsh_extra::push::PushEvent::Token(token) = event {
             core.on_push_token(token.as_str().to_string());

@@ -4,8 +4,7 @@
 
 use nsh_core::platform::{Network, NetworkKind};
 use nsh_core::prelude::*;
-use sample_core::{AppCore, Connectivity, LinkKind};
-use sample_storage::MemoryStore;
+use sample_core::{ComposedApp, Connectivity, LinkKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,7 +30,7 @@ pub(crate) fn core_connectivity(network: Network) -> Connectivity {
 /// first connectivity subscription (the effect needs a reactive
 /// context, which a TS subscription call provides).
 pub(crate) fn start_reporting(
-    core: Arc<AppCore<Arc<MemoryStore>>>,
+    core: Arc<ComposedApp>,
     started: &AtomicBool,
 ) {
     if started.swap(true, Ordering::SeqCst) {

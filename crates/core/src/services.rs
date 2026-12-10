@@ -4,7 +4,7 @@
 //! (validate, toggle direction) live here in core — callers send
 //! unconditional intents and render resulting snapshots.
 
-use crate::{AppCore, AppError, AppResult, LessonQuery};
+use crate::{AppCore, AppError, AppResult, LessonQuery, ProfileQuery};
 use sample_domain::{Bookmark, Profile};
 use sample_storage::Store;
 
@@ -22,6 +22,22 @@ impl<S: Store> AppCore<S> {
             id: profile.id.clone(),
             name: name.to_string(),
         })?)
+    }
+
+    /// Rename the current profile (id preserved from stored state).
+    pub fn rename_profile(&self, name: &str) -> AppResult<()> {
+        let current = self
+            .obs
+            .execute(ProfileQuery)
+            .map_err(AppError::QueryFailed)?
+            .unwrap_or(Profile {
+                id: "u1".to_string(),
+                name: name.to_string(),
+            });
+        self.save_profile(&Profile {
+            id: current.id,
+            name: name.to_string(),
+        })
     }
 
     pub fn bookmark_lesson(&self, lesson_id: &str) -> AppResult<()> {

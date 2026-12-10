@@ -30,7 +30,7 @@ pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};
 pub use queries::{ChangeBus, ChangeSet, Query, QueryManager, QueryState, Status};
 
 use sample_domain::{Bookmark, Lesson, LessonView, Profile};
-use sample_storage::Store;
+use sample_storage::{MemoryStore, Store};
 use std::sync::{Arc, Mutex};
 
 /// Connectivity-fed state: latest reported fact plus refresh
@@ -290,4 +290,39 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
             None => None,
         })
     }
+}
+
+/// The composed sample app type. Host adapters hold this alias and
+/// never name a concrete store: composition (store choice, initial
+/// load) lives behind `compose` below, mirroring how a real app
+/// crate owns its `compose_*` entry point over platform stores.
+pub type ComposedApp = AppCore<Arc<MemoryStore>>;
+
+/// The one composition entry: build the app over its store and run
+/// the store-first initial load. A real app selects its store
+/// implementation here (by platform/target); callers pass only
+/// platform-neutral inputs such as a data directory.
+pub fn compose() -> ComposedApp {
+    let store = Arc::new(MemoryStore::seeded(
+        Some(Profile {
+            id: "u1".to_string(),
+            name: "Amina".to_string(),
+        }),
+        vec![
+            Lesson {
+                id: "a".to_string(),
+                title: "Lesson a".to_string(),
+            },
+            Lesson {
+                id: "b".to_string(),
+                title: "Lesson b".to_string(),
+            },
+        ],
+        vec![Bookmark {
+            lesson_id: "b".to_string(),
+        }],
+    ));
+    let core = AppCore::new(store);
+    core.load_initial();
+    core
 }

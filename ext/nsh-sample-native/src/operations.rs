@@ -11,7 +11,7 @@ use crate::snapshots::{
     bookmarks_snapshot, connectivity_snapshot, lessons_snapshot, profile_snapshot,
     BookmarksSnapshot, ConnectivitySnapshot, LessonsSnapshot, ProfileSnapshot,
 };
-use crate::{demo_profile, NativeApp};
+use crate::NativeApp;
 use nsh_core::prelude::*;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -42,12 +42,12 @@ impl NativeApp {
     /// Creates the app core over a seeded in-memory store and runs
     /// the store-first initial load of every section.
     pub fn new() -> Self {
-        // Composition (store choice + wiring) lives in lib.rs;
-        // this file never names a concrete store. No reactive
-        // reads here either: a sync constructor called from JS
-        // module scope has no reactive runtime.
+        // Composition lives in lib.rs/core; no reactive reads here:
+        // a sync constructor called from JS module scope has no
+        // reactive runtime. The initial connectivity fact arrives
+        // with the effect started by `on_connectivity`.
         NativeApp {
-            core: crate::compose_app(),
+            core: crate::wire_core(),
             connectivity_started: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -94,7 +94,7 @@ impl NativeApp {
     /// Saves the profile name; resolves when committed locally.
     /// On failure the error message is the core's, unchanged.
     pub fn save_profile(&mut self, name: String) -> Result<(), String> {
-        self.core.save_profile(&demo_profile(&name)).map_err(app_error)
+        self.core.rename_profile(&name).map_err(app_error)
     }
 
     /// Toggles a lesson's bookmark; the direction decision is

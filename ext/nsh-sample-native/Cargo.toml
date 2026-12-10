@@ -13,4 +13,3 @@ log = "0.4"
 nsh-base = { version = "0.9.0", default-features = false }
 sample-core = { path = "../../crates/core" }
 sample-domain = { path = "../../crates/domain" }
-sample-storage = { path = "../../crates/storage" }

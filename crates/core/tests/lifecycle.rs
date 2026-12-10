@@ -382,6 +382,18 @@ fn save_profile_validation_lives_in_core() {
 }
 
 #[test]
+fn compose_returns_a_loaded_app() {
+    // Host adapters call exactly this: no store type ever named.
+    let core = sample_core::compose();
+    let profile = core.observe_profile().snapshot();
+    assert_eq!(profile.status, Status::Ready);
+    assert_eq!(profile.data.unwrap().name, "Amina");
+    let lessons = core.observe_lessons().snapshot();
+    assert_eq!(lessons.data.as_ref().unwrap().len(), 2);
+    assert!(lessons.data.unwrap()[1].bookmarked, "seeded bookmark on b");
+}
+
+#[test]
 fn identical_refresh_settles_with_refreshing_events_but_no_data_change() {
     let (core, _store) = loaded();
     let p = core.observe_profile();
