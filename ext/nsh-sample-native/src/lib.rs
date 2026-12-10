@@ -4,7 +4,10 @@
 //! - `snapshots` — JsObject snapshot types + core→TS conversion
 //! - `operations` — the TSX-facing surface (subscriptions + calls)
 //! - `platform/` — NSH capability implementations behind core-owned
-//!   ports (connectivity, push, …), one file per capability
+//!   ports (connectivity, push, …), one file per capability;
+//!   generic plumbing only, no app-section knowledge
+//! - `demo` — sample-only payload fixtures (deleted with real
+//!   transports in a real app)
 //!
 //! This crate owns no application state and no policy: it holds the
 //! composed `ComposedApp` (built by core's `compose()`), forwards
@@ -12,6 +15,7 @@
 //! names a concrete store — composition lives in core. Replacing
 //! NSH means replacing this crate; `crates/` does not change.
 
+mod demo;
 mod operations;
 pub mod platform;
 mod snapshots;

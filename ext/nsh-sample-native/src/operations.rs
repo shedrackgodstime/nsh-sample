@@ -124,17 +124,41 @@ impl NativeApp {
         connectivity_snapshot(&self.core.connectivity().snapshot())
     }
 
-    /// Refreshes the profile from the remote via the fetch
-    /// transport (`platform/fetch.rs`); core owns gate/policy.
+    /// Refreshes the profile from the remote via the generic
+    /// fetch transport (`platform/fetch.rs`); the offline gate,
+    /// commit and failure policy are core's. (Demo payload: see
+    /// `demo.rs`, sample only.)
     pub async fn refresh_profile(this: Instance<Self>) -> Result<(), String> {
         let core = this.with(|a| a.core.clone());
-        platform::fetch::refresh_profile(core).await
+        let begin = core.begin_profile_refresh_gated();
+        let core2 = core.clone();
+        platform::fetch::run(
+            begin,
+            async {
+                timer(std::time::Duration::from_millis(30)).await;
+                Ok::<_, String>(crate::demo::demo_profile("Amina"))
+            },
+            move |v| core2.commit_profile(v).map_err(app_error),
+            move |token, msg| core.fail_profile_refresh(token, msg),
+        )
+        .await
     }
 
     /// Refreshes lessons from the remote; see `refresh_profile`.
     pub async fn refresh_lessons(this: Instance<Self>) -> Result<(), String> {
         let core = this.with(|a| a.core.clone());
-        platform::fetch::refresh_lessons(core).await
+        let begin = core.begin_lessons_refresh_gated();
+        let core2 = core.clone();
+        platform::fetch::run(
+            begin,
+            async {
+                timer(std::time::Duration::from_millis(30)).await;
+                Ok::<_, String>(crate::demo::remote_lessons())
+            },
+            move |v| core2.commit_lessons(v).map_err(app_error),
+            move |token, msg| core.fail_lessons_refresh(token, msg),
+        )
+        .await
     }
 
     /// Starts push registration with the platform push service.

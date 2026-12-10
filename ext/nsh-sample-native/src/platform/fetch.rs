@@ -1,70 +1,44 @@
-//! Fetch transport for refreshes: begin (core gate) → fetch
-//! (here, the network) → commit/fail (core). Sequencing lives
-//! here; decisions (offline gate, retry policy, messages) live
-//! in core. Demo payloads come from the composition fixtures in
-//! `lib.rs` — a real transport fetches real bytes instead.
+//! Generic refresh transport driver: sequence begin → fetch →
+//! commit/fail over caller-supplied steps. This module knows no
+//! section, type, or policy — the core-owned gated begin decides
+//! offline behavior, the caller's fetch supplies the value, and
+//! commit/fail are core steps. Transport sequencing only.
 
-use nsh_core::prelude::*;
-use sample_core::ComposedApp;
-use std::sync::Arc;
-use std::time::Duration;
+use std::future::Future;
 
-type Core = Arc<ComposedApp>;
-
-fn app_error(e: sample_core::AppError) -> String {
-    e.to_string()
-}
-
-/// Lessons refresh transport. `Err` from the gated begin means
-/// core already failed the query honestly (offline) — transport
-/// stops and reports success-to-caller: the snapshot shows it.
-pub(crate) async fn refresh_lessons(core: Core) -> Result<(), String> {
-    let token = match core.begin_lessons_refresh_gated() {
+/// Run one gated refresh:
+/// - `begin` Err means core already failed the snapshot honestly
+///   (e.g. offline) — stop, caller succeeds (see snapshot).
+/// - fetch Err → `fail(token, msg)`, caller succeeds (the query
+///   snapshot carries the failure, like sync refresh semantics).
+/// - fetch Ok → `commit(value)`; a commit Err also fails the
+///   query with that message and is returned to the caller.
+pub(crate) async fn run<T, Fut, Commit, Fail>(
+    begin: Result<u64, String>,
+    fetch: Fut,
+    commit: Commit,
+    fail: Fail,
+) -> Result<(), String>
+where
+    Fut: Future<Output = Result<T, String>>,
+    Commit: FnOnce(T) -> Result<(), String>,
+    Fail: FnOnce(u64, String),
+{
+    let token = match begin {
         Ok(token) => token,
         Err(_) => return Ok(()),
     };
-    timer(Duration::from_millis(30)).await;
-    core.commit_lessons(demo_remote_lessons())
-        .map_err(app_error)
-        .inspect_err(|e| core.fail_lessons_refresh(token, e.clone()))
-}
-
-/// Profile refresh transport; see `refresh_lessons`.
-pub(crate) async fn refresh_profile(core: Core) -> Result<(), String> {
-    let token = match core.begin_profile_refresh_gated() {
-        Ok(token) => token,
-        Err(_) => return Ok(()),
-    };
-    timer(Duration::from_millis(30)).await;
-    core.commit_profile(demo_profile("Amina"))
-        .map_err(app_error)
-        .inspect_err(|e| core.fail_profile_refresh(token, e.clone()))
-}
-
-// Demo transport payloads (sample only): a real transport returns
-// the server's actual values instead. Kept here, with fetching,
-// never in operations or core logic.
-
-fn demo_profile(name: &str) -> sample_domain::Profile {
-    sample_domain::Profile {
-        id: "u1".to_string(),
-        name: name.to_string(),
+    match fetch.await {
+        Ok(value) => match commit(value) {
+            Ok(()) => Ok(()),
+            Err(message) => {
+                fail(token, message.clone());
+                Err(message)
+            }
+        },
+        Err(message) => {
+            fail(token, message);
+            Ok(())
+        }
     }
-}
-
-fn demo_remote_lessons() -> Vec<sample_domain::Lesson> {
-    vec![
-        sample_domain::Lesson {
-            id: "a".to_string(),
-            title: "Lesson a".to_string(),
-        },
-        sample_domain::Lesson {
-            id: "b".to_string(),
-            title: "Lesson b".to_string(),
-        },
-        sample_domain::Lesson {
-            id: "c".to_string(),
-            title: "Lesson c".to_string(),
-        },
-    ]
 }

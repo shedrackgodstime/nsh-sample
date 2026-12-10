@@ -81,7 +81,14 @@ if grep -rn "sample_storage" ext/nsh-sample-native/src/operations.rs; then
   violation "operations.rs names a concrete store (composition belongs in lib.rs)"
 fi
 
-# 10. Ext never names a concrete store: composition (store choice)
+# 10. platform/ knows no app sections: no domain type names there
+#     (ports/capability types only — how a capability is used is
+#     decided in crates, wired in operations).
+if grep -rn "Lesson\|Profile\|Bookmark" ext/nsh-sample-native/src/platform; then
+  violation "platform/ knows app sections (it must stay generic capability plumbing)"
+fi
+
+# 11. Ext never names a concrete store: composition (store choice)
 #     lives in core's compose(); ext only holds ComposedApp.
 if grep -rn "sample_storage" ext/nsh-sample-native/src; then
   violation "ext names a concrete store (composition lives in core)"
