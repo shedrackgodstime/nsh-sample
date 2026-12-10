@@ -10,7 +10,9 @@ import { signal } from "nsh";
 export function useActionError() {
   const opError = signal<string | null>(null);
 
-  const act = (fn: () => void | Promise<void>) => {
+  // Return values are ignored by design: intent results arrive
+  // as updated snapshots, never as values to render from.
+  const act = (fn: () => unknown) => {
     const show = (e: unknown) => {
       if (e instanceof Error) {
         opError.set(e.message);
