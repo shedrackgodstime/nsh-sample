@@ -137,9 +137,18 @@ if grep -rn '"Amina"\|"Lesson' ext/nsh-sample-native/src/operations.rs; then
   violation "operations.rs contains demo content literals"
 fi
 
-# 13. Connectivity kind crosses as a typed union, never raw String.
-if grep -rn "pub kind: String" ext/nsh-sample-native/src/snapshots.rs; then
-  violation "connectivity kind must be a PropEnum, not String"
+# 13. Vocabularies cross as generated PropEnum unions, never raw
+#     String fields (connectivity kind, diagnostics category/
+#     outcome/changed keys) — TS compares typed unions, and the
+#     Rust converters are exhaustive over core enums.
+if grep -rnE "pub (kind|category|outcome): String|changed_keys: Vec<String>" ext/nsh-sample-native/src/snapshots.rs; then
+  violation "snapshot vocabularies must be PropEnum unions, not String"
+fi
+
+# 13b. The status union has one declaration (generated StatusValue);
+#      hand-written status unions in TS are drift by construction.
+if grep -rnE 'SectionStatus = "' src; then
+  violation "status union re-declared in TS (alias the generated StatusValue)"
 fi
 
 # 14. platform/ enumerates no NSH variants: facts cross by name

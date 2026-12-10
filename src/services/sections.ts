@@ -1,6 +1,6 @@
 import { cleanup, computed, resource, signal } from "nsh";
 import { nativeApp } from "./native";
-import type { SectionStatus, SectionView } from "../ui/data-slot";
+import type { SectionView } from "../ui/data-slot";
 import type {
   BookmarkData,
   BookmarksSnapshot,
@@ -14,6 +14,7 @@ import type {
   ProfileSnapshot,
   SessionData,
   SessionSnapshot,
+  StatusValue,
 } from "./native";
 
 /**
@@ -24,7 +25,7 @@ import type {
  * Subscription lives exactly as long as the calling component.
  */
 interface RawSnapshot<D> {
-  status: SectionStatus;
+  status: StatusValue;
   refreshing: boolean;
   canRetry: boolean;
   error?: string | null;
