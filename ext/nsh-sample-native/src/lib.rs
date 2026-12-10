@@ -9,6 +9,7 @@
 //! It owns no use-case orchestration or application policy. Replacing
 //! NSH means replacing this adapter; the Rust application remains.
 
+mod components;
 mod host;
 mod operations;
 pub mod platform;
@@ -33,4 +34,5 @@ pub struct NativeApp {
 #[native_module("nsh-sample-native")]
 fn native(registry: &mut Registry) {
     registry.class::<NativeApp>();
+    components::register(registry);
 }

@@ -2646,8 +2646,1093 @@ Store changes
 
 This also means your services can be tested independently of NSH, and your repository can be tested independently of the UI.
 
+You:
+Why should we call it reactive/ ?
+
+ChatGPT:
+reactive/ describes the implementation mechanism, not the responsibility itself.
+It contains observable queries, change notifications and query state management. But that doesn't necessarily make it the best name.
+I'd consider observation/ or dataflow/, but I prefer observation/ if its responsibility is specifically keeping consumers informed when data changes.
+For example:
+core/
+├── domain/
+├── repository/
+├── services/
+├── runtime/
+└── observation/
+    ├── query.rs
+    ├── query_state.rs
+    ├── query_manager.rs
+    └── change.rs
+
+The distinction:
+
+reactive/ — emphasizes automatic propagation of changes.
+observation/ — emphasizes observing data and receiving updates.
+queries/ — emphasizes reading data, including observable reads.
+
+My preference: observation/. It describes the responsibility without tying the architecture to NSH's reactive programming terminology.
+
+You:
+How the writes will be?
+
+ChatGPT:
+Writes should be explicit application operations, not part of the observation system.
+For example, when a user bookmarks a lesson:
+1. UI initiates the operation
+async function bookmarkLesson(lessonId: string) {
+    await native.bookmarkLesson(lessonId);
+}
+
+The UI expresses intent. It doesn't construct storage operations.
+2. NSH extension forwards the request
+pub async fn bookmark_lesson(
+    &self,
+    lesson_id: String,
+) -> Result<(), NativeError> {
+    self.core.bookmark_lesson(lesson_id).await?;
+    Ok(())
+}
+
+3. Core handles the application operation
+impl AppCore {
+    pub async fn bookmark_lesson(
+        &self,
+        lesson_id: String,
+    ) -> Result<(), AppError> {
+        let lesson = self.repository
+            .get_lesson(&lesson_id)
+            .await?
+            .ok_or(AppError::LessonNotFound)?;
+
+        let bookmark = Bookmark::from(lesson);
+
+        self.repository.save_bookmark(bookmark).await?;
+
+        Ok(())
+    }
+}
+
+Core owns the application logic and decides what needs to happen.
+4. Repository performs the write
+impl RepositoryImpl {
+    pub async fn save_bookmark(
+        &self,
+        bookmark: Bookmark,
+    ) -> Result<(), RepoError> {
+        self.storage.save_bookmark(bookmark).await?;
+
+        self.changes.publish(vec![
+            DataKey::Bookmarks,
+        ]);
+
+        Ok(())
+    }
+}
+
+The notification is published only after a successful write.
+5. Observation handles the resulting change
+bookmarkLesson("lesson-123")
+        │
+        ▼
+     Core
+        │
+        ▼
+   Repository
+        │
+        ▼
+      Store
+        │
+        ▼
+ Change notification
+        │
+        ▼
+  Observation
+        │
+        ▼
+ Bookmarks query reruns
+        │
+        ▼
+ NSH reactive state updates
+        │
+        ▼
+      TSX
+
+6. What about different kinds of writes?
+I'd distinguish them by application intent:
+
+
+
+Operation
+Core API
+
+
+
+Save bookmark
+bookmark_lesson()
+
+
+Remove bookmark
+remove_bookmark()
+
+
+Complete lesson
+complete_lesson()
+
+
+Update profile
+update_profile()
+
+
+Import lessons
+import_lessons()
+
+
+These operations can be exposed through Core services or directly through AppCore, depending on how large the application becomes.
+One important point: not every write needs a separate service. Simple CRUD operations can live directly in a repository-facing application service. More involved operations belong in dedicated services.
+The architecture remains:
+
+Core operations: Decide what should happen.
+Repository: Owns all store access and publishes successful changes.
+Observation: Keeps query consumers up to date.
+NSH: Exposes reactive state to the UI.
+
+You:
+Best name for it? observation?
+
+ChatGPT:
+I'd choose queries/, not observation/.
+Reason: its primary responsibility is managing data reads and their lifecycle. Observation is a mechanism those queries use to stay current.
+core/
+├── repository/
+├── services/
+├── runtime/
+└── queries/
+    ├── mod.rs
+    ├── query.rs
+    ├── state.rs
+    ├── manager.rs
+    └── change.rs
+
+Keep writes in services/ (or directly in core for simple operations).
+My ranking:
+
+queries/ — clearest responsibility.
+observation/ — emphasizes subscriptions.
+reactive/ — emphasizes implementation technique.
+
+I'd settle on queries/.
+
+You:
+So all ui reads will go through it?
+
+ChatGPT:
+Yes. All UI reads of application data should go through Core's query interface.
+The UI should never read from the repository or storage directly.
+For example:
+TSX
+ ├── observe_profile()
+ ├── observe_lessons()
+ └── observe_bookmarks()
+          │
+          ▼
+       NSH bridge
+          │
+          ▼
+      Core queries
+          │
+          ▼
+      Repository
+          │
+          ▼
+         Store
+
+There are two kinds of reads:
+
+Observable reads: Data displayed by the UI. These go through queries/ and automatically update when relevant data changes.
+One-off reads: Data needed for an operation, validation, or internal service logic. These can access the repository through Core without creating an observable query.
+
+For example, checking whether a lesson exists before bookmarking it doesn't need a UI subscription.
+Rule: UI data reads go through observable queries; application-internal reads can use the repository through Core.
+
+You:
+How the One-off reads should look like for consistency reasons
+
+ChatGPT:
+For consistency, I'd expose one read interface in Core, with two execution styles:
+
+observe() — for UI reads that need automatic updates.
+execute() — for one-off reads that return a result once.
+
+Both use the same query definitions and repository.
+1. Define queries once
+pub struct LessonQuery {
+    pub id: String,
+}
+
+impl LessonQuery {
+    pub async fn execute(
+        &self,
+        repository: &dyn Repository,
+    ) -> Result<Option<Lesson>, QueryError> {
+        Ok(repository.get_lesson(&self.id).await?)
+    }
+}
+
+The query defines what data is requested, independently of who requests it.
+2. One-off read
+Inside a Core service:
+pub async fn bookmark_lesson(
+    &self,
+    lesson_id: String,
+) -> Result<(), AppError> {
+    let lesson = self.queries
+        .execute(LessonQuery {
+            id: lesson_id,
+        })
+        .await?
+        .ok_or(AppError::LessonNotFound)?;
+
+    self.repository
+        .save_bookmark(Bookmark::from(lesson))
+        .await?;
+
+    Ok(())
+}
+
+3. Observable read
+For the UI:
+let lesson = core.queries.observe(
+    LessonQuery {
+        id: lesson_id,
+    }
+);
+
+The same query definition, but now Core maintains its state and automatically reruns it when its dependencies change.
+4. Suggested structure
+core/
+├── repository/
+├── services/
+├── runtime/
+└── queries/
+    ├── mod.rs
+    ├── query.rs
+    ├── executor.rs
+    ├── observer.rs
+    └── state.rs
+
+The public interface could look like:
+core.queries.execute(query).await?;
+core.queries.observe(query);
+
+
+
+
+
+execute()
+observe()
+
+
+
+Returns
+Result once
+Observable state
+
+
+Loading lifecycle
+Caller awaits
+Managed by Core
+
+
+Automatic updates
+No
+Yes
+
+
+Typical consumer
+Services/runtime
+UI
+
+
+My preference: Reuse the same query definitions rather than creating separate query implementations for UI and services. This keeps read logic consistent and prevents two different implementations from drifting apart.
+
+You:
+Good.... Going on that already.....  Now let jump into unrelated.....
+Diagnosis and debugging when the app is running for dev purposes....   When running on Android or desktop, no way for us to see what actually going on in background, to know if it truly working as intended.....  In this case what do you think
+
+ChatGPT:
+I think this deserves its own subsystem. In fact, for an application with background runtimes, services, observable queries and storage operations, being able to inspect what the application is doing at runtime is essential for development.
+I'd introduce a Diagnostics system independent of NSH.
+The objective is to answer questions like:
+
+Is the background runtime actually running?
+Which tasks are currently executing?
+Did a task succeed, fail, or get stuck?
+When was data last refreshed?
+Why did a query not update?
+Did a repository operation actually reach storage?
+Which service produced an error?
+How long did an operation take?
+
+1. What I'd build
+I'd divide diagnostics into four parts.
+
+  
+    **1. Logging**
+    What happened?
+    Records application events, errors, warnings and debugging information.
+  
+  
+  
+    **2. Tracing**
+    How did it happen?
+    Follows an operation across services, repositories, queries and background tasks.
+  
+  
+  
+    **3. Runtime inspection**
+    What is happening right now?
+    Shows active tasks, query states, service status and recent failures.
+  
+  
+  
+    **4. Metrics**
+    How well is it working?
+    Tracks execution duration, failure counts, refresh frequency and other performance indicators.
+  
+2. Suggested architecture
+I'd give it its own crate, independent of NSH.
+crates/
+├── domain/
+├── storage/
+├── core/
+└── diagnostics/
+    └── src/
+        ├── lib.rs
+        ├── logging.rs
+        ├── tracing.rs
+        ├── events.rs
+        ├── metrics.rs
+        ├── tasks.rs
+        └── snapshots.rs
+
+ext/
+└── app-native/
+    └── src/
+        └── diagnostics.rs
+
+src/
+└── devtools/
+    ├── index.tsx
+    ├── tasks.tsx
+    ├── queries.tsx
+    ├── events.tsx
+    ├── logs.tsx
+    └── metrics.tsx
+
+The diagnostics crate collects information from the application. The NSH extension exposes it to the UI.
+Neither Core nor the diagnostics crate should depend on NSH.
+3. Use Rust's tracing ecosystem
+I'd start with these:
+
+
+
+Crate
+Responsibility
+
+
+
+tracing
+Structured application instrumentation
+
+
+tracing-subscriber
+Collect and filter tracing events
+
+
+tracing-appender
+Write logs to files
+
+
+metrics
+Application metrics
+
+
+tracing is particularly important because it supports structured events and spans.
+For example:
+use tracing::{info, instrument};
+
+#[instrument(skip(self))]
+pub async fn refresh_bookmarks(&self) -> Result<(), AppError> {
+    info!("Starting bookmark refresh");
+
+    let bookmarks = self.fetch_bookmarks().await?;
+
+    self.repository.replace_bookmarks(bookmarks).await?;
+
+    info!("Bookmark refresh completed");
+
+    Ok(())
+}
+
+A span can associate all events generated during this operation, making it easier to understand what happened.
+You can also attach fields:
+info!(
+    bookmark_count = bookmarks.len(),
+    "Bookmarks refreshed"
+);
+
+4. Runtime inspection: the particularly important part
+Logs alone aren't enough.
+Imagine opening your development diagnostics screen:
+
+  
+    **Application diagnostics**
+    Running
+  
+  
+    
+      
+        
+        Active tasks
+      
+    
+    
+      
+        
+        Completed tasks
+      
+    
+    
+      
+        
+        Active queries
+      
+    
+    
+      
+        
+        Unresolved errors
+      
+    
+  
+  **Background tasks**
+  {#each [{name:"Bookmark refresh",status:"Running",color:"success"},{name:"Lesson synchronization",status:"Completed",color:"success"},{name:"Notification worker",status:"Waiting",color:"secondary"},{name:"Cache maintenance",status:"Failed",color:"danger"}] as task}
+    
+      {task.name}
+      {task.status}
+    
+  {/each}
+  
+  **Recent events**
+  17:02:11 · Bookmark refresh started
+  17:02:12 · Repository write completed
+  17:02:12 · Bookmarks query invalidated
+  17:02:12 · Bookmarks query updated
+  17:02:15 · Cache maintenance failed
+  Illustrative development dashboard, not live application data.
+This requires a few things in your application.
+A. Task registry
+Every long-running background task should register itself.
+pub struct TaskInfo {
+    pub id: String,
+    pub name: String,
+    pub status: TaskStatus,
+    pub started_at: Option<DateTime<Utc>>,
+    pub last_completed_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+The registry should track task lifecycle:
+Registered
+    ↓
+Running
+    ↓
+Completed / Failed / Cancelled
+
+It should also distinguish a task that's waiting from one that's actually executing.
+B. Query inspection
+Since we've already designed observable queries, diagnostics can expose their state:
+pub struct QueryInfo {
+    pub name: String,
+    pub loading: bool,
+    pub refreshing: bool,
+    pub last_updated: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+You can then inspect whether a query was invalidated, executed and successfully updated.
+C. Event history
+Keep a bounded in-memory event buffer.
+For example:
+17:02:11  runtime.task.started
+17:02:12  repository.bookmarks.saved
+17:02:12  query.bookmarks.invalidated
+17:02:12  query.bookmarks.refreshed
+17:02:15  runtime.cache.failed
+
+This is especially useful for reproducing intermittent bugs.
+5. Android and desktop
+The diagnostics backend should be platform-independent. Only its output adapters need to differ.
+
+
+
+Platform
+Development output
+
+
+
+Android
+Logcat + in-app diagnostics
+
+
+Desktop
+Terminal/stderr + optional log files + in-app diagnostics
+
+
+The in-app diagnostics screen is particularly useful because you don't have to connect a debugger every time you want to inspect background activity.
+I'd also include an export option to collect logs and diagnostic snapshots into one report when investigating bugs.
+6. Development versus production
+I'd make diagnostics configurable:
+pub struct DiagnosticsConfig {
+    pub enabled: bool,
+    pub log_level: LogLevel,
+    pub retain_events: usize,
+    pub collect_metrics: bool,
+}
+
+Development builds can expose the full diagnostics interface.
+Production builds should have appropriate logging and error reporting, but shouldn't expose internal debugging screens or sensitive application data.
+Never log passwords, authentication tokens, private user content or other secrets.
+
+My recommendation
+I'd call the subsystem diagnostics.
+It should be a first-class part of your architecture, not a collection of println!() statements scattered across the application.
+I'd implement it in this order:
+
+Structured logging with tracing.
+Central event collection and bounded history.
+Background task registry.
+Observable query inspection.
+Metrics and performance measurements.
+NSH development diagnostics screen.
+
+One architectural principle I'd preserve: the diagnostics system observes the application; it must never become responsible for controlling application behaviour.
+That separation will make debugging much easier without contaminating your Core architecture.
+
+You:
+Is they a published Rust crate I can use? That already has all the features and more that actually help all solved already that I can make use of instead??
+
+ChatGPT:
+Yes. There are published Rust projects that already solve substantial parts of this problem. I would avoid building a diagnostics framework from scratch.
+However, there's an important distinction: runtime inspection, structured logging, distributed tracing and application-specific diagnostics are different capabilities. The strongest approach is to combine an established observability stack rather than expect one crate to understand your background tasks, repositories and queries automatically.
+1. Tokio Console — closest match to what you're describing
+
+  
+🖼️
+Generated image
+Tokio Console Rust async runtime debugger terminal interface tasks resources screenshot
+  
+    ****
+    My first recommendation
+    Open source · Rust · Interactive debugger
+    GitHub repository
+  
+This is much closer to your original requirement than a generic logging library.
+It provides:
+
+Live list of asynchronous tasks.
+Task execution and idle durations.
+Task polling information.
+Task details and source locations.
+Runtime resource inspection.
+Detection of tasks that appear stuck or spend too much time waiting.
+
+It consists of two parts:
+
+
+
+Component
+Purpose
+
+
+
+console-subscriber
+Instruments your application and exports runtime diagnostics
+
+
+tokio-console
+Connects to the application and displays those diagnostics
+
+
+Sources: 
+Important limitation: It requires Tokio runtime instrumentation, including Tokio's tracing feature and currently unstable Tokio APIs. It won't automatically understand your application-specific queries or repository operations. 
+2. The supporting observability ecosystem
+These are established crates, not things I'd recommend reimplementing.
+
+  
+    
+🖼️
+Generated image
+Rust tracing subscriber structured logs terminal output
+    
+      ** + `tracing-subscriber`**
+      Structured logs, spans, events and execution context.
+      Documentation · Subscriber
+    
+  
+  
+  
+    
+🖼️
+Generated image
+OpenTelemetry observability traces dashboard visualization
+    
+      ****
+      Standardized traces, metrics and telemetry export. Useful if you later want external observability tools.
+      Rust documentation
+    
+  
+  
+  
+    
+🖼️
+Generated image
+Grafana metrics monitoring dashboard
+    
+      ****
+      Counters, gauges and histograms for measuring application behaviour.
+      Documentation
+    
+  
+3. What I'd actually use in your architecture
+
+
+
+Requirement
+Existing solution
+
+
+
+Background Tokio task inspection
+Tokio Console
+
+
+Structured logs
+tracing
+
+
+Execution flow and timing
+tracing spans
+
+
+Performance measurements
+metrics
+
+
+External telemetry
+OpenTelemetry
+
+
+Application query state
+Your existing Core query manager
+
+
+Application-specific task status
+Your runtime's task lifecycle information
+
+
+The last two need instrumentation because no generic runtime debugger knows what a BookmarksQuery or LessonImportService means.
+My recommendation
+Start with Tokio Console + tracing before creating your own diagnostics subsystem.
+One thing I need to establish before recommending the exact integration: 
+Does NSH run your application on Tokio, or does it use a different async runtime?
+That determines whether Tokio Console can inspect your actual application runtime rather than just a separate runtime you create.
+
+You:
+Search online to answer that question...
+
+ChatGPT:
+NSH uses Tokio. More importantly, its documentation explicitly shows that asynchronous work runs through NSH's task system, and its current engine has a Tokio runtime integration.
+I checked the official NSH Rust documentation and repository.
+What the documentation establishes
+
+NSH provides spawn(async move { ... }) for asynchronous tasks. 
+NSH's engine exposes EngineConfig::runtime, which accepts an optional tokio::runtime::Handle. 
+The NSH Cargo workspace includes Tokio-based dependencies and engine components.
+
+Confirmed Tokio Console is relevant to NSH's runtime architecture.
+What this means for your diagnostics
+You can investigate this stack:
+
+  
+    
+    **Tokio runtime**
+  
+  NSH asynchronous execution
+  
+  
+    
+    **console-subscriber**
+  
+  Collects Tokio runtime instrumentation
+  
+  
+    
+    **tokio-console**
+  
+  Live task and runtime inspection
+Documentation: Tokio Console.
+One important qualification
+NSH's spawn() is the application-facing task API. The documentation doesn't establish that every NSH task is instrumented and visible to Tokio Console by default.
+You need to verify that the runtime used by your application is instrumented with the required Tokio tracing support. Also, NSH's runtime configuration and the feature request for externally supplied runtimes are separate matters; don't assume you can simply replace its runtime.
+My recommendation: Test Tokio Console against a minimal NSH Rust application first, before designing any custom runtime inspector. If it works, you get a substantial part of your development diagnostics without building it yourself.
+
+You:
+How should the diagnosis screen look like?
+
+ChatGPT:
+I'd design it as a Developer Diagnostics dashboard, accessible only in development builds.
+It shouldn't look like a conventional logging screen. It should let you understand the application's current health, inspect individual subsystems, and trace what happened when something goes wrong.
+1. Main diagnostics screen
+
+  
+    
+      
+        
+        **Diagnostics**
+      
+      Development
+    
+    
+      Application runtime
+      
+        
+        Healthy
+      
+    
+    
+      {#each [{n:"04",l:"Active tasks"},{n:"12",l:"Completed tasks"},{n:"03",l:"Active queries"},{n:"02",l:"Errors today"}] as item}
+        
+          
+            
+            {item.l}
+          
+        
+      {/each}
+    
+    
+      **Runtime**
+      
+        Async runtime
+        Tokio
+      
+      
+        Background workers
+        4 registered
+      
+      
+        Last activity
+        2 seconds ago
+      
+    
+  
+  
+    **Subsystems**
+    {#each [{name:"Runtime",detail:"4 active tasks",icon:"cpu",status:"Running",color:"success"},{name:"Queries",detail:"3 active · 1 refreshing",icon:"database",status:"Healthy",color:"success"},{name:"Repository",detail:"Last write 4s ago",icon:"hard-drive",status:"Healthy",color:"success"},{name:"Services",detail:"2 background services",icon:"workflow",status:"Running",color:"success"},{name:"Diagnostics",detail:"Event collection enabled",icon:"activity",status:"Active",color:"success"}] as item}
+      
+        
+          
+        
+        
+          **{item.name}**
+          {item.detail}
+        
+        {item.status}
+      
+    {/each}
+    
+    **Recent events**
+    {#each [{time:"12:04:21",event:"Bookmarks query refreshed",level:"INFO"},{time:"12:04:19",event:"Repository write completed",level:"INFO"},{time:"12:04:15",event:"Lesson import failed",level:"ERROR"}] as item}
+      
+        {item.time}
+        
+          {item.event}
+        
+        {item.level}
+      
+    {/each}
+    Illustrative data, not a live runtime connection.
+  
+2. Separate inspection sections
+I would use these sections rather than cramming everything into the dashboard.
+
+  {#each [{icon:"cpu",name:"Runtime",desc:"Async tasks, workers, task states, execution durations and stuck-task investigation."},{icon:"list-tree",name:"Tasks",desc:"Individual task details, lifecycle, parent operation, errors and execution history."},{icon:"database",name:"Queries",desc:"Observable queries, dependencies, cache state, refresh history and failures."},{icon:"hard-drive",name:"Repository",desc:"Read/write operations, durations, failures and affected data keys."},{icon:"workflow",name:"Services",desc:"Application services, background jobs, schedules and their current status."},{icon:"scroll-text",name:"Events & Logs",desc:"Searchable structured events, log levels, timestamps and trace correlation."},{icon:"chart-no-axes-combined",name:"Performance",desc:"Memory, CPU, operation latency, task counts and query execution timings."},{icon:"file-down",name:"Reports",desc:"Export diagnostic information for investigating bugs."}] as item,i}
+    
+      
+      
+        **{item.name}**
+        {item.desc}
+      
+      
+    
+    {#if i!==7}{/if}
+  {/each}
+3. The most important screens
+Runtime / Tasks
+You should be able to select a task and inspect:
+
+Task ID and name.
+Current status.
+When it started.
+How long it has been running.
+Last successful execution.
+Last failure and error details.
+Associated tracing spans.
+
+Queries
+This is especially important for your architecture.
+For example:
+
+
+
+Query
+State
+Last update
+
+
+
+Profile
+Ready
+2s ago
+
+
+Lessons
+Refreshing
+10s ago
+
+
+Bookmarks
+Error
+30s ago
+
+
+Selecting Bookmarks should show its dependencies, last execution, previous error and invalidation history.
+Events and logs
+I would make this a searchable timeline with filters:
+
+Errors
+Warnings
+Information
+Debug
+Trace
+
+Selecting an event should reveal its associated trace, task and operation where available.
+4. Desktop versus Android
+
+  
+    
+🖼️
+Generated image
+modern desktop developer observability dashboard dark theme monitoring sidebar metrics logs
+    **Desktop**<text size="xs" color="secondary">Sidebar navigation, multi-column dashboards, detailed event tables and expandable inspection panels.</text>
+
+  
+  
+    
+🖼️
+Generated image
+modern mobile dark developer monitoring application dashboard UI cards
+    **Android**<text size="xs" color="secondary">Compact overview, vertically stacked cards, searchable events and full-screen detail views.</text>
+
+  
+5. One architectural detail I'd insist on
+Don't make the diagnostics dashboard itself responsible for collecting everything.
+Use separate instrumentation sources:
+
+Tokio Console for Tokio runtime inspection.
+tracing for structured events and execution traces.
+metrics for performance measurements.
+Core for application-specific query, repository and service information.
+
+The diagnostics screen combines those sources into one coherent view.
+My preferred design: A small health overview as the landing screen, with dedicated Runtime, Tasks, Queries, Services, Events and Performance sections. Make it useful enough that when something behaves unexpectedly, you can investigate it without attaching a debugger or guessing what happened.
+
+You:
+It can be a tab, each tabs.......
+We have floating button on the right down side... When click push page.. Open with tabs  something like that.... Give me an image of how it should be
+
+ChatGPT:
+🖼️ [Generated image: "Modern Diagnostics Dashboard Interface" — PNG, 1.4 MB]
+
+ChatGPT:
+🖼️ [Generated image: "Developer Diagnostics Mobile Dashboard" — PNG, 1.7 MB]
+
+ChatGPT:
+The design uses a floating diagnostics button in the bottom-right corner. Tapping it pushes a dedicated Diagnostics page with horizontally scrollable tabs.
+Recommended layout
+
+Overview — application health, active tasks, queries, subsystem status.
+Runtime — Tokio runtime and active background tasks.
+Queries — observed queries, cached data, refresh state and errors.
+Repository — reads, writes and operation timings.
+Services — background services and their schedules.
+Logs — searchable event timeline.
+Performance — CPU, memory and execution timings.
+Reports — export diagnostic information.
+
+<AsyncImageGroup query={["mobile developer diagnostics dashboard app UI tabs overview runtime queries clean white blue interface","mobile app developer diagnostics runtime tasks queries logs performance UI design"]} aspectRatio="5:4" layout="bento"/>
+The second image's layout is the direction I'd use: each tab owns its inspection area, rather than squeezing everything into one dashboard. Keep the floating button available throughout the app, but show it only in development builds.
+
+You:
+what are the tab headers?
+
+ChatGPT:
+
+Overview
+Runtime
+Queries
+Repository
+Services
+Logs
+Performance
+Reports
+
+You:
+And what each should contains?
+
+ChatGPT:
+Diagnostics tabs and their contents
+1. Overview
+The general health of the application. A quick summary of everything happening.
+
+Application status: Healthy, Degraded, or Critical.
+Active background tasks.
+Active queries.
+Completed operations.
+Errors and warnings.
+Subsystem health.
+Recent events.
+Last application activity.
+
+2. Runtime
+Inspect the async runtime and its execution.
+
+Runtime type and version (e.g. Tokio).
+Active, idle, completed and failed tasks.
+Task names and IDs.
+Task execution duration.
+Task state: Running, Waiting, Completed, Failed.
+Runtime workers and resource information.
+Long-running or stalled tasks.
+Task panic information, if captured.
+
+Selecting a task should reveal its details and associated tracing spans.
+3. Queries
+Inspect the application's reactive data-reading system.
+
+Registered queries.
+Active query subscriptions.
+Query keys and dependencies.
+Current query state.
+Cached data availability.
+Initial loading vs background refreshing.
+Last execution and refresh duration.
+Invalidation history.
+Query errors.
+Number of subscribers.
+
+Selecting a query should show its execution history and what triggered its refresh.
+4. Repository
+Inspect data access and persistence operations.
+
+Read and write counts.
+Recent repository operations.
+Operation duration.
+Successful and failed operations.
+Transaction status.
+Storage errors.
+Data change notifications.
+Most frequently accessed data.
+
+Selecting an operation should show its details, duration and result.
+5. Services
+Inspect application-level background services.
+
+Registered services.
+Running, stopped, waiting and failed services.
+Service start time.
+Last successful execution.
+Last failure.
+Execution history.
+Scheduled or recurring jobs.
+Next scheduled execution.
+Retry information.
+
+Examples: synchronization, cache maintenance, notifications and data imports.
+6. Logs
+A searchable timeline of application events.
+
+Debug, Info, Warn and Error levels.
+Timestamp.
+Component or module.
+Event message.
+Associated task ID.
+Trace/span ID.
+Error details and stack traces where available.
+Filters by level, component and time.
+
+Selecting an event should reveal its full structured fields and related trace.
+7. Performance
+Measure resource consumption and application responsiveness.
+
+CPU usage.
+Memory usage.
+Active task count.
+Query execution latency.
+Repository operation latency.
+Service execution duration.
+Background task duration.
+Error rate.
+Historical performance trends.
+
+Use charts for measurements over time, not just static numbers.
+8. Reports
+Collect diagnostic information into a shareable report.
+
+Application version and build information.
+Platform and OS information.
+Runtime information.
+Active task snapshot.
+Query states and execution history.
+Repository operation statistics.
+Service statuses.
+Recent logs.
+Performance metrics.
+
+Provide options to export as JSON or a compressed diagnostic bundle.
+
+How the tabs relate
+These aren't eight independent systems. They are different inspection views into the same application.
+
+  
+    **Diagnostics**
+    Unified inspection interface
+  
+  
+    {#each [{name:"Overview",desc:"Health summary"},{name:"Runtime",desc:"Async execution"},{name:"Queries",desc:"Reactive reads"},{name:"Repository",desc:"Data operations"},{name:"Services",desc:"Background work"},{name:"Logs",desc:"Events and traces"},{name:"Performance",desc:"Resource metrics"},{name:"Reports",desc:"Diagnostic export"}] as item}
+      
+        
+          **{item.name}**
+          {item.desc}
+        
+      
+    {/each}
+  
+Important implementation distinction: tracing and Tokio Console can provide much of the runtime and event information. Queries, repository operations and services need explicit instrumentation from your Core architecture. The Diagnostics UI should consume this information; it should not become responsible for controlling those systems.
+
 If you want, I can:
 
-Explain naming of queries and mutations
-Expand on observable queries and mutations
-Describe simplifying core structure
+Generate a tabbed Diagnostics UI code example
+Suggest data structures for Diagnostics tabs
+Outline instrumenting Core architecture for Diagnostics
