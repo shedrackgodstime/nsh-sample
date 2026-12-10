@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-sample-native",
+      "version": "0.1.0",
+      "path": "ext/nsh-sample-native",
+      "module": "nsh-sample-native"
+    }
+  ]
+}

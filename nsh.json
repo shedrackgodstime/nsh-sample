@@ -1,0 +1,11 @@
+{
+  "name": "nsh-sample",
+  "id": "com.example.nshsample",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-sample-native": {
+      "path": "ext/nsh-sample-native"
+    }
+  }
+}

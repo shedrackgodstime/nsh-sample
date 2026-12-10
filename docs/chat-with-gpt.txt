@@ -1,0 +1,2653 @@
+Rust Project Tree
+
+==================
+
+You:
+Tree this
+crates/core,domain, etc #pure rust, it knows nothing of nsh.. And it has all the app's logics....
+ext/
+src/
+nsh.json
+
+ChatGPT:
+project/
+├── crates/
+│   ├── core/           # Core application logic
+│   ├── domain/         # Domain models, entities, value objects
+│   ├── services/       # Application services / use cases
+│   ├── storage/        # Persistence abstractions and implementations
+│   ├── network/        # Networking and communication
+│   └── ...             # Other pure Rust crates
+│
+├── ext/                # External integrations / extensions
+│
+├── src/                # NSH application layer
+│
+└── nsh.json            # NSH configuration
+
+Architectural boundary:
+
+crates/: Pure Rust. No NSH dependencies, imports, or awareness. Contains the application's domain and business logic.
+ext/: NSH extensions and framework integrations.
+src/: NSH-facing application layer. UI, presentation, reactive state, and framework-specific wiring.
+nsh.json: NSH project configuration.
+
+The dependency direction should be:
+       src/ (NSH)
+          │
+          ▼
+       ext/
+          │
+          ▼
+       crates/
+          │
+          ▼
+   Pure Rust logic
+
+One important distinction: crates/ should not depend on ext/ or src/. NSH is an adapter around your application, not the foundation of it.
+This gives you the freedom to replace NSH without rewriting your application's business logic.
+
+You:
+Read about what ext/ directory means in nsh
+
+ChatGPT:
+In NSH, ext/ has a very specific meaning. My previous interpretation was incorrect.
+According to the official NSH documentation on nshm, ext/ is where a TSX application keeps its own Rust extensions, packaged as NSH modules (nshm).
+It is not a general-purpose directory for arbitrary Rust crates.
+How NSH expects it to work
+my-app/
+├── App.tsx
+├── src/                       # TSX application modules
+│   ├── screens/
+│   ├── components/
+│   └── ...
+│
+├── ext/                       # App-owned Rust nshm crates
+│   └── my-app-native/
+│       ├── Cargo.toml
+│       └── src/
+│           └── lib.rs
+│
+├── nsh.json
+└── nsh.lock
+
+Each directory inside ext/ is an independent Rust crate with:
+
+Its own Cargo.toml.
+Its own dependencies and tests.
+An NSH #[native_module] registration.
+A typed interface exposed to TSX.
+
+The app registers these crates in nsh.json under dependencies, using their paths. NSH generates TypeScript declarations for their exported interfaces. 
+What this means for your architecture
+Your proposed crates/ directory and NSH's ext/ directory serve different purposes.
+
+
+
+Directory
+Responsibility
+
+
+
+crates/
+Pure Rust application logic
+
+
+ext/
+Rust-to-NSH integration
+
+
+src/
+TSX presentation and UI
+
+
+nsh.json
+NSH configuration
+
+
+Your architecture could therefore look like:
+project/
+├── crates/
+│   ├── domain/
+│   ├── core/
+│   ├── services/
+│   ├── storage/
+│   └── ...
+│
+├── ext/
+│   └── app-native/
+│       ├── Cargo.toml
+│       └── src/
+│           └── lib.rs
+│
+├── src/
+│   ├── screens/
+│   ├── components/
+│   └── ...
+│
+├── App.tsx
+└── nsh.json
+
+The important distinction:
+crates/ owns your application. ext/ exposes selected capabilities of that application to NSH.
+For example:
+TSX UI
+  │
+  ▼
+app-native (NSH adapter)
+  │
+  ▼
+core / services
+  │
+  ▼
+domain / storage
+
+This is a cleaner separation than putting all your Rust logic inside ext/.
+One implementation detail: app-native would depend on the pure Rust crates through Cargo path dependencies. Your domain and core crates would never need to know NSH exists.
+Sources: NSH — Project structure · NSH — An app's own Rust · NSH — Mixed template.
+
+You:
+Search where they mentioned crates in root
+
+ChatGPT:
+Found it. The relevant mention is in the official NSH documentation:
+Project structure — NSH
+It explicitly says:
+
+A TSX app is an entry and the modules it imports.
+
+It then describes src/ as having any layout you like, while ext/ holds the app's Rust nshm crates. 
+However, there's another important section:
+Building with Rust — Several crates
+It documents:
+{
+  "rust": ["native/charts", "native/storage"],
+  "root": "App"
+}
+
+And explains that an NSH app can split its Rust code into several crates, sharing code through Cargo path dependencies. Only crates listed under "rust" export modules to TSX. 
+What about crates/ at the root?
+I found no official documentation prescribing a root-level crates/ directory for an application.
+But NSH explicitly supports multiple Rust crates and shared Cargo dependencies.
+My conclusion: Your proposed root-level crates/ organization is a valid architectural choice, not an NSH convention. You can keep your pure Rust workspace there and expose only the necessary functionality through ext/.
+That is the separation you were looking for.
+
+You:
+So in my own case:
+project/
+├── crates/
+│   ├── domain/
+│   ├── core/
+│   ├── services/
+│   ├── storage/
+│   └── ...
+│
+├── ext/
+│   └── app-native/
+│       ├── Cargo.toml
+│       └── src/
+│           └── lib.rs
+│
+├── src/
+│   ├── screens/
+│   ├── components/
+│   └── ...
+│
+├── App.tsx
+└── nsh.json
+What ext should looks like?
+
+ChatGPT:
+For your architecture, ext/ should be a thin NSH integration layer, not another place where you implement business logic.
+NSH's official documentation confirms that each directory inside ext/ is an independent Rust nshm crate. Each has its own Cargo.toml and #[native_module] entry point. 
+Recommended structure
+ext/
+└── app-native/
+    ├── Cargo.toml
+    └── src/
+        ├── lib.rs
+        │
+        ├── modules/
+        │   ├── auth.rs
+        │   ├── user.rs
+        │   ├── sync.rs
+        │   └── storage.rs
+        │
+        ├── adapters/
+        │   ├── auth.rs
+        │   ├── user.rs
+        │   └── sync.rs
+        │
+        └── types/
+            ├── auth.rs
+            ├── user.rs
+            └── common.rs
+
+The directories have distinct responsibilities:
+
+
+
+Directory
+Responsibility
+
+
+
+modules/
+NSH module registration and exports
+
+
+adapters/
+Translate between NSH-facing types and your Rust application
+
+
+types/
+Types exposed across the Rust–TSX boundary
+
+
+lib.rs
+Register the native module
+
+
+However, I would start simpler rather than introduce unnecessary architectural layers:
+ext/
+└── app-native/
+    ├── Cargo.toml
+    └── src/
+        ├── lib.rs
+        ├── auth.rs
+        ├── user.rs
+        ├── sync.rs
+        ├── storage.rs
+        └── types.rs
+
+How it connects to crates/
+For example:
+crates/
+├── domain/
+├── core/
+├── services/
+└── storage/
+
+ext/
+└── app-native/
+    └── src/
+        ├── lib.rs
+        ├── auth.rs
+        ├── sync.rs
+        └── storage.rs
+
+The dependency direction:
+
+  
+    **NSH / TSX**<text color="secondary" size="xs">Presentation and UI state</text>
+
+  
+  
+  
+    **ext/app-native**<text color="secondary" size="xs">Native bindings and adapters</text>
+
+  
+  
+  
+    **crates/**<text color="secondary" size="xs">Application logic and domain</text>
+
+  
+What belongs in app-native?
+Only things that need to cross the NSH boundary:
+
+Native functions exposed to TSX.
+Native classes and components.
+NSH-specific type conversions.
+Adapters that invoke your Rust services.
+Native event or callback integration.
+
+For instance, auth.rs should expose authentication functionality to TSX, but the actual authentication rules belong in crates/.
+NSH configuration
+Your nsh.json would include:
+{
+  "dependencies": {
+    "app-native": {
+      "path": "ext/app-native"
+    }
+  }
+}
+
+This follows NSH's documented convention. 
+My recommendation: Keep app-native as one native module initially. Don't create multiple nshm crates until you have a genuine reason to separate them. Your crates/ directory is where the larger application architecture should live.
+
+You:
+So accordingly what is between ext and src/? How communication goes?
+
+ChatGPT:
+The communication happens through NSH's native module bridge. There is no separate HTTP server, IPC socket, or manually implemented FFI layer between src/ and ext/.
+NSH generates typed TypeScript declarations from your Rust exports, and TSX imports those exports as ordinary modules. 
+1. The communication flow
+
+  
+    **`src/` — TSX**<text color="secondary" size="xs">Screens, components, UI state and event handlers</text>
+Calls functions and reads reactive values.
+
+  
+  
+    
+    Typed native module interface
+  
+  
+    **`ext/app-native/` — NSH adapter**<text color="secondary" size="xs">Exports Rust functions, classes, components and reactive state</text>
+
+  
+  
+    
+  
+  
+    **`crates/` — Pure Rust**<text color="secondary" size="xs">Domain, application services, persistence and business rules</text>
+
+  
+2. How TSX calls Rust
+Imagine your crates/services crate provides an authentication service.
+Your ext/app-native crate exposes an adapter around it.
+Conceptually, NSH exports something like:
+#[native_module("app-native")]
+fn native(registry: &mut Registry) {
+    registry.register::<Auth>();
+}
+
+Your TSX imports it:
+import { nativeModule } from "nsh";
+
+interface AuthApi {
+  login(email: string, password: string): Promise<User>;
+}
+
+const { Auth } = nativeModule<{
+  Auth: AuthApi;
+}>("app-native");
+
+const user = await Auth.login(email, password);
+
+The Auth.login() call crosses the native module boundary, invokes Rust, and returns the result to TSX.
+This is a typed interface, not a REST API. 
+3. There are four ways communication happens
+
+
+
+Mechanism
+Direction
+Purpose
+
+
+
+Function calls
+TSX → Rust
+Execute operations
+
+
+Return values / Promises
+Rust → TSX
+Return results
+
+
+Callbacks / events
+Rust → TSX
+Notify about events
+
+
+Signals / Memos
+Rust → TSX
+Share reactive state
+
+
+The interesting part is reactive state.
+Rust-owned reactive state
+Suppose your Rust sync engine owns the synchronization status.
+Rust exposes a Signal<SyncStatus> through a module function. TSX receives an Accessor<SyncStatus>.
+const status = await Sync.status();
+
+return <Text>{status().description}</Text>;
+
+When Rust updates its signal, NSH's reactive graph propagates the change to TSX automatically.
+You don't need to close and reopen the application or manually refresh the screen.
+TSX writes back through exported Rust functions rather than directly mutating the Rust-owned signal.
+This behavior is documented in Building with Rust. 
+4. What this means for your project
+I'd organize responsibilities this way:
+
+
+
+Layer
+Owns
+
+
+
+src/
+Screens, components, UI state, presentation
+
+
+ext/app-native/
+NSH bindings, adapters, native reactive interfaces
+
+
+crates/core/
+Application orchestration
+
+
+crates/domain/
+Entities, rules, domain types
+
+
+crates/services/
+Use cases
+
+
+crates/storage/
+Persistence implementation
+
+
+For example, a login operation:
+User presses Login
+       │
+       ▼
+src/screens/Login.tsx
+       │
+       │ Auth.login(credentials)
+       ▼
+ext/app-native/auth.rs
+       │
+       │ calls authentication service
+       ▼
+crates/services/auth.rs
+       │
+       ▼
+crates/domain/
+       │
+       ▼
+Result<User, AuthError>
+       │
+       ▼
+ext/app-native
+       │
+       ▼
+TSX receives Promise result
+       │
+       ▼
+UI updates
+
+5. One important architectural decision
+Don't make ext/ your application's second business-logic layer.
+It should primarily translate between two worlds:
+
+NSH's types, lifecycle, callbacks and reactive system.
+Your application's pure Rust APIs.
+
+Also, not every value needs to be Rust-owned. Keep transient UI state in TSX; keep state that represents actual application behavior in Rust where appropriate.
+The key idea: Your Rust crates should be usable independently of NSH. ext/ makes them accessible to NSH, while src/ consumes that interface.
+Official references:
+
+NSH — An app's own Rust
+NSH — Native modules
+NSH — Building with Rust
+NSH — Architecture
+
+You:
+What is nshm in simple
+
+ChatGPT:
+nshm = NSH Module.
+It's a Rust crate packaged to expose native functionality to an NSH application.
+Think of it this way:
+
+Rust crate: A reusable Rust package.
+nshm: A Rust crate that NSH knows how to load and communicate with.
+ext/: Where your application's own nshm crates live.
+
+In your architecture, app-native is an nshm that acts as the bridge between your pure Rust crates and your TSX frontend.
+In short: Every nshm is a Rust crate, but not every Rust crate is an nshm.
+
+You:
+Okay nice.... Well they is this problem, very serious problem I'm having.. I thought it was nsh punishing but later found out it on me... And the ai agent where doing rubish....
+The plan is offline first, the ui display what on store first when the app is opened, then background runtime doing it thing, when latest fetch or what so ever ui get it asap as it arrives... I battle with it for sometimes but still.... It patches and it still not efficient... Because it doesn't know when it should show loading at some point, the error messages are not being honest, because we can't predict it... Even when the ui intent was what makes the changes to store not even the background runtime, the ui will not update until you close the app and reopen it.....
+storage/ #crate
+core/ #crate have, repository, runtime, etc
+
+ChatGPT:
+I think the problem is bigger than a missing UI refresh. You're dealing with a state ownership and synchronization problem.
+And I suspect the AI agents have been treating symptoms rather than fixing the underlying architecture.
+Your intended behaviour is reasonable:
+
+Open app.
+Immediately display locally available data.
+Background runtime starts fetching updates.
+As new data arrives, persist it locally.
+UI reacts immediately to the updated data.
+If something fails, communicate exactly what failed without pretending the entire app is broken.
+
+The important part is that the UI must not depend on reopening the application to discover changes.
+1. The architecture I would establish
+Given your storage/ and core/ separation, I'd structure the Rust side like this:
+crates/
+├── domain/
+│   ├── entities/
+│   ├── models/
+│   └── errors/
+│
+├── storage/
+│   ├── database/
+│   ├── repositories/
+│   └── migrations/
+│
+└── core/
+    ├── repositories/     # Repository interfaces
+    ├── services/
+    ├── usecases/
+    ├── runtime/
+    │   ├── sync.rs
+    │   ├── background.rs
+    │   └── scheduler.rs
+    ├── state/
+    └── events/
+
+Then:
+ext/
+└── app-native/
+    └── src/
+        ├── lib.rs
+        ├── commands/
+        ├── state/
+        └── subscriptions/
+
+src/
+├── screens/
+├── components/
+└── ...
+
+The important distinction:
+
+storage: persists and retrieves data.
+core: decides what happens, when, and why.
+ext: exposes commands and reactive state to NSH.
+src: displays state and communicates user intentions.
+
+The repository interfaces belong in core, while their database implementations belong in storage. The composition layer wires them together.
+2. The problem you're probably experiencing
+Consider this scenario:
+You open the dashboard.
+Rust storage → fetch cached dashboard → TSX displays it
+
+Then the user performs an action, perhaps bookmarking a lesson.
+TSX → Rust command → storage writes bookmark
+
+The database now contains the new bookmark.
+But what happens to the reactive state TSX is observing?
+Nothing necessarily happens.
+
+  
+  
+    **Database**<span class="ce-badge ce-badge-success">Updated</span>
+<text color="secondary" size="xs">New bookmark successfully persisted.</text>
+
+  
+  
+  
+    **Reactive state**<span class="ce-badge ce-badge-error">Stale</span>
+<text color="secondary" size="xs">Still holds the previous snapshot.</text>
+
+  
+  
+  
+    **TSX**<span class="ce-badge ce-badge-error">Stale UI</span>
+<text color="secondary" size="xs">Nothing tells the component to update.</text>
+
+  
+This explains why reopening the application appears to fix things: initialization reads the database again.
+Persistence and reactivity are two different responsibilities.
+Writing to a database does not automatically notify NSH's reactive graph.
+3. Establish one state propagation mechanism
+This is the most important architectural decision.
+Every change, regardless of its origin, must travel through the same state-update pipeline.
+
+  
+  
+    
+      
+        **User action**    <text size="xs" color="secondary">UI intent</text>
+  </box>
+</grid-item>
+<grid-item>
+  <box background="rgba(168,85,247,0.09)" radius="md" padding={2} align="center">
+    **Background sync**
+
+    <text size="xs" color="secondary">Remote update</text>
+  </box>
+</grid-item>
+
+  
+  
+    
+      
+    
+    
+      
+    
+  
+  
+    **Core use cases / synchronization**
+    Validate, execute, persist changes
+  
+  
+  
+    **State update / event publication**
+    Publish the latest application state
+  
+  
+  
+    **NSH reactive state**
+    Bridge updates reactive signals
+  
+  
+  
+    **TSX**
+    Components react automatically
+  
+Notice something important: background synchronization and user actions both feed into the same pipeline.
+You should not have one mechanism for updating the database from UI actions and another unrelated mechanism for updating the UI from background synchronization.
+4. Loading and errors need a proper model
+I think this is another major part of your frustration.
+A simple isLoading: bool cannot adequately represent an offline-first application.
+Consider these situations:
+
+
+
+Situation
+UI behaviour
+
+
+
+No local data, initial fetch ongoing
+Show loading
+
+
+Cached data available
+Display immediately
+
+
+Cached data, background refresh ongoing
+Keep displaying data
+
+
+Refresh failed, cached data available
+Keep data, show refresh error
+
+
+User action being processed
+Show operation-specific progress
+
+
+Local persistence failed
+Report local operation failure
+
+
+Remote server unavailable
+Keep offline functionality where possible
+
+
+You need to distinguish:
+
+Data availability.
+Initial loading.
+Background synchronization.
+Individual operation status.
+Local storage errors.
+Remote synchronization errors.
+
+An offline application shouldn't display a full-screen loading indicator every time it checks the network.
+Likewise, a successful local operation shouldn't be reported as failed simply because remote synchronization hasn't happened.
+5. The rule I would enforce
+The database is the persistence source of truth. The reactive application state is the live observable representation of that data.
+Every successful mutation must propagate to that representation, whether initiated by:
+
+The user.
+Background synchronization.
+A scheduled task.
+A remote update.
+Another internal application service.
+
+And NSH should only be responsible for exposing that observable state to TSX, not owning your business logic.
+
+6. Before changing anything, I want to establish something
+I wouldn't let another AI agent start patching this yet.
+There are three things I would want to inspect:
+
+How your Rust store/repositories currently work.
+How ext/app-native exposes state to TSX.
+How TSX subscribes to and consumes that state.
+
+The most important question is:
+When a UI action modifies the Rust store, does the operation update an NSH reactive Signal, or does it only write to your persistent database?
+That distinction will tell us where to investigate first.
+I would rather establish a correct state architecture once than keep accumulating patches that make the application increasingly difficult to reason about.
+
+You:
+Nope... The case I'm trying to come up with a solution for future project not the current...
+Anyway, is they a rust published crate that fit this problem perfectly? That eliminates for me to manually writing those stuff so I can just use as wished?
+
+ChatGPT:
+Yes. There are Rust crates and frameworks that can eliminate a substantial amount of this infrastructure.
+What you're looking for is essentially an offline-first reactive data layer: persistence, repositories, reactive queries, synchronization, conflict handling, and operation status.
+I would avoid building all of that yourself. However, I wouldn't assume one crate handles every responsibility.
+1. Strongest candidates
+
+  
+    
+🖼️
+Generated image
+RouchDB Rust database CouchDB logo
+    
+      **1. **  <span class="ce-badge ce-badge-success">Closest all-in-one match</span>
+  <text color="secondary" size="xs">Published crate: `rouchdb`</text>
+  - Persistent local database using `redb`.
+  - Offline reads and writes.
+  - Live changes streams.
+  - Bidirectional CouchDB replication.
+  - Conflict handling and retryable replication.
+
+  Documentation: RouchDB docs · Installation and features
+</box>
+
+  
+  
+  
+    
+🖼️
+Generated image
+Atomic Data atomic server logo
+    
+      **2. **  <span class="ce-badge ce-badge-info">Full local-first engine</span>
+  <text color="secondary" size="xs">Rust library: `atomic_lib`</text>
+  - Local persistence.
+  - Background synchronization and outbox.
+  - CRDT conflict resolution.
+  - Multiple transports, including WebSocket and Iroh.
+  - Identity, permissions and signed commits.
+
+  Documentation: Atomic Sync architecture · atomic_lib API
+</box>
+
+  
+  
+  
+    
+🖼️
+Generated image
+SQLite database logo
+    
+      **3. **  <span class="ce-badge ce-badge-default">Reactive storage building block</span>
+  <text color="secondary" size="xs">Published crate: `sqlite-watcher`</text>
+  - Detects SQLite table changes.
+  - Notifies registered observers.
+  - Supports `rusqlite` and `sqlx`.
+  - Useful for keeping application state synchronized with database writes.
+
+  It does not implement observable queries or remote synchronization for you.
+
+  Documentation: sqlite-watcher docs
+</box>
+
+  
+2. Another interesting project
+
+It targets SQLite-to-PostgreSQL synchronization, with column-level CRDT conflict resolution and partial replicas.
+However, it is currently alpha, with an unstable public API and wire protocol. I would treat it as experimental rather than a foundation for a serious application. 
+3. Which would I choose?
+It depends on what kind of remote backend you intend to use.
+
+
+
+Requirement
+Best candidate
+
+
+
+Local database + CouchDB replication
+RouchDB
+
+
+Full local-first distributed data system
+Atomic Sync
+
+
+Existing SQLite architecture + change notifications
+sqlite-watcher
+
+
+Existing PostgreSQL backend + offline sync
+Loomabase (experimental)
+
+
+One important distinction: none of these automatically solves your entire UI state problem.
+For example, sqlite-watcher detects database changes but doesn't provide the complete reactive-query layer. Atomic provides sync progress events, while RouchDB provides replication events and live change streams. You still need to connect those to NSH's reactive signals. 
+4. My recommendation
+I would investigate RouchDB and Atomic Sync first.
+
+RouchDB if you want a more conventional application data model with documents, local persistence and remote replication.
+Atomic if you're interested in making local-first synchronization a fundamental part of the application architecture.
+
+I wouldn't introduce both into the same project.
+One question determines which direction makes sense:
+Do you envision your future applications communicating with a conventional backend through REST/JSON APIs (Axum, etc.), or are you open to using a synchronization-specific backend such as CouchDB?
+
+You:
+Nope... You are getting it all wrong... This have nothing to do with remote DB at all.... I'm saying when something get to local store on the device, Android, web, etc... I will have to close app and open it.... The ui doesn't know when to show loading, or ERRO messages, sometimes one part of the section data is not available yet, instead that part alone to show loading, the whole app started showing loading....
+
+ChatGPT:
+You're right. I was solving the wrong problem by focusing on synchronization with remote databases.
+What you're describing is local reactive application state management, not remote database synchronization.
+Your problem exists entirely on the device:
+
+Data is written to local storage.
+The UI needs to know immediately that the data changed.
+Individual sections need independent loading and error states.
+Background tasks and user actions must both update the UI.
+Components should react to the specific data they depend on.
+
+You want to avoid manually implementing this infrastructure for every project.
+1. Important discovery: NSH already has part of what you need
+NSH has a built-in primitive called resource.
+It provides:
+
+value() — currently available data.
+loading() — whether loading is happening.
+error() — the actual error.
+state() — unresolved, pending, ready, refreshing or errored.
+refetch() — request another load.
+mutate() — update the current value without loading again.
+
+It also preserves previously available data during refreshes and prevents stale requests from overwriting newer results. 
+This is particularly relevant to your problem.
+For example, your dashboard could have independent resources:
+Dashboard
+├── ProfileResource
+├── LessonsResource
+├── BookmarksResource
+└── NotificationsResource
+
+Each section manages its own loading and error state. A failed notification load doesn't need to put the entire dashboard into a loading or error state.
+2. What about a standalone Rust crate?
+There are useful libraries, but compatibility matters.
+
+
+
+Library
+What it provides
+
+
+
+
+Fine-grained reactive nested state
+
+
+
+Async state with Loading, Data, Reloading and Error
+
+
+
+Signals, resources, effects and memos
+
+
+References: reactive_stores · clean_signals · castra-reactive.
+However, these have their own reactive systems. They aren't drop-in replacements for NSH's native reactive graph.
+I wouldn't introduce a second reactive runtime into your architecture.
+3. What I'd actually use
+For an NSH project:
+
+NSH Signals: Live observable state.
+NSH Resources: Independent asynchronous data loading and error management.
+Pure Rust storage crate: Persistent local data.
+Pure Rust core crate: Application operations and state-change notifications.
+NSH extension: Connect core events to NSH signals/resources.
+
+Official documentation: NSH Reactivity.
+One distinction matters: a resource doesn't automatically observe arbitrary database writes. Your application still needs to notify the reactive layer when those writes happen.
+My conclusion: NSH already provides much of the machinery you were looking for. I wouldn't add another crate until you've explored its resource, signal, computed and effect primitives properly.
+The missing piece in your architecture is likely a reusable mechanism connecting local data changes to those reactive primitives, rather than another database or synchronization engine.
+
+You:
+If you say "The missing piece in your architecture is likely a reusable mechanism connecting local data changes to those reactive primitives, rather than another database or synchronization engine."
+And core crate is in charge of store and what ui read... And nsh already provides what we needed... How do we now solve the problem?
+
+ChatGPT:
+1. Establish a single ownership model
+I'd make core own the live application state, not just the database repository.
+crates/
+├── storage/
+│   └── repositories/       # Persistent local data
+│
+├── core/
+│   ├── repository/         # Repository contracts
+│   ├── services/           # Application operations
+│   ├── runtime/            # Background work
+│   ├── state/              # Live application state
+│   └── events/             # State-change notifications
+│
+ext/
+└── app-native/
+    └── src/
+        ├── lib.rs
+        └── state.rs        # Exposes core state to NSH
+
+src/
+├── screens/
+└── components/
+
+There are two distinct kinds of state:
+
+Persistent state: What is saved on the device.
+Live state: What the application currently exposes to observers.
+
+They must remain consistent, but they aren't the same thing.
+2. Make every operation update the same state
+Consider a bookmarks feature.
+The flow should be:
+                 Bookmark operation
+                         │
+                         ▼
+                  Core service
+                         │
+                 ┌───────┴───────┐
+                 ▼               ▼
+           Storage write    Live state update
+                 │               │
+                 │               ▼
+                 │          NSH Signal
+                 │               │
+                 │               ▼
+                 │          TSX updates
+                 ▼
+             Persistence
+
+The same rule applies when the background runtime receives new data.
+It must not write directly to storage and leave the live state untouched.
+Every successful mutation goes through the same state publication mechanism.
+For consistency, the core should publish the new state only after the relevant local transaction succeeds. If the write fails, it publishes an operation error instead.
+3. Where NSH Resources fit
+This is where NSH's resource primitive becomes useful.
+A resource manages the lifecycle of an asynchronous query:
+Resource state:
+├── Unresolved
+├── Pending
+├── Ready
+├── Refreshing
+└── Errored
+
+It also preserves the last successful value while refreshing or after a failed refresh. You can update its value directly using mutate(). 
+For your application, I'd use one resource per independently loaded section or query.
+For example:
+Dashboard
+├── profile_resource
+├── courses_resource
+├── lessons_resource
+├── bookmarks_resource
+└── notifications_resource
+
+Each section then decides what to display:
+
+
+
+Resource state
+Display
+
+
+
+Pending, no data
+Initial loading
+
+
+Ready
+Data
+
+
+Refreshing, existing data
+Existing data + subtle refresh indicator
+
+
+Errored, no data
+Error + retry
+
+
+Errored, existing data
+Existing data + refresh error
+
+
+This prevents one unavailable section from blocking the entire dashboard.
+4. The missing connection: Core → NSH
+Here is the architecture I'd actually settle on:
+
+  
+    **Pure Rust — `core/`**- Owns application operations.
+- Reads and writes through repositories.
+- Runs background tasks.
+- Publishes data-change notifications.
+- Knows nothing about NSH.
+
+  
+  
+  
+    **NSH adapter — `ext/app-native/`**- Calls core operations.
+- Subscribes to core notifications.
+- Updates NSH signals and resources.
+- Exposes typed interfaces to TSX.
+
+  
+  
+  
+    **TSX — `src/`**- Reads resources and signals.
+- Displays independent loading/error states.
+- Sends user intentions to Rust.
+
+  
+I'd use a channel-based notification mechanism between the pure Rust core and the NSH adapter.
+For example, the core publishes:
+DataChanged {
+    query: "bookmarks",
+    version: 12
+}
+
+The adapter receives this notification, obtains the updated data, and updates the corresponding NSH resource.
+The channel could use Tokio's watch or broadcast, depending on whether you need latest-state notifications or multiple event consumers.
+Important: NSH's reactive graph belongs to its app engine thread. Don't assume a background Tokio worker can safely mutate NSH signals directly. The adapter must deliver those updates through an appropriate NSH-owned task/context. 
+5. The final behaviour
+Consider a user bookmarking a lesson:
+User clicks Bookmark
+        │
+        ▼
+TSX calls Core
+        │
+        ▼
+Core writes to local storage
+        │
+        ▼
+Core publishes updated bookmarks
+        │
+        ▼
+NSH adapter updates resource
+        │
+        ▼
+UI updates immediately
+
+Now consider background work:
+Background runtime receives new data
+        │
+        ▼
+Core writes to local storage
+        │
+        ▼
+Core publishes updated data
+        │
+        ▼
+NSH adapter updates resource
+        │
+        ▼
+UI updates immediately
+
+Both paths converge on the same notification mechanism.
+6. One more important distinction
+Don't use the resource's error() for every kind of error in the application.
+A resource error means its loading operation failed. It doesn't necessarily mean a user's bookmark operation failed or that background synchronization failed.
+Keep separate operation statuses where necessary:
+bookmarks_resource
+    ├── value
+    ├── loading
+    └── error
+
+bookmark_operation
+    ├── pending
+    ├── success
+    └── error
+
+background_runtime
+    ├── idle
+    ├── running
+    ├── completed
+    └── error
+
+This gives the UI honest information about what actually happened.
+
+My final architectural recommendation
+I would establish three rules for every future project:
+
+Core owns application operations and data access. It publishes changes without knowing NSH.
+The NSH adapter owns the reactive integration. It translates core notifications into NSH signals and resources.
+TSX consumes independently observable resources. It never guesses loading states or assumes a successful database write automatically updates the UI.
+
+Relevant documentation:
+
+NSH Resources
+NSH Signals
+NSH Architecture
+
+The result is reusable infrastructure. Once you implement the adapter and its query/state conventions properly, future features should mostly require defining a query, an operation and their UI—not rebuilding the entire state synchronization mechanism.
+
+You:
+So how do we publish? That is the whole point...  Write pipeline?....  Is they a crate that helps us solve this problem?
+
+ChatGPT:
+The thing you need is a change notification / reactive store mechanism, sitting between your storage writes and NSH's reactive state.
+I found two particularly relevant Rust libraries, but they solve different parts of the problem.
+1. nosy — change notification
+nosy on crates.io / docs.rs
+This is interesting because it focuses on precisely communicating changes from a data source to multiple observers.
+It supports:
+
+Multiple listeners.
+Fine-grained change notifications.
+No unbounded event queue.
+No blocking while delivering notifications.
+Letting the application control when listeners process changes.
+
+It doesn't persist data or manage loading states. It handles the notification side. 
+2. reactive_db — reactive data queries
+reactive_db documentation
+This is closer to a reactive data store.
+It provides:
+
+Typed collections.
+Incremental queries.
+Materialized views.
+Atomic writes.
+Subscriptions that receive query changes as deltas.
+
+Conceptually:
+Database write
+     │
+     ▼
+Reactive query
+     │
+     ▼
+Change notification
+     │
+     ▼
+Subscriber receives delta
+
+However, it is currently an alpha release, and its documentation describes an in-memory database. I wouldn't assume it replaces your persistent storage layer. 
+3. tokio::sync::watch — my practical recommendation
+Tokio watch documentation
+This is already part of Tokio. You don't need another dependency.
+It provides a multi-producer, multi-consumer notification channel that retains the latest value. Every subscriber can independently observe changes. 
+For your architecture, I'd use it to publish which data has changed, rather than broadcasting entire database records.
+4. The write pipeline I'd establish
+          UI action / Background task
+                    │
+                    ▼
+               Core command
+                    │
+                    ▼
+             Storage transaction
+                    │
+              Commit succeeds
+                    │
+                    ▼
+             Change notification
+                    │
+             Tokio watch channel
+                    │
+                    ▼
+             NSH native adapter
+                    │
+          ┌─────────┴─────────┐
+          ▼                   ▼
+    Profile resource    Lessons resource
+          │                   │
+          ▼                   ▼
+       Profile UI          Lessons UI
+
+The notification might contain:
+struct ChangeSet {
+    revision: u64,
+    changed: Vec<DataScope>,
+}
+
+For example, updating a lesson bookmark publishes a change affecting Bookmarks, notifies its subscribers, and causes the corresponding NSH resource to update.
+The important rules:
+
+Commit storage changes before publishing.
+Publish only the affected data scopes.
+Each subscriber refreshes only its own query.
+Preserve existing data during refresh.
+Keep operation errors separate from resource-loading errors.
+
+5. What I'd actually put in your crates
+
+
+
+Component
+Responsibility
+
+
+
+storage/
+Persistence and transactions
+
+
+core/
+Commands, queries and application logic
+
+
+core/events/
+Change notifications
+
+
+core/state/
+Shared state and subscriptions
+
+
+ext/
+Tokio notification → NSH reactive integration
+
+
+src/
+Independent resource consumption
+
+
+One important constraint: all writes should pass through the core's mutation pipeline. If another process or an independent database connection can modify storage, you'll need database-level change detection too.
+My verdict
+Recommended starting point
+Tokio watch + NSH Resources + a small reusable change-notification abstraction in core.
+I wouldn't introduce another reactive framework. NSH already owns the UI reactivity; Tokio can handle communication between your Rust application services and the NSH adapter.
+This gives you a reusable architecture without coupling your pure Rust crates to NSH.
+The one thing I'd investigate before implementing it is whether your chosen local storage engine supports change notifications or requires all mutations to pass through your repository layer. That determines how much infrastructure you actually need to write.
+
+You:
+I want all to pass through the repo.... We really shouldn't not have local storage engine, should we? Anyway What is the best choice here...? I'm looking for a simple, that we give us consistent and predictable behavior, and give us control too
+
+ChatGPT:
+My recommendation is to use SQLite for persistent storage and Tokio watch for change publication, with NSH Resources handling the UI lifecycle.
+You do not need to build your own database engine, event bus, or reactive framework.
+There is one platform consideration, though.
+1. Local storage engine
+I would choose SQLite as the default for structured application data.
+
+  
+🖼️
+Generated image
+SQLite official database logo
+  
+    **SQLite**<span class="ce-badge ce-badge-success">Recommended</span>
+<text color="secondary" size="xs">Mature, transactional, embedded database</text>
+rusqlite documentation
+
+  
+Why:
+
+ACID transactions.
+Reliable persistence.
+Structured queries and indexes.
+No database server.
+Mature Rust ecosystem.
+Works well for Android and desktop.
+
+Use rusqlite with its bundled feature for native targets. 
+What about the web?
+SQLite through rusqlite isn't a straightforward browser-WASM solution. You have two options:
+
+Use IndexedDB through web-sys as the browser storage backend.
+Investigate rsqlite-wasm, which offers a SQLite-compatible engine with OPFS and IndexedDB persistence, but is still a young project.
+
+Keep both behind the same repository interface.
+Also, NSH already has its own persistent Storage API across Android and web, but it is a 5 MB string-keyed store, not a full database. Its change listener doesn't report writes made by the same app window. That makes it unsuitable as your primary reactive database mechanism. 
+2. Change publication
+
+  
+🖼️
+Generated image
+Tokio Rust logo
+  
+    **Tokio `watch`**<span class="ce-badge ce-badge-success">Recommended</span>
+<text color="secondary" size="xs">Built-in synchronization primitive in Tokio</text>
+Documentation
+
+  
+This is the part that solves your original problem.
+You don't need to broadcast entire database records. You only need to tell subscribers that a particular data scope has changed.
+For example:
+Bookmarks changed → revision 8
+Lessons changed   → revision 14
+Profile changed   → revision 3
+
+Each subscriber independently observes the latest revision and reloads its query.
+Tokio watch retains the latest value rather than maintaining an event history. That is exactly useful here: even if several writes happen quickly, the subscriber can simply read the latest database state. 
+3. The architecture I'd settle on
+project/
+├── crates/
+│   ├── domain/
+│   │
+│   ├── storage/
+│   │   ├── sqlite/
+│   │   ├── indexed_db/
+│   │   └── migrations/
+│   │
+│   └── core/
+│       ├── repository/
+│       ├── store/
+│       ├── services/
+│       ├── runtime/
+│       └── state/
+│
+├── ext/
+│   └── app-native/
+│
+├── src/
+└── nsh.json
+
+The important part is the write pipeline:
+
+  **User action / Background task**
+  
+  **Core Store**
+  Single mutation entry point
+  
+  **Repository**
+  Validates and executes database transaction
+  
+  **Local database**
+  Transaction committed
+  
+  **Tokio watch**
+  Publishes affected data scope and revision
+  
+  **NSH adapter**
+  Updates the corresponding NSH resource/signal
+  
+  **TSX**
+  Only affected components update
+Notice that publication happens after the database transaction commits.
+If the write fails, no successful-change notification is published. The operation returns its actual error.
+4. Who handles what?
+
+
+
+Responsibility
+Technology
+
+
+
+Persistent storage
+SQLite / IndexedDB
+
+
+Repository abstraction
+Your Rust code
+
+
+Transaction management
+Database engine
+
+
+Change publication
+Tokio watch
+
+
+Application state
+Core Store
+
+
+UI reactivity
+NSH Signals
+
+
+Loading and error lifecycle
+NSH Resources
+
+
+UI presentation
+TSX
+
+
+One refinement: use a separate revision channel per data scope or query family rather than one global revision. That prevents unrelated sections from refreshing.
+Final decision
+I'd settle on this combination:
+
+  
+    **SQLite**
+    Persistence
+  
+  
+  
+    **Tokio watch**
+    Publication
+  
+  
+  
+    **NSH Signals + Resources**
+    Reactivity
+  
+This is a small, understandable system with clear ownership and predictable behaviour.
+One thing I would deliberately avoid: introducing nosy, another reactive framework, or a large state-management library right now. Your requirements don't justify that additional abstraction.
+You need a reliable repository write pipeline, a lightweight invalidation mechanism, and NSH's existing reactive primitives. That's enough to establish a reusable foundation.
+
+You:
+Hmmmm... You just keep missing the point... I'm not even asking about which storage i want to use... That is clearly not what we are fucken discussing....
+They is store already on it own abstraction, they is repository which all writes and reads to store must go through... Repository it the only one that knows how to write and reads store..... And then we have core, which decides when and how to read store, may background runtime or user intent or what so ever.... Our problem is, when store changes on specific services or what so ever, how the fuck the onces who depends on that specific knows that it has changed? For them to actually use the fucken new data instead of them to still fucking displaying or depending on it it initial?? Nothing in store and background it doing it thing show loading, no network the background depends on show network error..... I'm not asking how or which local store, I'm not asking how the background should do it thing, I'm asking about remote... I stated the problem initially and I was so specific... But your lack of understanding on the actual problem... I'm not even sure you will even understand any of this
+
+ChatGPT:
+Your frustration is justified. I've repeatedly moved the discussion into storage engines and synchronization when you've been asking about propagating state changes to dependent consumers, consistently and automatically.
+Let me restate your architecture correctly.
+
+Store: Already abstracted. Provides persistence.
+Repository: The only layer that reads and writes the store.
+Core: Orchestrates operations, queries, user actions and background runtime.
+NSH extension: Bridges application state to NSH.
+TSX: Consumes data and renders the UI.
+
+Your actual missing piece is:
+How does a consumer subscribe to a particular piece of application data and automatically receive its latest state whenever that data changes, regardless of who initiated the change?
+The solution: Reactive queries / observable repositories
+What you want is closer to the pattern used by reactive database libraries.
+Think of it like this:
+let bookmarks = core.observe(BookmarksQuery::new());
+
+That consumer shouldn't need to know whether bookmarks changed because of:
+
+A user action.
+A background task.
+Another application service.
+An initial database load.
+
+It subscribes to the data, not to the operation that modifies it.
+The repository publishes invalidations after successful writes. Core manages observable queries and their lifecycles. NSH exposes the resulting state reactively.
+The pipeline
+
+  **Any mutation**
+  User / Background / Service
+  
+  **Repository**
+  Writes data and publishes affected data keys
+  
+  **Core observable query manager**
+  Invalidates and reloads affected queries
+  
+  **Query state**
+  Data + loading + error + refresh status
+  
+  **NSH reactive resource**
+  
+  **TSX subscribers**
+For example:
+BookmarksQuery
+    ├── Initial load: Loading
+    ├── Data available: Ready
+    ├── Repository reports change: Refreshing
+    ├── New data received: Ready
+    └── Query fails: Error (preserve previous data)
+
+An unrelated LessonsQuery remains untouched.
+What crate should you investigate?
+The relevant category is reactive query / observable state management, not database replication.
+Two projects worth examining:
+
+reactive_db — incremental reactive queries and subscriptions. Experimental; don't adopt without checking its maturity and architecture.
+nosy — observer notifications, useful for the invalidation mechanism.
+
+Neither should be assumed to provide your entire desired system out of the box.
+My recommendation
+Build or adopt one small reusable abstraction in core:
+ObservableQuery<T>
+It should provide:
+
+Initial loading.
+Current data.
+Refreshing state.
+Query-specific errors.
+Subscription to relevant repository changes.
+Automatic re-execution when dependencies change.
+Previous-data preservation during refresh.
+
+Then the NSH extension only adapts its state into NSH Resources or Signals.
+One important distinction: the repository should publish what changed, not dictate how every UI consumer should reload. Core owns that decision.
+That is the architecture I understand you to be describing. I would investigate this specific abstraction before choosing another crate.
+
+You:
+So?
+
+ChatGPT:
+The solution is an observable query layer in core, not a different storage engine or a new database.
+I'd structure it this way:
+
+Repository: Owns all store reads and writes. After a successful write, publishes which data changed.
+Core: Owns observable queries. It listens for relevant changes, reruns affected queries, and maintains each query's state.
+NSH extension (ext/): Bridges core query state into NSH Signals/Resources.
+TSX (src/): Consumes those reactive values. It doesn't manually reload data or know about storage.
+
+For crates, my assessment is:
+
+Tokio watch: A reasonable primitive for change notifications. It isn't a query-management solution.
+nosy: Worth investigating for observer notifications.
+reactive_db: Worth investigating for reactive queries, but I wouldn't build the architecture around it without checking its maturity and fit.
+NSH Resources: Useful for exposing loading/data/error state, but they won't automatically detect repository changes.
+
+My recommendation: Don't adopt a full reactive database just to solve this. Build a small ObservableQuery abstraction in core, use a notification primitive underneath, and adapt it to NSH Resources.
+That gives you cached data immediately, independent loading/error states per query, background refresh without hiding existing data, and automatic UI updates after writes.
+
+You:
+So? How is it gonna be?
+
+ChatGPT:
+The actual implementation should look like this: Core owns the query lifecycle; the repository owns data access; NSH makes the result reactive.
+1. Project structure
+project/
+├── crates/
+│   ├── domain/
+│   ├── storage/
+│   └── core/
+│       ├── repository/
+│       ├── queries/
+│       ├── mutations/
+│       └── runtime/
+├── ext/
+│   └── app-native/
+│       └── src/
+│           └── lib.rs
+└── src/
+    ├── screens/
+    ├── components/
+    └── App.tsx
+
+2. How data flows
+Imagine the dashboard displays profile, lessons and bookmarks.
+
+  
+    **Repository**<text color="secondary" size="xs">Reads and writes the local store</text>
+
+  
+  
+    
+    Publishes change notifications after successful writes
+  
+  
+    **Core — Observable Query Manager**<text color="secondary" size="xs">Tracks dependencies, refreshes affected queries and maintains their states</text>
+<grid columns={3} gap={2}>
+  {#each ["Profile","Lessons","Bookmarks"] as item}
+    <grid-item>
+      <box background="surface" radius="md" padding={2} align="center">
+        <text weight="medium" size="xs">{item}</text>
+      </box>
+    </grid-item>
+  {/each}
+</grid>
+
+  
+  
+    
+    Reactive state bridge
+  
+  
+    **NSH extension**<text color="secondary" size="xs">Maps query state to NSH Resources / Signals</text>
+
+  
+  
+    
+  
+  
+    **TSX UI**<text color="secondary" size="xs">Components react automatically to changes</text>
+
+  
+3. What happens at runtime?
+Suppose the user opens the dashboard.
+
+Core executes the dashboard queries.
+The repository reads cached data.
+Each query publishes its own state to the UI.
+The background runtime refreshes data.
+Repository writes the updated data.
+Repository publishes the affected data keys.
+Core refreshes only queries that depend on those keys.
+NSH updates its reactive state; TSX rerenders.
+
+For example, updating bookmarks should refresh the bookmarks query, not reload the entire dashboard.
+4. Query state
+Each observable query needs to maintain something like:
+pub struct QueryState<T> {
+    pub data: Option<T>,
+    pub loading: bool,
+    pub refreshing: bool,
+    pub error: Option<QueryError>,
+}
+
+The important distinction:
+
+
+
+Situation
+UI behaviour
+
+
+
+No cached data, first load
+Show loading
+
+
+Cached data available
+Show data immediately
+
+
+Background refresh
+Keep showing existing data
+
+
+Refresh succeeds
+Replace with latest data
+
+
+Refresh fails
+Keep cached data and expose error
+
+
+One query fails
+Other queries continue working
+
+
+Mutation errors should be handled separately from query errors.
+5. The API I would aim for
+Conceptually, the Rust core exposes:
+let bookmarks = core.observe(BookmarksQuery);
+let lessons = core.observe(LessonsQuery);
+
+The NSH extension exposes those query handles to TSX through the native bridge.
+The TSX layer consumes the reactive values; it doesn't need to know when to call refetch() after every background operation.
+One important design decision: repository notifications should identify what changed, not carry UI state. Core decides which queries are affected and when to execute them.
+This keeps the architecture independent of NSH. You could replace NSH later without rewriting your domain, repository or core logic.
+
+You:
+The full.... Let see the full idea code samples
+
+ChatGPT:
+Full architecture: Repository → Observable Queries → NSH → TSX
+The goal is to make the application offline-first and reactive without coupling your Rust application logic to NSH.
+I'll use a dashboard with three independent data sections as the example:
+
+Profile
+Lessons
+Bookmarks
+
+The same architecture works for any other feature.
+1. Project structure
+project/
+├── crates/
+│   ├── domain/
+│   │   └── src/
+│   │       ├── models.rs
+│   │       └── errors.rs
+│   │
+│   ├── storage/
+│   │   └── src/
+│   │       ├── database.rs
+│   │       └── ...
+│   │
+│   └── core/
+│       └── src/
+│           ├── lib.rs
+│           ├── repository/
+│           │   ├── mod.rs
+│           │   └── traits.rs
+│           ├── queries/
+│           │   ├── mod.rs
+│           │   ├── state.rs
+│           │   ├── observable.rs
+│           │   └── dashboard.rs
+│           ├── mutations/
+│           │   └── mod.rs
+│           └── runtime/
+│               └── mod.rs
+│
+├── ext/
+│   └── app-native/
+│       ├── Cargo.toml
+│       └── src/
+│           ├── lib.rs
+│           ├── queries.rs
+│           └── mutations.rs
+│
+├── src/
+│   ├── screens/
+│   │   └── dashboard/
+│   │       ├── index.tsx
+│   │       ├── profile.tsx
+│   │       ├── lessons.tsx
+│   │       └── bookmarks.tsx
+│   └── App.tsx
+│
+└── nsh.json
+
+The important boundaries:
+
+
+
+Layer
+Responsibility
+
+
+
+domain
+Models and business concepts
+
+
+storage
+Actual persistence implementation
+
+
+core/repository
+Only interface through which core accesses stored data
+
+
+core/queries
+Query execution, observation and lifecycle
+
+
+core/mutations
+Application operations that change data
+
+
+core/runtime
+Background tasks and orchestration
+
+
+ext/
+NSH-specific integration
+
+
+src/
+UI and presentation
+
+
+Neither domain, storage, nor core needs to depend on NSH.
+
+2. Domain models
+Start with ordinary Rust types.
+// crates/domain/src/models.rs
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Lesson {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bookmark {
+    pub id: String,
+    pub title: String,
+}
+
+These types have no knowledge of the UI, NSH or reactive state.
+3. Repository: the only way to access storage
+The repository handles reads and writes.
+We also introduce a small notification mechanism to tell core what changed.
+Change keys
+// crates/core/src/repository/mod.rs
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DataKey {
+    Profile,
+    Lessons,
+    Bookmarks,
+}
+
+These keys identify logical data, not individual UI components.
+Change notification
+For this example, use Tokio's broadcast channel.
+use tokio::sync::broadcast;
+
+#[derive(Clone, Debug)]
+pub struct ChangeSet {
+    pub keys: Vec<DataKey>,
+}
+
+#[derive(Clone)]
+pub struct ChangeBus {
+    sender: broadcast::Sender<ChangeSet>,
+}
+
+impl ChangeBus {
+    pub fn new() -> Self {
+        let (sender, _) = broadcast::channel(64);
+        Self { sender }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ChangeSet> {
+        self.sender.subscribe()
+    }
+
+    pub fn publish(&self, keys: Vec<DataKey>) {
+        // No subscribers is not an error.
+        let _ = self.sender.send(ChangeSet { keys });
+    }
+}
+
+The repository publishes notifications after successful writes.
+Repository interface
+// crates/core/src/repository/traits.rs
+
+use async_trait::async_trait;
+
+#[async_trait]
+pub trait Repository: Send + Sync {
+    async fn get_profile(&self) -> Result<Option<Profile>, RepoError>;
+
+    async fn get_lessons(&self) -> Result<Vec<Lesson>, RepoError>;
+
+    async fn get_bookmarks(&self) -> Result<Vec<Bookmark>, RepoError>;
+
+    async fn save_bookmark(
+        &self,
+        bookmark: Bookmark,
+    ) -> Result<(), RepoError>;
+
+    async fn remove_bookmark(
+        &self,
+        id: &str,
+    ) -> Result<(), RepoError>;
+}
+
+The concrete implementation lives alongside the storage integration.
+For example:
+async fn save_bookmark(
+    &self,
+    bookmark: Bookmark,
+) -> Result<(), RepoError> {
+    self.database.save_bookmark(&bookmark).await?;
+
+    self.changes.publish(vec![DataKey::Bookmarks]);
+
+    Ok(())
+}
+
+The notification happens only after the write succeeds.
+If a transaction modifies several kinds of data, publish all affected keys once after the transaction commits.
+Important: All writes must pass through the repository. Otherwise, the notification system cannot reliably know when data changes.
+
+4. Core: query state
+This is where we solve the UI stale-data problem.
+A query needs to represent both its data and its loading lifecycle.
+// crates/core/src/queries/state.rs
+
+#[derive(Clone, Debug)]
+pub struct QueryState<T> {
+    pub data: Option<T>,
+    pub loading: bool,
+    pub refreshing: bool,
+    pub error: Option<String>,
+}
+
+impl<T> QueryState<T> {
+    pub fn initial() -> Self {
+        Self {
+            data: None,
+            loading: true,
+            refreshing: false,
+            error: None,
+        }
+    }
+}
+
+Notice that data is an Option<T>.
+This allows us to distinguish:
+
+No data yet: None.
+Data available: Some(data).
+
+It also means an error doesn't have to destroy previously loaded data.
+5. Define observable queries
+A query declares two things:
+
+Which data it depends on.
+How to retrieve that data.
+
+// crates/core/src/queries/mod.rs
+
+use async_trait::async_trait;
+
+#[async_trait]
+pub trait Query<T>: Send + Sync + 'static {
+    fn dependencies(&self) -> Vec<DataKey>;
+
+    async fn execute(
+        &self,
+        repository: &dyn Repository,
+    ) -> Result<T, QueryError>;
+}
+
+Now define actual queries.
+// crates/core/src/queries/dashboard.rs
+
+pub struct ProfileQuery;
+
+#[async_trait]
+impl Query<Profile> for ProfileQuery {
+    fn dependencies(&self) -> Vec<DataKey> {
+        vec![DataKey::Profile]
+    }
+
+    async fn execute(
+        &self,
+        repository: &dyn Repository,
+    ) -> Result<Profile, QueryError> {
+        repository
+            .get_profile()
+            .await?
+            .ok_or(QueryError::NotFound)
+    }
+}
+
+Another:
+pub struct BookmarksQuery;
+
+#[async_trait]
+impl Query<Vec<Bookmark>> for BookmarksQuery {
+    fn dependencies(&self) -> Vec<DataKey> {
+        vec![DataKey::Bookmarks]
+    }
+
+    async fn execute(
+        &self,
+        repository: &dyn Repository,
+    ) -> Result<Vec<Bookmark>, QueryError> {
+        Ok(repository.get_bookmarks().await?)
+    }
+}
+
+Lessons would have its own independent query.
+This dependency declaration is important. When bookmarks change, Core knows which queries need to execute again.
+6. Core: the observable query manager
+This is the central piece.
+It:
+
+Executes the initial query.
+Publishes its state.
+Listens for repository notifications.
+Checks whether a notification affects the query.
+Re-executes the query when necessary.
+Preserves existing data during refreshes and failures.
+
+The following is an illustrative implementation using Tokio's watch channel for each query's current state.
+// crates/core/src/queries/observable.rs
+
+use std::sync::Arc;
+use tokio::sync::{broadcast, watch};
+
+pub struct ObservableQuery<T> {
+    receiver: watch::Receiver<QueryState<T>>,
+}
+
+impl<T: Clone> ObservableQuery<T> {
+    pub fn subscribe(&self) -> watch::Receiver<QueryState<T>> {
+        self.receiver.clone()
+    }
+}
+
+pub struct QueryManager {
+    repository: Arc<dyn Repository>,
+    changes: ChangeBus,
+}
+
+impl QueryManager {
+    pub fn new(
+        repository: Arc<dyn Repository>,
+        changes: ChangeBus,
+    ) -> Self {
+        Self {
+            repository,
+            changes,
+        }
+    }
+
+    pub fn observe<Q, T>(
+        &self,
+        query: Q,
+    ) -> ObservableQuery<T>
+    where
+        Q: Query<T>,
+        T: Clone + Send + Sync + 'static,
+    {
+        let dependencies = query.dependencies();
+
+        let (sender, receiver) =
+            watch::channel(QueryState::initial());
+
+        let mut changes = self.changes.subscribe();
+        let repository = self.repository.clone();
+
+        tokio::spawn(async move {
+            // Initial execution.
+            execute_query(
+                &query,
+                &*repository,
+                &sender,
+                false,
+            ).await;
+
+            loop {
+                match changes.recv().await {
+                    Ok(change) => {
+                        let affected = change.keys.iter().any(
+                            |key| dependencies.contains(key)
+                        );
+
+                        if affected {
+                            execute_query(
+                                &query,
+                                &*repository,
+                                &sender,
+                                true,
+                            ).await;
+                        }
+                    }
+
+                    // Some notifications were missed.
+                    // Re-read current data rather than staying stale.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        execute_query(
+                            &query,
+                            &*repository,
+                            &sender,
+                            true,
+                        ).await;
+                    }
+
+                    Err(broadcast::error::RecvError::Closed) => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        ObservableQuery { receiver }
+    }
+}
+
+The execution function:
+async fn execute_query<Q, T>(
+    query: &Q,
+    repository: &dyn Repository,
+    sender: &watch::Sender<QueryState<T>>,
+    is_refresh: bool,
+)
+where
+    Q: Query<T>,
+    T: Clone,
+{
+    let previous = sender.borrow().clone();
+
+    let _ = sender.send(QueryState {
+        data: previous.data.clone(),
+        loading: !is_refresh && previous.data.is_none(),
+        refreshing: is_refresh,
+        error: None,
+    });
+
+    match query.execute(repository).await {
+        Ok(data) => {
+            let _ = sender.send(QueryState {
+                data: Some(data),
+                loading: false,
+                refreshing: false,
+                error: None,
+            });
+        }
+
+        Err(error) => {
+            let _ = sender.send(QueryState {
+                data: previous.data,
+                loading: false,
+                refreshing: false,
+                error: Some(error.to_string()),
+            });
+        }
+    }
+}
+
+This is the key behaviour:
+
+On first load, the UI receives loading = true.
+On refresh, it keeps the previous data.
+On refresh failure, previous data remains available.
+On success, the new data replaces it.
+
+This example is a starting point, not a complete production implementation. In particular, production code should handle concurrent refreshes, cancellation, query disposal, retries and notification coalescing. It should also avoid blocking the notification loop while a slow query executes.
+
+7. Core: expose application operations
+The rest of the application should not need to know how notifications work.
+Core exposes queries and mutations through a clean API.
+// crates/core/src/lib.rs
+
+pub struct AppCore {
+    pub queries: QueryManager,
+    repository: Arc<dyn Repository>,
+}
+
+impl AppCore {
+    pub fn observe_bookmarks(
+        &self,
+    ) -> ObservableQuery<Vec<Bookmark>> {
+        self.queries.observe(BookmarksQuery)
+    }
+
+    pub async fn add_bookmark(
+        &self,
+        bookmark: Bookmark,
+    ) -> Result<(), AppError> {
+        self.repository.save_bookmark(bookmark).await?;
+        Ok(())
+    }
+
+    pub async fn remove_bookmark(
+        &self,
+        id: &str,
+    ) -> Result<(), AppError> {
+        self.repository.remove_bookmark(id).await?;
+        Ok(())
+    }
+}
+
+The repository publishes the change. Core's query manager receives it and refreshes the relevant observable query.
+A background service follows the same route:
+async fn refresh_bookmarks(
+    core: Arc<AppCore>,
+) -> Result<(), AppError> {
+    let updated = fetch_bookmarks_from_source().await?;
+
+    for bookmark in updated {
+        core.repository.save_bookmark(bookmark).await?;
+    }
+
+    Ok(())
+}
+
+The important part is that the background service does not write directly to storage. It uses the repository.
+
+8. NSH extension: bridge Rust query state to NSH
+This is the framework-specific boundary.
+The extension should expose something like:
+// ext/app-native/src/lib.rs
+
+pub struct NativeApp {
+    core: Arc<AppCore>,
+}
+
+impl NativeApp {
+    pub fn new(core: Arc<AppCore>) -> Self {
+        Self { core }
+    }
+
+    pub fn observe_bookmarks(
+        &self,
+    ) -> NativeQuery<Vec<Bookmark>> {
+        let query = self.core.observe_bookmarks();
+
+        NativeQuery::from_receiver(query.subscribe())
+    }
+
+    pub async fn add_bookmark(
+        &self,
+        bookmark: Bookmark,
+    ) -> Result<(), NativeError> {
+        self.core.add_bookmark(bookmark).await?;
+        Ok(())
+    }
+}
+
+NativeQuery is the adapter you implement in the extension. Its job is to:
+
+Receive changes from the core's Tokio watch::Receiver.
+Deliver them into the NSH execution context.
+Update an NSH reactive value.
+Clean up the subscription when its consumer is disposed.
+
+Conceptually, the bridge exposes:
+pub struct NativeQuery<T> {
+    // NSH-specific reactive state.
+    // Subscription lifecycle.
+}
+
+I am deliberately not inventing NSH bridge macros or exact Rust APIs here. The actual implementation must follow the native-module and async-task APIs provided by your NSH version.
+9. TSX: consume reactive data
+The UI should not know about repository notifications, database operations or background tasks.
+It only consumes the reactive query.
+Conceptually, the extension provides a TSX-facing API:
+function BookmarksScreen() {
+    const bookmarks = useNativeQuery(
+        () => native.observeBookmarks()
+    );
+
+    if (bookmarks.loading() && !bookmarks.data()) {
+        return <Loading />;
+    }
+
+    if (!bookmarks.data()) {
+        return <Error message={bookmarks.error()} />;
+    }
+
+    return (
+        <div>
+            {bookmarks.data()?.map(bookmark => (
+                <BookmarkItem
+                    key={bookmark.id}
+                    bookmark={bookmark}
+                />
+            ))}
+
+            {bookmarks.refreshing() && <RefreshIndicator />}
+
+            {bookmarks.error() && (
+                <RefreshError message={bookmarks.error()} />
+            )}
+        </div>
+    );
+}
+
+useNativeQuery is an illustrative adapter API, not an assertion about an existing NSH function. The extension would implement it using NSH's actual reactive primitives.
+Adding a bookmark
+async function addBookmark(bookmark: Bookmark) {
+    await native.addBookmark(bookmark);
+}
+
+No manual UI refresh.
+The flow is:
+TSX mutation
+    ↓
+NSH native bridge
+    ↓
+Core mutation
+    ↓
+Repository write
+    ↓
+Change notification
+    ↓
+Observable query refresh
+    ↓
+NSH reactive state update
+    ↓
+TSX rerender
+
+The same happens when the background runtime changes data. The UI doesn't care who initiated the change.
+
+10. What happens when the application starts?
+Consider a dashboard with three sections.
+
+  **Initial application state**
+  
+    
+      
+        **Profile**
+        Cached
+        Visible immediately
+      
+    
+    
+      
+        **Lessons**
+        Loading
+        No cached data
+      
+    
+    
+      
+        **Bookmarks**
+        Cached
+        Visible immediately
+      
+    
+  
+  
+  **Background runtime**
+  Refreshes data through the repository. Successful writes publish change notifications.
+  
+  **After refresh**
+  
+    
+      
+        **Profile**
+        Updated
+      
+    
+    
+      
+        **Lessons**
+        Loaded
+      
+    
+    
+      
+        **Bookmarks**
+        Updated
+      
+    
+  
+Each section has its own query lifecycle. A failure in Lessons does not prevent Profile and Bookmarks from rendering.
+11. Important implementation decisions
+There are a few things I would address before considering this production-ready.
+
+
+
+Concern
+Design decision
+
+
+
+Multiple components observe the same query
+Share one query instance rather than executing duplicate queries
+
+
+Query is no longer used
+Dispose its subscription and task
+
+
+Multiple writes happen quickly
+Coalesce notifications
+
+
+Notification is missed
+Re-read current repository state
+
+
+Query is slow
+Don't block processing of other queries
+
+
+Older request finishes after newer request
+Use generation IDs to prevent stale results overwriting newer ones
+
+
+Mutation fails
+Return an operation error; don't publish a change
+
+
+Background task fails
+Report its own operation status, independently of query state
+
+
+I would also consider separating last_error from the current loading state. A failed refresh should not make previously available data disappear.
+12. The architecture in one view
+
+  
+    **Application inputs**<text color="secondary" size="xs">User actions · Background runtime · Services</text>
+
+  
+  
+    
+  
+  
+    **Core**<grid columns={2} gap={2}>
+  <grid-item>
+    <box background="surface-secondary" radius="md" padding={2} align="center">
+      **Mutations**
+      <text size="xs" color="secondary">Application operations</text>
+    </box>
+  </grid-item>
+  <grid-item>
+    <box background="surface-secondary" radius="md" padding={2} align="center">
+      **Observable queries**
+      <text size="xs" color="secondary">Data and lifecycle</text>
+    </box>
+  </grid-item>
+</grid>
+
+  
+  
+    
+  
+  
+    **Repository**<text color="secondary" size="xs">All store reads, writes and change notifications</text>
+
+  
+  
+    
+  
+  
+    **Storage**
+  
+  
+  
+    **NSH extension**<text size="xs" color="secondary">Adapts core query state into NSH reactive primitives</text>
+
+  
+  
+    
+  
+  
+    **TSX presentation**
+  
+My recommendation: Build this as a reusable capability inside core, not as something implemented separately for every feature.
+One distinction matters: ObservableQuery should be a framework-independent Rust abstraction. NSH Resources are its presentation adapter, not its source of truth.
+That is how you get the offline-first behaviour you described while keeping your Rust application logic independent of NSH.
+
+You:
+Why name it queries/? And what mutations have to do here?
+
+ChatGPT:
+queries/ and mutations/ are names borrowed from the common read/write separation pattern (often called CQRS). They are not requirements. I used them to distinguish two kinds of application operations.
+Why queries/?
+A query represents a request to read data.
+Examples:
+
+Get the user's profile.
+Get available lessons.
+Get bookmarked lessons.
+
+In this architecture, queries have an additional responsibility: they can be observed, so consumers receive updates when their underlying data changes.
+Why mutations/?
+A mutation represents an operation that changes data.
+Examples:
+
+Add a bookmark.
+Complete a lesson.
+Update a profile.
+
+Mutations are relevant because they are one of the sources of repository changes.
+A mutation writes through the repository. The repository publishes a change notification. The observable queries that depend on the changed data refresh automatically.
+But mutations don't need to live inside the query system.
+I'd actually simplify the structure
+core/
+├── domain/
+├── repository/
+├── services/
+├── runtime/
+└── reactive/
+    ├── query.rs
+    ├── query_state.rs
+    ├── query_manager.rs
+    └── change.rs
+
+Here:
+
+repository/ handles data access.
+services/ handles application operations, including operations that modify data.
+runtime/ coordinates background work.
+reactive/ handles observable data and automatic updates.
+
+The key distinction: Mutations change data; reactive queries keep consumers informed about the latest data. They cooperate, but they are separate responsibilities.
+
+You:
+So how is it gonna be from the ui or or service to store data?
+
+ChatGPT:
+Both the UI and background services should use the same application operations exposed by Core. Neither should access the repository or storage directly.
+The flow is:
+
+UI → NSH native bridge → Core → Repository → Store.
+Background service → Core → Repository → Store.
+
+The repository publishes change notifications after successful writes, and Core's observable queries react to them.
+1. Example project structure
+crates/
+├── domain/
+├── storage/
+└── core/
+    └── src/
+        ├── lib.rs
+        ├── repository/
+        ├── services/
+        ├── runtime/
+        └── reactive/
+
+ext/
+└── app-native/
+    └── src/
+        └── lib.rs
+
+src/
+└── screens/
+
+2. Define application operations in Core
+For example, saving a bookmark:
+// core/services/bookmarks.rs
+
+pub struct BookmarkService {
+    repository: Arc<dyn Repository>,
+}
+
+impl BookmarkService {
+    pub async fn save(
+        &self,
+        bookmark: Bookmark,
+    ) -> Result<(), AppError> {
+        self.repository.save_bookmark(bookmark).await?;
+        Ok(())
+    }
+
+    pub async fn remove(
+        &self,
+        id: &str,
+    ) -> Result<(), AppError> {
+        self.repository.remove_bookmark(id).await?;
+        Ok(())
+    }
+}
+
+The service expresses application intent. It doesn't know how the underlying storage works.
+3. UI writes through the native bridge
+The NSH extension exposes the service operation:
+// ext/app-native/src/lib.rs
+
+pub async fn save_bookmark(
+    &self,
+    bookmark: Bookmark,
+) -> Result<(), NativeError> {
+    self.core.bookmarks.save(bookmark).await?;
+    Ok(())
+}
+
+TSX calls it:
+async function handleBookmark(bookmark: Bookmark) {
+    await native.saveBookmark(bookmark);
+}
+
+No direct storage access from TSX.
+4. Background services use the same operation
+Suppose a background task imports lessons:
+// core/runtime/import_lessons.rs
+
+pub async fn import_lessons(
+    core: Arc<AppCore>,
+) -> Result<(), AppError> {
+    let lessons = fetch_lessons().await?;
+
+    core.lessons.import(lessons).await?;
+
+    Ok(())
+}
+
+The service performs the import through Core. It doesn't need to know whether the operation originated from the UI or a background task.
+5. Repository handles persistence and notifications
+async fn save_bookmark(
+    &self,
+    bookmark: Bookmark,
+) -> Result<(), RepoError> {
+    self.storage.save(&bookmark).await?;
+
+    self.change_bus.publish(vec![
+        DataKey::Bookmarks,
+    ]);
+
+    Ok(())
+}
+
+After this, the observable bookmarks query receives the notification, reloads its data and updates the NSH reactive state.
+6. Complete flow
+
+  
+    
+      
+        **TSX UI**
+        User action
+      
+    
+    
+      
+        **Background runtime**
+        Automated task
+      
+    
+  
+  
+    
+      
+    
+    
+      
+    
+  
+  
+    **Core services**<text color="secondary" size="xs">Application operations</text>
+
+  
+  
+    
+  
+  
+    **Repository**<text color="secondary" size="xs">Persistence + change notifications</text>
+
+  
+  
+    
+  
+  
+    **Store**
+  
+  
+  
+    
+    Change notification
+  
+  
+    **Core reactive queries**
+    Refresh affected data
+  
+  
+    
+  
+  
+    **NSH reactive state → TSX UI**
+  
+The important architectural rule
+There should be one write path, regardless of who initiates the operation:
+UI ─────────────┐
+                ├── Core service ── Repository ── Store
+Background ─────┘
+
+And one observation path:
+Store changes
+    → Repository notifications
+    → Core reactive queries
+    → NSH reactive state
+    → UI
+
+This also means your services can be tested independently of NSH, and your repository can be tested independently of the UI.
+
+If you want, I can:
+
+Explain naming of queries and mutations
+Expand on observable queries and mutations
+Describe simplifying core structure
