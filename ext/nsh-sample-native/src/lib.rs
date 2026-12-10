@@ -16,11 +16,11 @@ pub mod platform;
 mod snapshots;
 
 use nsh_core::prelude::*;
-use sample_core::app::demo::DemoApplication;
+use sample_core::app::ComposedApp;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-pub(crate) type Application = DemoApplication;
+pub(crate) type Application = ComposedApp;
 
 /// The application facade, as TSX sees it. Methods live in
 /// `operations.rs`; capability wiring lives in `platform/`.

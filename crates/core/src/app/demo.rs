@@ -1,14 +1,13 @@
 //! Sample-only bootstrap: in-memory starter data and a fake remote.
 
-use super::{ApplicationWith, RemoteData, RemoteFuture, compose_with};
+use super::{RemoteData, RemoteFuture};
 use sample_domain::{Bookmark, Lesson, Profile};
 use sample_storage::MemoryStore;
 use std::sync::Arc;
 
-pub type DemoApplication = ApplicationWith<Arc<MemoryStore>>;
-
-pub fn compose_demo() -> DemoApplication {
-    let store = Arc::new(MemoryStore::seeded(
+/// Sample seed store (fixture data for the sample app only).
+pub(crate) fn seeded_store() -> Arc<MemoryStore> {
+    Arc::new(MemoryStore::seeded(
         Some(Profile {
             id: "u1".to_string(),
             name: "Amina".to_string(),
@@ -26,11 +25,10 @@ pub fn compose_demo() -> DemoApplication {
         vec![Bookmark {
             lesson_id: "b".to_string(),
         }],
-    ));
-    compose_with(store, Arc::new(DemoRemote))
+    ))
 }
 
-struct DemoRemote;
+pub(crate) struct DemoRemote;
 
 impl RemoteData for DemoRemote {
     fn fetch_profile(&self) -> RemoteFuture<Profile> {

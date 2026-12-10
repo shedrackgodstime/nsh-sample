@@ -10,5 +10,5 @@ pub use crate::{
     ObservableQuery, PushNotification, PushRegistrar, QueryState, Status,
 };
 pub use application::{ApplicationWith, RemoteData, RemoteFuture};
-pub use composition::compose_with;
+pub use composition::{ComposedApp, compose_app, compose_with};
 pub use sample_domain::{Bookmark, Lesson, LessonView, Profile};

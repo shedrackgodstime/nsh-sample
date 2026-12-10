@@ -96,20 +96,24 @@ if grep -rn "sample_storage" ext/nsh-sample-native/src | grep -v "host.rs"; then
 fi
 
 # Core composition is a deliberately small dependency builder:
-#     one function, no branching, and a hard size limit. Feature logic,
-#     demo data, and additional policy belong in their owning modules.
+#     the injected builder (compose_with) plus the neutral sample
+#     factory (compose_app delegating to it with demo fixtures),
+#     no branching, hard size limit. Feature logic and demo DATA
+#     belong in their owning modules (demo.rs supplies fixtures;
+#     composition only wires them).
 composition=crates/core/src/app/composition.rs
 composition_lines=$(wc -l < "$composition")
 composition_functions=$(grep -Ec '^[[:space:]]*((pub(\([^)]*\))?)[[:space:]]+)?(async[[:space:]]+)?fn[[:space:]]+' "$composition" || true)
 compose_with_count=$(grep -Ec '^[[:space:]]*pub[[:space:]]+fn[[:space:]]+compose_with[[:space:]]*<' "$composition" || true)
-if [ "$composition_lines" -gt 20 ] || [ "$composition_functions" != "1" ] || [ "$compose_with_count" != "1" ]; then
-  violation "core composition must stay <=20 lines and define only compose_with"
+compose_app_count=$(grep -Ec '^[[:space:]]*pub[[:space:]]+fn[[:space:]]+compose_app[[:space:]]*\(' "$composition" || true)
+if [ "$composition_lines" -gt 40 ] || [ "$composition_functions" != "2" ] || [ "$compose_with_count" != "1" ] || [ "$compose_app_count" != "1" ]; then
+  violation "core composition must stay <=40 lines and define only compose_with + compose_app"
 fi
 if grep -nE '^[[:space:]]*(if|match|for|while|loop)[[:space:](]' "$composition"; then
   violation "core composition branches or loops (put policy in its owning module)"
 fi
-if grep -nE 'MemoryStore|DemoRemote|Profile[[:space:]]*\{|Lesson[[:space:]]*\{|Bookmark[[:space:]]*\{' "$composition"; then
-  violation "core composition contains concrete demo data or implementations"
+if grep -nE 'MemoryStore::seeded|Profile[[:space:]]*\{|Lesson[[:space:]]*\{|Bookmark[[:space:]]*\{' "$composition"; then
+  violation "core composition contains concrete demo data (fixtures live in demo.rs)"
 fi
 
 # 11. Pages never import the ext specifier directly — services/
@@ -156,10 +160,11 @@ if grep -rn "AppCore" ext/nsh-sample-native/src; then
   violation "ext bypasses the application facade (use sample_core::app)"
 fi
 
-# 17. Demo references in ext live only in lib.rs (type alias) and
-#     host.rs (sample bootstrap composition).
-if grep -rn "demo" ext/nsh-sample-native/src | grep -vE "lib.rs:|host.rs:"; then
-  violation "demo references outside lib.rs/host.rs composition"
+# 17. Ext never references demo/sample fixtures: sample composition
+#     is core-internal behind compose_app(); ext calls only the
+#     neutral factory and composed type.
+if grep -rni "demo" ext/nsh-sample-native/src; then
+  violation "ext references demo (sample fixtures belong inside core composition)"
 fi
 
 # 18. host.rs stays thin composition: size cap, no branching.

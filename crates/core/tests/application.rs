@@ -1,5 +1,6 @@
-use sample_core::app::demo::compose_demo;
-use sample_core::app::{Lesson, Profile, RemoteData, RemoteFuture, Status, compose_with};
+use sample_core::app::{
+    Lesson, Profile, RemoteData, RemoteFuture, Status, compose_app, compose_with,
+};
 use sample_core::{DataKey, DiagnosticCategory, DiagnosticOutcome};
 use sample_storage::MemoryStore;
 use std::future::Future;
@@ -41,7 +42,7 @@ fn block_on_ready<F: Future>(future: F) -> F::Output {
 
 #[test]
 fn explicit_demo_bootstrap_loads_sample_data() {
-    let app = compose_demo();
+    let app = compose_app();
     let profile = app.observe_profile().snapshot();
     assert_eq!(profile.status, Status::Ready);
     assert_eq!(profile.data.unwrap().name, "Amina");
