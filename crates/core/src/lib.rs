@@ -23,7 +23,7 @@ mod runtime;
 mod services;
 
 pub use error::{AppError, AppResult, RepoError};
-pub use ports::{Connectivity, LinkKind, PushRegistrar};
+pub use ports::{Connectivity, LinkKind, PushNotification, PushRegistrar};
 pub use repository::{DataKey, Repository};
 
 pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};
@@ -59,6 +59,9 @@ pub struct AppCore<S: Store> {
     conn: Arc<Mutex<ConnState>>,
     push_registrar: Mutex<Option<Arc<dyn PushRegistrar>>>,
     push_token: Mutex<Option<String>>,
+    push_error: Mutex<Option<String>>,
+    last_push_press: Mutex<Option<PushNotification>>,
+    last_push_notification: Mutex<Option<PushNotification>>,
 }
 
 impl<S: Store> AppCore<S> {
@@ -85,6 +88,9 @@ impl<S: Store> AppCore<S> {
             })),
             push_registrar: Mutex::new(None),
             push_token: Mutex::new(None),
+            push_error: Mutex::new(None),
+            last_push_press: Mutex::new(None),
+            last_push_notification: Mutex::new(None),
         }
     }
 
@@ -159,6 +165,36 @@ impl<S: Store> AppCore<S> {
 
     pub fn push_token(&self) -> Option<String> {
         lock(&self.push_token).clone()
+    }
+
+    /// Inbound port: the host reports a registration failure
+    /// (message verbatim from the platform service).
+    pub fn on_push_registration_failed(&self, message: String) {
+        *lock(&self.push_error) = Some(message);
+    }
+
+    pub fn push_registration_error(&self) -> Option<String> {
+        lock(&self.push_error).clone()
+    }
+
+    /// Inbound port: the user pressed a notification.
+    pub fn on_push_press(&self, notification: PushNotification) {
+        *lock(&self.last_push_press) = Some(notification);
+    }
+
+    pub fn last_push_press(&self) -> Option<PushNotification> {
+        lock(&self.last_push_press).clone()
+    }
+
+    /// Inbound port: a notification arrived in front (or woke the
+    /// app in the background — recorded identically; handling
+    /// policy is a feature decision in core services).
+    pub fn on_push_notification(&self, notification: PushNotification) {
+        *lock(&self.last_push_notification) = Some(notification);
+    }
+
+    pub fn last_push_notification(&self) -> Option<PushNotification> {
+        lock(&self.last_push_notification).clone()
     }
 
     /// Store-first initial load of every section.

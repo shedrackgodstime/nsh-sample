@@ -34,6 +34,19 @@ pub enum LinkKind {
 }
 
 impl LinkKind {
+    /// The kind named `name`, as platform reports it.
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "wifi" => LinkKind::Wifi,
+            "cellular" => LinkKind::Cellular,
+            "wired" => LinkKind::Wired,
+            "other" => LinkKind::Other,
+            "none" => LinkKind::None,
+            "unknown" => LinkKind::Unknown,
+            _ => return None,
+        })
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             LinkKind::Wifi => "wifi",
@@ -93,4 +106,14 @@ impl Connectivity {
 /// (e.g. NSH's `nsh-extra` push feature); core only delegates.
 pub trait PushRegistrar: Send + Sync + 'static {
     fn register_push(&self) -> Result<(), String>;
+}
+
+/// One push notification as delivered to core (payload is the
+/// service's JSON, verbatim as a string). Untrusted input: core
+/// records it; interpretation is a feature decision, not a port's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushNotification {
+    pub id: String,
+    pub thread_id: String,
+    pub payload: String,
 }

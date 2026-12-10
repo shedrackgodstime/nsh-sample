@@ -154,6 +154,44 @@ impl PushRegistrar for FakeRegistrar {
 }
 
 #[test]
+fn link_kind_name_parse_roundtrip_and_push_events_recorded() {
+    for kind in [
+        LinkKind::Wifi,
+        LinkKind::Cellular,
+        LinkKind::Wired,
+        LinkKind::Other,
+        LinkKind::None,
+        LinkKind::Unknown,
+    ] {
+        assert_eq!(LinkKind::parse(kind.name()), Some(kind));
+    }
+    assert_eq!(LinkKind::parse("bogus"), None);
+
+    let core = loaded();
+    core.on_push_registration_failed("service unavailable".to_string());
+    assert_eq!(
+        core.push_registration_error().as_deref(),
+        Some("service unavailable")
+    );
+
+    let press = sample_core::PushNotification {
+        id: "n1".to_string(),
+        thread_id: "chat-7".to_string(),
+        payload: "{\"msg\":\"hi\"}".to_string(),
+    };
+    core.on_push_press(press.clone());
+    assert_eq!(core.last_push_press(), Some(press));
+
+    let note = sample_core::PushNotification {
+        id: "n2".to_string(),
+        thread_id: String::new(),
+        payload: "{}".to_string(),
+    };
+    core.on_push_notification(note.clone());
+    assert_eq!(core.last_push_notification(), Some(note));
+}
+
+#[test]
 fn push_registrar_delegates_and_absent_is_honest() {
     let core = loaded();
     let err = core.register_push().unwrap_err();

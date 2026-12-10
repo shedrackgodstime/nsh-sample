@@ -123,7 +123,14 @@ if grep -rn "pub kind: String" ext/nsh-sample-native/src/snapshots.rs; then
   violation "connectivity kind must be a PropEnum, not String"
 fi
 
-# 14. src imports only NSH, the ext specifier, or relative paths.
+# 14. platform/ enumerates no NSH variants: facts cross by name
+#     into core-owned types (LinkKind::parse), keeping platform
+#     version-tolerant plumbing.
+if grep -rn "NetworkKind::" ext/nsh-sample-native/src/platform; then
+  violation "platform enumerates NSH NetworkKind variants (use name()/parse bridge)"
+fi
+
+# 15. src imports only NSH, the ext specifier, or relative paths.
 if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"
