@@ -1,0 +1,128 @@
+//! The whole TSX-facing surface of `NativeApp`: subscriptions
+//! (snapshot forwarding) and operations (core calls). Every method
+//! here is a one-line delegation to core — no logic of its own.
+
+use crate::platform;
+use crate::snapshots::{
+    bookmarks_snapshot, connectivity_snapshot, lessons_snapshot, profile_snapshot,
+    BookmarksSnapshot, ConnectivitySnapshot, LessonsSnapshot, ProfileSnapshot,
+};
+use crate::{demo_profile, demo_remote_lessons, NativeApp};
+use nsh_core::prelude::*;
+use sample_core::AppCore;
+use sample_storage::MemoryStore;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn app_error(e: sample_core::AppError) -> String {
+    e.to_string()
+}
+
+#[class]
+impl NativeApp {
+    /// Creates the app core over a seeded in-memory store and runs
+    /// the store-first initial load of every section.
+    pub fn new() -> Self {
+        let store = Arc::new(MemoryStore::seeded(
+            Some(demo_profile("Amina")),
+            crate::demo_lessons(),
+            vec![sample_domain::Bookmark {
+                lesson_id: "b".to_string(),
+            }],
+        ));
+        let core = Arc::new(AppCore::new(store));
+        core.load_initial();
+        platform::connectivity::report_initial(&core);
+        core.set_push_registrar(platform::push::registrar(core.clone()));
+        platform::push::start_events(core.clone());
+        NativeApp {
+            core,
+            connectivity_started: AtomicBool::new(false),
+        }
+    }
+
+    /// Subscribes to profile snapshots. The listener is replayed the
+    /// current snapshot, then receives every change. The returned
+    /// stop function unsubscribes.
+    pub fn on_profile(&mut self, listener: Callback<ProfileSnapshot>) -> Stop {
+        let sub = self
+            .core
+            .observe_profile()
+            .subscribe_local(move |state| listener.post(profile_snapshot(state)));
+        Stop::new(move || drop(sub))
+    }
+
+    /// Subscribes to lessons snapshots; see `on_profile`.
+    pub fn on_lessons(&mut self, listener: Callback<LessonsSnapshot>) -> Stop {
+        let sub = self
+            .core
+            .observe_lessons()
+            .subscribe_local(move |state| listener.post(lessons_snapshot(state)));
+        Stop::new(move || drop(sub))
+    }
+
+    /// Subscribes to bookmarks snapshots; see `on_profile`.
+    pub fn on_bookmarks(&mut self, listener: Callback<BookmarksSnapshot>) -> Stop {
+        let sub = self
+            .core
+            .observe_bookmarks()
+            .subscribe_local(move |state| listener.post(bookmarks_snapshot(state)));
+        Stop::new(move || drop(sub))
+    }
+
+    /// Subscribes to connectivity snapshots, and starts reporting
+    /// NSH's reactive `network()` fact into the core on first use.
+    pub fn on_connectivity(
+        &mut self,
+        listener: Callback<ConnectivitySnapshot>,
+    ) -> Stop {
+        platform::connectivity::start_reporting(
+            self.core.clone(),
+            &self.connectivity_started,
+        );
+        let sub = self
+            .core
+            .connectivity()
+            .subscribe_local(move |state| listener.post(connectivity_snapshot(state)));
+        Stop::new(move || drop(sub))
+    }
+
+    /// Saves the profile name; resolves when committed locally.
+    /// On failure the error message is the core's, unchanged.
+    pub fn save_profile(&mut self, name: String) -> Result<(), String> {
+        self.core.save_profile(&demo_profile(&name)).map_err(app_error)
+    }
+
+    /// Bookmarks a lesson by id, after validating it exists locally.
+    pub fn bookmark_lesson(&mut self, lesson_id: String) -> Result<(), String> {
+        self.core.bookmark_lesson(&lesson_id).map_err(app_error)
+    }
+
+    /// Removes a bookmark; true when one was removed.
+    pub fn remove_bookmark(&mut self, lesson_id: String) -> Result<bool, String> {
+        self.core.remove_bookmark(&lesson_id).map_err(app_error)
+    }
+
+    /// Refreshes the profile from the remote (demo fetch: returns
+    /// the canonical profile). Data stays visible while refreshing;
+    /// a failure lands in the profile snapshot's `error`.
+    pub fn refresh_profile(&mut self) -> Result<(), String> {
+        self.core
+            .refresh_profile(|| Ok(demo_profile("Amina")))
+            .map_err(app_error)
+    }
+
+    /// Refreshes lessons from the remote (demo fetch returning the
+    /// current remote set, including a newly published lesson).
+    pub fn refresh_lessons(&mut self) -> Result<(), String> {
+        self.core
+            .refresh_lessons(|| Ok(demo_remote_lessons()))
+            .map_err(app_error)
+    }
+
+    /// Starts push registration with the platform push service.
+    /// The token arrives asynchronously via core's push token.
+    pub fn register_push(&mut self) -> Result<(), String> {
+        self.core.register_push()
+    }
+}
