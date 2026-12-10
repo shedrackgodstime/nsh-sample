@@ -15,6 +15,7 @@
 //! names a concrete store — composition lives in core. Replacing
 //! NSH means replacing this crate; `crates/` does not change.
 
+mod composition;
 mod demo;
 mod operations;
 pub mod platform;
@@ -31,16 +32,6 @@ use std::sync::Arc;
 pub struct NativeApp {
     pub(crate) core: Arc<ComposedApp>,
     pub(crate) connectivity_started: Arc<AtomicBool>,
-}
-
-/// Wire host capabilities into the composed core: push registrar
-/// injection + token-event forwarding. (Store choice and initial
-/// load already happened inside core's `compose()`.)
-pub(crate) fn wire_core() -> Arc<ComposedApp> {
-    let core = Arc::new(sample_core::compose());
-    core.set_push_registrar(platform::push::registrar(core.clone()));
-    platform::push::start_events(core.clone());
-    core
 }
 
 /// What TSX imports from `nsh-sample-native`.

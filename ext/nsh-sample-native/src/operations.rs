@@ -47,7 +47,7 @@ impl NativeApp {
         // reactive runtime. The initial connectivity fact arrives
         // with the effect started by `on_connectivity`.
         NativeApp {
-            core: crate::wire_core(),
+            core: crate::composition::wire_core(),
             connectivity_started: Arc::new(AtomicBool::new(false)),
         }
     }
