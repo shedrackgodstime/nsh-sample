@@ -55,5 +55,6 @@ test("developer diagnostics shows repository events and current query state", as
   await app.waitFor("text:Current query state");
 
   await app.press("id:diagnostics-tab-repository");
-  await app.waitFor("text:save_profile");
+  // Event line combines sequence/category/operation in one Text.
+  await app.waitFor("text:/save_profile/");
 });
