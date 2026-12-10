@@ -3,7 +3,7 @@
 //! snapshot verbatim, so TS can never see a state core didn't publish.
 
 use nsh_core::prelude::*;
-use sample_core::{Connectivity, LinkKind, QueryState, Status as CoreStatus};
+use sample_core::{Connectivity, QueryState, Status as CoreStatus};
 use sample_domain::{Bookmark, LessonView, Profile};
 
 /// Lifecycle status as TS sees it (string union).
@@ -82,22 +82,13 @@ pub struct BookmarksSnapshot {
     pub data: Option<Vec<BookmarkData>>,
 }
 
-/// Link kind as TS sees it (string union).
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
-pub enum KindValue {
-    Wifi,
-    Cellular,
-    Wired,
-    Other,
-    None,
-    Unknown,
-}
-
-/// A connectivity fact as shown on screen.
+/// A connectivity fact as shown on screen. Intentionally has no
+/// link-kind field: core's `Connectivity` carries only the
+/// semantics core acts on (online/expensive/constrained), and
+/// ext does not invent presentation detail beyond core's label.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct ConnectivityData {
     pub online: bool,
-    pub kind: KindValue,
     pub label: String,
     pub expensive: bool,
     pub constrained: bool,
@@ -175,14 +166,6 @@ pub(crate) fn connectivity_snapshot(state: &QueryState<Connectivity>) -> Connect
         message: state.message.clone(),
         data: state.data.as_ref().map(|c| ConnectivityData {
             online: c.online,
-            kind: match c.kind {
-                LinkKind::Wifi => KindValue::Wifi,
-                LinkKind::Cellular => KindValue::Cellular,
-                LinkKind::Wired => KindValue::Wired,
-                LinkKind::Other => KindValue::Other,
-                LinkKind::None => KindValue::None,
-                LinkKind::Unknown => KindValue::Unknown,
-            },
             label: c.label(),
             expensive: c.expensive,
             constrained: c.constrained,

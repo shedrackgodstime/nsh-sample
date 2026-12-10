@@ -26,7 +26,7 @@ test("renaming the profile updates its section without a restart", async () => {
 
 test("connectivity section follows reported network state", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("text:Online · unknown");
+  await app.waitFor("text:Online");
   app.setNetworkState({ kind: "none" });
   await app.waitFor("text:Offline");
 });

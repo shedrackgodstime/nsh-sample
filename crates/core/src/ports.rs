@@ -21,82 +21,49 @@
 //! host-implemented. Switching frameworks deletes the adapter
 //! implementations and rewrites them — `crates/` does not change.
 
-/// How the device reaches the network, as core needs to know it.
-/// Mirrors platform reporting without depending on any platform API.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LinkKind {
-    Wifi,
-    Cellular,
-    Wired,
-    Other,
-    None,
-    Unknown,
-}
-
-impl LinkKind {
-    /// The kind named `name`, as platform reports it.
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "wifi" => LinkKind::Wifi,
-            "cellular" => LinkKind::Cellular,
-            "wired" => LinkKind::Wired,
-            "other" => LinkKind::Other,
-            "none" => LinkKind::None,
-            "unknown" => LinkKind::Unknown,
-            _ => return None,
-        })
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            LinkKind::Wifi => "wifi",
-            LinkKind::Cellular => "cellular",
-            LinkKind::Wired => "wired",
-            LinkKind::Other => "other",
-            LinkKind::None => "none",
-            LinkKind::Unknown => "unknown",
-        }
-    }
-}
-
-/// One reported connectivity fact.
+/// One reported connectivity fact — only the semantics core
+/// acts on. How the link is technically reached (wifi, cellular,
+/// wired…) is platform reporting detail: it stays in the host
+/// adapter/presentation, never in core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connectivity {
     /// A route to the network is believed to exist. `false` only
-    /// when the platform knows there is none; `Unknown` kind counts
-    /// as online (the app tries and learns from its requests).
+    /// when the platform knows there is none; an unknown route
+    /// counts as online (the app tries and learns from requests).
     pub online: bool,
-    pub kind: LinkKind,
+    /// The link costs the user (cellular, hotspot, metered).
     pub expensive: bool,
+    /// The user asked to save data / low-data mode is on.
     pub constrained: bool,
 }
 
 impl Connectivity {
-    pub fn new(online: bool, kind: LinkKind, expensive: bool, constrained: bool) -> Self {
+    pub fn new(online: bool, expensive: bool, constrained: bool) -> Self {
         Connectivity {
             online,
-            kind,
             expensive,
             constrained,
-        }
-    }
-
-    /// Human-readable state line, owned here so presentation
-    /// renders it verbatim and never composes state wording.
-    pub fn label(&self) -> String {
-        if self.online {
-            format!("Online · {}", self.kind.name())
-        } else {
-            "Offline".to_string()
         }
     }
 
     pub fn offline() -> Self {
         Connectivity {
             online: false,
-            kind: LinkKind::None,
             expensive: false,
             constrained: false,
+        }
+    }
+
+    /// Human-readable state line, owned here so presentation
+    /// renders it verbatim and never composes state wording.
+    /// Derived only from the semantic facts above.
+    pub fn label(&self) -> String {
+        if !self.online {
+            "Offline".to_string()
+        } else if self.constrained {
+            "Online · constrained".to_string()
+        } else {
+            "Online".to_string()
         }
     }
 }

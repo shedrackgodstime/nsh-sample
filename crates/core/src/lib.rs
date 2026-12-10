@@ -23,7 +23,7 @@ mod runtime;
 mod services;
 
 pub use error::{AppError, AppResult, RepoError};
-pub use ports::{Connectivity, LinkKind, PushNotification, PushRegistrar};
+pub use ports::{Connectivity, PushNotification, PushRegistrar};
 pub use repository::{DataKey, Repository};
 
 pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};

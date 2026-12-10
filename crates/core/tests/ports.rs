@@ -2,7 +2,7 @@
 //! it. Connectivity is pushed in by the host (`set_connectivity`);
 //! push registration is delegated to an injected registrar.
 
-use sample_core::{AppCore, Connectivity, LinkKind, PushRegistrar, Status};
+use sample_core::{AppCore, Connectivity, PushRegistrar, Status};
 use sample_domain::{Lesson, Profile};
 use sample_storage::MemoryStore;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,7 +55,6 @@ fn offline_gate_skips_fetch_then_reconnect_retries() {
     // Reconnect: the deferred fetch runs and lands.
     core.set_connectivity(Connectivity {
         online: true,
-        kind: LinkKind::Wifi,
         expensive: false,
         constrained: false,
     });
@@ -102,7 +101,6 @@ fn failure_while_going_offline_is_retried_on_reconnect() {
 
     core.set_connectivity(Connectivity {
         online: true,
-        kind: LinkKind::Cellular,
         expensive: true,
         constrained: false,
     });
@@ -118,28 +116,27 @@ fn connectivity_query_observes_reported_facts() {
     let conn = core.connectivity();
     assert_eq!(conn.snapshot().status, Status::Unresolved);
 
-    let seen: Arc<std::sync::Mutex<Vec<Option<LinkKind>>>> =
+    let seen: Arc<std::sync::Mutex<Vec<Option<bool>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = seen.clone();
     let _sub = conn.subscribe(move |s| {
-        sink.lock().unwrap().push(s.data.as_ref().map(|c| c.kind));
+        sink.lock().unwrap().push(s.data.as_ref().map(|c| c.online));
     });
 
     core.set_connectivity(Connectivity::offline());
+    assert_eq!(conn.snapshot().data.unwrap().label(), "Offline");
     core.set_connectivity(Connectivity {
         online: true,
-        kind: LinkKind::Wifi,
         expensive: false,
         constrained: false,
     });
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![None, Some(LinkKind::None), Some(LinkKind::Wifi)]
+        vec![None, Some(false), Some(true)]
     );
-    // Wording is core's: presentation renders label verbatim.
-    assert_eq!(conn.snapshot().data.unwrap().label(), "Online · wifi");
-    core.set_connectivity(Connectivity::offline());
-    assert_eq!(conn.snapshot().data.unwrap().label(), "Offline");
+    // Wording is core's, from semantics only: presentation renders
+    // the label verbatim and never sees link kinds.
+    assert_eq!(conn.snapshot().data.unwrap().label(), "Online");
 }
 
 struct FakeRegistrar {
@@ -154,18 +151,13 @@ impl PushRegistrar for FakeRegistrar {
 }
 
 #[test]
-fn link_kind_name_parse_roundtrip_and_push_events_recorded() {
-    for kind in [
-        LinkKind::Wifi,
-        LinkKind::Cellular,
-        LinkKind::Wired,
-        LinkKind::Other,
-        LinkKind::None,
-        LinkKind::Unknown,
-    ] {
-        assert_eq!(LinkKind::parse(kind.name()), Some(kind));
-    }
-    assert_eq!(LinkKind::parse("bogus"), None);
+fn connectivity_label_is_semantic_only_and_push_events_recorded() {
+    assert_eq!(Connectivity::offline().label(), "Offline");
+    assert_eq!(Connectivity::new(true, false, false).label(), "Online");
+    assert_eq!(
+        Connectivity::new(true, true, true).label(),
+        "Online · constrained"
+    );
 
     let core = loaded();
     core.on_push_registration_failed("service unavailable".to_string());

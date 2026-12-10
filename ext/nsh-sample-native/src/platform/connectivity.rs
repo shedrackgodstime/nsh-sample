@@ -1,20 +1,18 @@
 //! Connectivity port: NSH's reactive `network()` fact, reported
 //! into core. Core owns the policy (offline gate, reconnect retry);
-//! this module only converts and forwards — via the platform
-//! kind's name into core's `LinkKind::parse`, so this file
-//! enumerates no variants of either side.
+//! this module only converts and forwards — field by field, no
+//! variant enumeration, no strings, no policy.
 
 use nsh_core::platform::Network;
 use nsh_core::prelude::*;
-use sample_core::{ComposedApp, Connectivity, LinkKind};
+use sample_core::{ComposedApp, Connectivity};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// NSH's platform network fact → core's port type, by name.
+/// NSH's platform network fact → core's connectivity semantics.
 pub(crate) fn core_connectivity(network: Network) -> Connectivity {
     Connectivity {
         online: network.online(),
-        kind: LinkKind::parse(network.kind.name()).unwrap_or(LinkKind::Unknown),
         expensive: network.expensive,
         constrained: network.constrained,
     }
