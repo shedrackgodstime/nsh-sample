@@ -1,0 +1,15 @@
+[package]
+name = "sample-core"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+sample-domain = { path = "../domain" }
+sample-storage = { path = "../storage" }
+tokio = { version = "1", features = ["sync"], optional = true }
+
+[features]
+# Tokio watch mirrors of every query state, for async consumers.
+# Off by default: the synchronous callback API needs no runtime.
+tokio-watch = ["dep:tokio"]

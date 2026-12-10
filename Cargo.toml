@@ -1,0 +1,15 @@
+[workspace]
+# Pure-core proof only. ext/nsh-sample-native has its own [workspace] in its
+# manifest and is deliberately NOT a member here: this workspace must build
+# and test with plain cargo, no NSH toolchain involved.
+members = [
+  "crates/domain",
+  "crates/storage",
+  "crates/core",
+]
+
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+publish = false
