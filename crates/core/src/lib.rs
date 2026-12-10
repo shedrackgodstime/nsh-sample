@@ -128,7 +128,9 @@ impl<S: Store> AppCore<S> {
         }
     }
 
-    pub(crate) fn known_offline(&self) -> bool {
+    /// Whether the host has reported no network route. Unknown
+    /// (not yet reported) counts as online: the request probes.
+    pub fn known_offline(&self) -> bool {
         lock(&self.conn)
             .latest
             .as_ref()

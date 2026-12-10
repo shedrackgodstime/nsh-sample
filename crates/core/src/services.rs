@@ -10,7 +10,18 @@ use sample_storage::Store;
 
 impl<S: Store> AppCore<S> {
     pub fn save_profile(&self, profile: &Profile) -> AppResult<()> {
-        Ok(self.repo.save_profile(profile)?)
+        // Validation is a business rule: core owns it, presentation
+        // shows the returned message verbatim. Stored trimmed.
+        let name = profile.name.trim();
+        if name.is_empty() {
+            return Err(AppError::Validation(
+                "name must not be empty".to_string(),
+            ));
+        }
+        Ok(self.repo.save_profile(&Profile {
+            id: profile.id.clone(),
+            name: name.to_string(),
+        })?)
     }
 
     pub fn bookmark_lesson(&self, lesson_id: &str) -> AppResult<()> {

@@ -31,6 +31,13 @@ test("connectivity section follows reported network state", async () => {
   await app.waitFor("text:Offline");
 });
 
+test("empty name is rejected by core with its message", async () => {
+  const app = await open("./App.tsx");
+  await app.type("id:name-input", "   ");
+  await app.press("id:save-name");
+  await app.waitFor("text:name must not be empty");
+});
+
 test("refreshing lessons brings the newly published lesson", async () => {
   const app = await open("./App.tsx");
   await app.press("id:refresh-lessons");

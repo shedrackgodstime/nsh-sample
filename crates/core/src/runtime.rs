@@ -103,6 +103,64 @@ impl<S: Store> AppCore<S> {
         result
     }
 
+    // --- Split begin/commit/fail for async fetchers (ext) ---
+    // A host async fetch drives these steps itself: begin (marks
+    // refreshing, issues token), fetch (host/network), then commit
+    // (repository write; publication reloads and supersedes the
+    // token) or fail with the token. Offline-known fetches are
+    // gated before starting via `known_offline`.
+
+    pub fn begin_lessons_refresh(&self) -> u64 {
+        self.lessons.begin_refresh()
+    }
+
+    /// Gated begin for transport drivers: marks refreshing and, when
+    /// known offline, immediately fails the query honestly (no
+    /// retry offered — reconnect auto-retries) and returns Err so
+    /// the driver stops without fetching. The decision is core's;
+    /// the transport only sequences begin → fetch → commit/fail.
+    pub fn begin_lessons_refresh_gated(&self) -> Result<u64, String> {
+        let token = self.lessons.begin_refresh();
+        if self.known_offline() {
+            self.lessons
+                .fail_refresh_no_retry(token, "offline: no network route".to_string());
+            Err("offline: no network route".to_string())
+        } else {
+            Ok(token)
+        }
+    }
+
+    pub fn begin_profile_refresh_gated(&self) -> Result<u64, String> {
+        let token = self.profile.begin_refresh();
+        if self.known_offline() {
+            self.profile
+                .fail_refresh_no_retry(token, "offline: no network route".to_string());
+            Err("offline: no network route".to_string())
+        } else {
+            Ok(token)
+        }
+    }
+
+    pub fn fail_lessons_refresh(&self, token: u64, message: String) {
+        self.lessons.fail_refresh_no_retry(token, message);
+    }
+
+    pub fn commit_lessons(&self, lessons: Vec<Lesson>) -> AppResult<()> {
+        Ok(self.repo.replace_lessons(&lessons)?)
+    }
+
+    pub fn begin_profile_refresh(&self) -> u64 {
+        self.profile.begin_refresh()
+    }
+
+    pub fn fail_profile_refresh(&self, token: u64, message: String) {
+        self.profile.fail_refresh_no_retry(token, message);
+    }
+
+    pub fn commit_profile(&self, profile: Profile) -> AppResult<()> {
+        Ok(self.repo.save_profile(&profile)?)
+    }
+
     /// Atomic two-section import: replace lessons and prune bookmarks
     /// pointing at removed lessons, published once — no observer can
     /// catch lessons new with bookmarks still stale (or vice versa).

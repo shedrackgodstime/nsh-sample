@@ -359,6 +359,29 @@ fn offline_failure_offers_no_manual_retry() {
 }
 
 #[test]
+fn save_profile_validation_lives_in_core() {
+    let (core, _store) = loaded();
+    let before = core.observe_profile().snapshot();
+
+    let err = core
+        .save_profile(&Profile {
+            id: "u1".to_string(),
+            name: "   ".to_string(),
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("must not be empty"), "{err}");
+    assert_eq!(core.observe_profile().snapshot(), before, "nothing written");
+
+    // Core normalizes: stored value is trimmed.
+    core.save_profile(&Profile {
+        id: "u1".to_string(),
+        name: "  Bello  ".to_string(),
+    })
+    .unwrap();
+    assert_eq!(core.observe_profile().snapshot().data.unwrap().name, "Bello");
+}
+
+#[test]
 fn identical_refresh_settles_with_refreshing_events_but_no_data_change() {
     let (core, _store) = loaded();
     let p = core.observe_profile();

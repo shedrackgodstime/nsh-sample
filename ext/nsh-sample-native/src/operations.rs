@@ -11,7 +11,7 @@ use crate::snapshots::{
     bookmarks_snapshot, connectivity_snapshot, lessons_snapshot, profile_snapshot,
     BookmarksSnapshot, ConnectivitySnapshot, LessonsSnapshot, ProfileSnapshot,
 };
-use crate::{demo_profile, demo_remote_lessons, NativeApp};
+use crate::{demo_profile, NativeApp};
 use nsh_core::prelude::*;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -124,21 +124,17 @@ impl NativeApp {
         connectivity_snapshot(&self.core.connectivity().snapshot())
     }
 
-    /// Refreshes the profile from the remote (demo fetch: returns
-    /// the canonical profile). Data stays visible while refreshing;
-    /// a failure lands in the profile snapshot's `error`.
-    pub fn refresh_profile(&mut self) -> Result<(), String> {
-        self.core
-            .refresh_profile(|| Ok(demo_profile("Amina")))
-            .map_err(app_error)
+    /// Refreshes the profile from the remote via the fetch
+    /// transport (`platform/fetch.rs`); core owns gate/policy.
+    pub async fn refresh_profile(this: Instance<Self>) -> Result<(), String> {
+        let core = this.with(|a| a.core.clone());
+        platform::fetch::refresh_profile(core).await
     }
 
-    /// Refreshes lessons from the remote (demo fetch returning the
-    /// current remote set, including a newly published lesson).
-    pub fn refresh_lessons(&mut self) -> Result<(), String> {
-        self.core
-            .refresh_lessons(|| Ok(demo_remote_lessons()))
-            .map_err(app_error)
+    /// Refreshes lessons from the remote; see `refresh_profile`.
+    pub async fn refresh_lessons(this: Instance<Self>) -> Result<(), String> {
+        let core = this.with(|a| a.core.clone());
+        platform::fetch::refresh_lessons(core).await
     }
 
     /// Starts push registration with the platform push service.

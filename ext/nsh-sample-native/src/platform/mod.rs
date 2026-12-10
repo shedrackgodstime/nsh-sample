@@ -12,4 +12,5 @@
 //!   core; presentation lives in TSX.
 
 pub mod connectivity;
+pub mod fetch;
 pub mod push;

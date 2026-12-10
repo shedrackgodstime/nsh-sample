@@ -2,6 +2,7 @@ import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button } from "../ui/button";
 import { DataSlot } from "../ui/data-slot";
+import { useActionError } from "../ui/action";
 import { nativeApp } from "../services/native";
 import {
   useBookmarks,
@@ -22,23 +23,10 @@ export function Dashboard() {
   const bookmarks = useBookmarks();
   const connectivity = useConnectivity();
   const name = signal("");
-  const opError = signal<string | null>(null);
-
-  // Operation failures (writes) are reported next to the control
-  // that caused them, using core's error message verbatim; query
-  // failures live in the section snapshot.
-  const act = (fn: () => void) => {
-    try {
-      fn();
-      opError.set(null);
-    } catch (e) {
-      if (e instanceof Error) {
-        opError.set(e.message);
-      } else {
-        throw e;
-      }
-    }
-  };
+  // Operation failures are reported next to the control that
+  // caused them (core's message verbatim); query failures live
+  // in the section snapshot. Shared runner: see ui/action.ts.
+  const { opError, act } = useActionError();
 
   return (
     <View class="flex-1 gap-6 bg-background p-6">
@@ -116,6 +104,7 @@ export function Dashboard() {
             variant="secondary"
             size="sm"
             testID="refresh-lessons"
+            disabled={lessons().refreshing}
             onPress={() => act(() => nativeApp.refreshLessons())}
           >
             Refresh lessons

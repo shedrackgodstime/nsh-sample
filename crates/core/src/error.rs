@@ -35,6 +35,9 @@ pub enum AppError {
     CommitFailed(String),
     /// A one-off internal read (`execute`) failed.
     QueryFailed(String),
+    /// Input failed a core validation rule. Message is the rule,
+    /// stated by core — presentation shows it verbatim.
+    Validation(String),
     Repo(RepoError),
 }
 
@@ -44,7 +47,9 @@ impl fmt::Display for AppError {
             AppError::LessonNotFound(id) => {
                 write!(f, "lesson '{id}' is not in the local store")
             }
-            AppError::CommitFailed(msg) | AppError::QueryFailed(msg) => write!(f, "{msg}"),
+            AppError::CommitFailed(msg)
+            | AppError::QueryFailed(msg)
+            | AppError::Validation(msg) => write!(f, "{msg}"),
             AppError::Repo(e) => write!(f, "{e}"),
         }
     }
