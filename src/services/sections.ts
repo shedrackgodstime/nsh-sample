@@ -80,5 +80,5 @@ export function useDiagnostics(): () => DiagnosticEventData[] | null {
   const snap = signal<DiagnosticsSnapshot>(nativeApp.initialDiagnostics());
   const stop = nativeApp.onDiagnostics((s) => snap.set(s));
   cleanup(() => stop());
-  return computed(() => snap().events);
+  return computed(() => snap().events ?? null);
 }
