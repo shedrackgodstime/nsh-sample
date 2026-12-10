@@ -1,5 +1,6 @@
 use sample_core::app::demo::compose_demo;
 use sample_core::app::{Lesson, Profile, RemoteData, RemoteFuture, Status, compose_with};
+use sample_core::{DataKey, DiagnosticCategory, DiagnosticOutcome};
 use sample_storage::MemoryStore;
 use std::future::Future;
 use std::sync::Arc;
@@ -65,9 +66,39 @@ fn composition_loads_the_app_and_refresh_is_an_application_operation() {
     let initial = app.observe_profile().snapshot();
     assert_eq!(initial.status, Status::Ready);
     assert_eq!(initial.data.as_ref().unwrap().name, "Stored");
+    assert!(
+        app.observe_diagnostics()
+            .snapshot()
+            .data
+            .unwrap()
+            .iter()
+            .any(|event| {
+                event.category == DiagnosticCategory::Query
+                    && event.operation == "profile"
+                    && event.outcome == DiagnosticOutcome::Succeeded
+            })
+    );
 
     block_on_ready(app.refresh_profile()).unwrap();
     let refreshed = app.observe_profile().snapshot();
     assert_eq!(refreshed.data.unwrap().name, "Updated");
     assert!(!refreshed.refreshing);
+
+    let events = app.observe_diagnostics().snapshot().data.unwrap();
+    assert!(events.iter().any(|event| {
+        event.category == DiagnosticCategory::Repository
+            && event.operation == "save_profile"
+            && event.outcome == DiagnosticOutcome::Succeeded
+            && event.changed_keys == vec![DataKey::Profile]
+    }));
+    assert!(events.iter().any(|event| {
+        event.category == DiagnosticCategory::Runtime
+            && event.operation == "refresh_profile"
+            && event.outcome == DiagnosticOutcome::Started
+    }));
+    assert!(events.iter().any(|event| {
+        event.category == DiagnosticCategory::Runtime
+            && event.operation == "refresh_profile"
+            && event.outcome == DiagnosticOutcome::Succeeded
+    }));
 }

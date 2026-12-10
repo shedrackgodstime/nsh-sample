@@ -57,6 +57,21 @@ Its methods delegate operations, and its subscriptions translate Rust query
 snapshots to JS values. NSH-specific reactive effects and platform services stay
 in the adapter; app workflows stay in Rust crates.
 
+## Debugging
+
+Use NSH's tooling for host and rendering diagnostics: `nsh run -v` for detailed
+logs, `nsh run --trace` or `nsh test --trace` for native-view commit timings,
+and `adb logcat -s nsh` for Android logs. `nsh test` is the headless real-engine
+UI test suite; the existing CI workflow runs it alongside `cargo test` and the
+architecture boundary check.
+
+Debug builds also show a floating **Debug** button. Its diagnostics page
+surfaces current query states and the most recent 200 app-level query,
+repository, and refresh events, including durations and changed section keys.
+The feed intentionally excludes stored records, identifiers, remote error
+text, and other payloads. It complements NSH logs and traces; it does not
+inspect NSH internals or replace platform-specific debugging tools.
+
 ## A title bar of your own
 
 The window keeps the system's title bar. To draw your own in its place (the window's background up to its top edge,

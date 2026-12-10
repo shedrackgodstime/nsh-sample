@@ -6,8 +6,8 @@ mod composition;
 pub mod demo;
 
 pub use crate::{
-    AppError, AppResult, Connectivity, ObservableQuery, PushNotification, PushRegistrar,
-    QueryState, Status,
+    AppError, AppResult, Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome,
+    ObservableQuery, PushNotification, PushRegistrar, QueryState, Status,
 };
 pub use application::{ApplicationWith, RemoteData, RemoteFuture};
 pub use composition::compose_with;

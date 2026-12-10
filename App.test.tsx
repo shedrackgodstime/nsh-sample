@@ -43,3 +43,17 @@ test("refreshing lessons brings the newly published lesson", async () => {
   await app.press("id:refresh-lessons");
   await app.waitFor("text:Lesson c");
 });
+
+test("developer diagnostics shows repository events and current query state", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("text:Amina");
+  await app.type("id:name-input", "Diagnostics");
+  await app.press("id:save-name");
+  await app.waitFor("text:Diagnostics");
+  await app.press("id:open-diagnostics");
+  await app.waitFor("text:Application diagnostics");
+  await app.waitFor("text:Current query state");
+
+  await app.press("id:diagnostics-tab-repository");
+  await app.waitFor("text:save_profile");
+});

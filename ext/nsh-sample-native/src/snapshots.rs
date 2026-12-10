@@ -3,8 +3,10 @@
 //! snapshot verbatim, so TS can never see a state core didn't publish.
 
 use nsh_core::prelude::*;
+use sample_core::DataKey;
 use sample_core::app::{
-    Bookmark, Connectivity, LessonView, Profile, QueryState, Status as CoreStatus,
+    Bookmark, Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, LessonView,
+    Profile, QueryState, Status as CoreStatus,
 };
 
 /// Lifecycle status as TS sees it (string union).
@@ -104,6 +106,64 @@ pub struct ConnectivitySnapshot {
     pub error: Option<String>,
     pub message: Option<String>,
     pub data: Option<ConnectivityData>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct DiagnosticEventData {
+    pub sequence: u64,
+    pub elapsed_ms: u64,
+    pub category: String,
+    pub operation: String,
+    pub outcome: String,
+    pub duration_ms: Option<u64>,
+    pub changed_keys: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct DiagnosticsSnapshot {
+    pub events: Option<Vec<DiagnosticEventData>>,
+}
+
+fn diagnostic_event(event: &DiagnosticEvent) -> DiagnosticEventData {
+    DiagnosticEventData {
+        sequence: event.sequence,
+        elapsed_ms: event.elapsed_ms,
+        category: match event.category {
+            DiagnosticCategory::Query => "query",
+            DiagnosticCategory::Repository => "repository",
+            DiagnosticCategory::Runtime => "runtime",
+        }
+        .to_string(),
+        operation: event.operation.clone(),
+        outcome: match event.outcome {
+            DiagnosticOutcome::Started => "started",
+            DiagnosticOutcome::Succeeded => "succeeded",
+            DiagnosticOutcome::Failed => "failed",
+        }
+        .to_string(),
+        duration_ms: event.duration_ms,
+        changed_keys: event
+            .changed_keys
+            .iter()
+            .map(|key| match key {
+                DataKey::Profile => "profile",
+                DataKey::Lessons => "lessons",
+                DataKey::Bookmarks => "bookmarks",
+            })
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+pub(crate) fn diagnostics_snapshot(
+    state: &QueryState<Vec<DiagnosticEvent>>,
+) -> DiagnosticsSnapshot {
+    DiagnosticsSnapshot {
+        events: state
+            .data
+            .as_ref()
+            .map(|events| events.iter().map(diagnostic_event).collect()),
+    }
 }
 
 pub(crate) fn profile_snapshot(state: &QueryState<Profile>) -> ProfileSnapshot {

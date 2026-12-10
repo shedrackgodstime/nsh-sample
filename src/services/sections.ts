@@ -6,6 +6,8 @@ import type {
   BookmarksSnapshot,
   ConnectivityData,
   ConnectivitySnapshot,
+  DiagnosticEventData,
+  DiagnosticsSnapshot,
   LessonData,
   LessonsSnapshot,
   ProfileData,
@@ -72,4 +74,11 @@ export function useBookmarks(): () => SectionView<BookmarkData[]> {
   const stop = nativeApp.onBookmarks((s) => snap.set(s));
   cleanup(() => stop());
   return computed(() => toView<BookmarkData[]>(snap()));
+}
+
+export function useDiagnostics(): () => DiagnosticEventData[] | null {
+  const snap = signal<DiagnosticsSnapshot>(nativeApp.initialDiagnostics());
+  const stop = nativeApp.onDiagnostics((s) => snap.set(s));
+  cleanup(() => stop());
+  return computed(() => snap().events);
 }

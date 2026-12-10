@@ -1,10 +1,14 @@
 use crate::AppCore;
-use crate::{Connectivity, PushNotification, PushRegistrar};
+use crate::{
+    Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, PushNotification,
+    PushRegistrar,
+};
 use sample_domain::{Bookmark, Lesson, LessonView, Profile};
 use sample_storage::Store;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub type RemoteFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 
@@ -45,6 +49,10 @@ impl<S: Store> ApplicationWith<S> {
         self.core.connectivity()
     }
 
+    pub fn observe_diagnostics(&self) -> crate::ObservableQuery<Vec<DiagnosticEvent>> {
+        self.core.observe_diagnostics()
+    }
+
     pub fn set_connectivity(&self, connectivity: Connectivity) {
         self.core.set_connectivity(connectivity);
     }
@@ -59,7 +67,15 @@ impl<S: Store> ApplicationWith<S> {
 
     pub async fn refresh_profile(&self) -> Result<(), String> {
         let core = self.core.clone();
-        refresh::run(
+        let started = Instant::now();
+        core.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "refresh_profile",
+            DiagnosticOutcome::Started,
+            Vec::new(),
+            None,
+        );
+        let result = refresh::run(
             core.begin_profile_refresh_gated(),
             self.remote.fetch_profile(),
             {
@@ -71,12 +87,33 @@ impl<S: Store> ApplicationWith<S> {
             },
             move |token, message| core.fail_profile_refresh(token, message),
         )
-        .await
+        .await;
+        let failed = result.is_err() || self.core.observe_profile().snapshot().error.is_some();
+        self.core.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "refresh_profile",
+            if failed {
+                DiagnosticOutcome::Failed
+            } else {
+                DiagnosticOutcome::Succeeded
+            },
+            Vec::new(),
+            Some(started.elapsed()),
+        );
+        result
     }
 
     pub async fn refresh_lessons(&self) -> Result<(), String> {
         let core = self.core.clone();
-        refresh::run(
+        let started = Instant::now();
+        core.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "refresh_lessons",
+            DiagnosticOutcome::Started,
+            Vec::new(),
+            None,
+        );
+        let result = refresh::run(
             core.begin_lessons_refresh_gated(),
             self.remote.fetch_lessons(),
             {
@@ -88,7 +125,20 @@ impl<S: Store> ApplicationWith<S> {
             },
             move |token, message| core.fail_lessons_refresh(token, message),
         )
-        .await
+        .await;
+        let failed = result.is_err() || self.core.observe_lessons().snapshot().error.is_some();
+        self.core.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "refresh_lessons",
+            if failed {
+                DiagnosticOutcome::Failed
+            } else {
+                DiagnosticOutcome::Succeeded
+            },
+            Vec::new(),
+            Some(started.elapsed()),
+        );
+        result
     }
 
     pub fn set_push_registrar(&self, registrar: Arc<dyn PushRegistrar>) {

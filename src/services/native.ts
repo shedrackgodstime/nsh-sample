@@ -6,6 +6,8 @@ export type {
   BookmarksSnapshot,
   ConnectivityData,
   ConnectivitySnapshot,
+  DiagnosticEventData,
+  DiagnosticsSnapshot,
   LessonData,
   LessonsSnapshot,
   ProfileData,

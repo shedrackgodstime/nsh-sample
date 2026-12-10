@@ -16,6 +16,7 @@
 //! see `queries` module docs and `tests/foreign.rs`.
 
 pub mod app;
+pub mod diagnostics;
 pub mod error;
 pub mod ports;
 pub mod queries;
@@ -23,6 +24,9 @@ pub mod repository;
 mod runtime;
 mod services;
 
+pub use diagnostics::{
+    DIAGNOSTIC_EVENT_LIMIT, DiagnosticCategory, DiagnosticEvent, DiagnosticFeed, DiagnosticOutcome,
+};
 pub use error::{AppError, AppResult, RepoError};
 pub use ports::{Connectivity, PushNotification, PushRegistrar};
 pub use repository::{DataKey, Repository};
@@ -33,15 +37,14 @@ pub use queries::{ChangeBus, ChangeSet, Query, QueryManager, QueryState, Status}
 use sample_domain::{Bookmark, Lesson, LessonView, Profile};
 use sample_storage::Store;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Connectivity-fed state: latest reported fact plus refresh
 /// fetchers deferred while offline (retried on reconnect).
 pub(crate) struct ConnState {
     pub(crate) latest: Option<Connectivity>,
-    pub(crate) pending_lessons:
-        Option<Arc<dyn Fn() -> Result<Vec<Lesson>, String> + Send + Sync>>,
-    pub(crate) pending_profile:
-        Option<Arc<dyn Fn() -> Result<Profile, String> + Send + Sync>>,
+    pub(crate) pending_lessons: Option<Arc<dyn Fn() -> Result<Vec<Lesson>, String> + Send + Sync>>,
+    pub(crate) pending_profile: Option<Arc<dyn Fn() -> Result<Profile, String> + Send + Sync>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -51,6 +54,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Application core. Construct with any `Store` impl; the store and
 /// repository are never exposed — only operations and query handles.
 pub struct AppCore<S: Store> {
+    diagnostics: DiagnosticFeed,
     repo: Arc<Repository<S>>,
     obs: QueryManager<Repository<S>, DataKey>,
     profile: ObservableQuery<Profile>,
@@ -68,7 +72,12 @@ pub struct AppCore<S: Store> {
 impl<S: Store> AppCore<S> {
     pub fn new(store: S) -> Self {
         let bus = ChangeBus::new();
-        let repo = Arc::new(Repository::new(store, bus.clone()));
+        let diagnostics = DiagnosticFeed::new();
+        let repo = Arc::new(Repository::with_diagnostics(
+            store,
+            bus.clone(),
+            diagnostics.clone(),
+        ));
         let obs = QueryManager::new(repo.clone(), bus);
 
         let profile = obs.observe(ProfileQuery);
@@ -76,6 +85,7 @@ impl<S: Store> AppCore<S> {
         let bookmarks = obs.observe(BookmarksQuery);
 
         AppCore {
+            diagnostics,
             repo,
             obs,
             profile,
@@ -121,10 +131,7 @@ impl<S: Store> AppCore<S> {
         if was_offline && next.online {
             let (lessons, profile) = {
                 let mut state = lock(&self.conn);
-                (
-                    state.pending_lessons.take(),
-                    state.pending_profile.take(),
-                )
+                (state.pending_lessons.take(), state.pending_profile.take())
             };
             if let Some(fetch) = profile {
                 let _ = self.refresh_profile_arc(fetch);
@@ -217,6 +224,22 @@ impl<S: Store> AppCore<S> {
         self.bookmarks.clone()
     }
 
+    pub fn observe_diagnostics(&self) -> ObservableQuery<Vec<DiagnosticEvent>> {
+        self.diagnostics.observe()
+    }
+
+    pub(crate) fn record_diagnostic(
+        &self,
+        category: DiagnosticCategory,
+        operation: &str,
+        outcome: DiagnosticOutcome,
+        changed_keys: Vec<DataKey>,
+        duration: Option<std::time::Duration>,
+    ) {
+        self.diagnostics
+            .record(category, operation, outcome, changed_keys, duration);
+    }
+
     /// Observe one lesson by id (parameterized query). Call once and
     /// clone the handle to share it between consumers.
     pub fn observe_lesson(&self, lesson_id: &str) -> ObservableQuery<LessonView> {
@@ -253,7 +276,10 @@ impl<S: Store> Query<Repository<S>, DataKey> for ProfileQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Profile>, String> {
-        repo.get_profile().map_err(|e| e.to_string())
+        let started = Instant::now();
+        let result = repo.get_profile().map_err(|e| e.to_string());
+        repo.record_query("profile", result.is_ok(), started.elapsed());
+        result
     }
 }
 
@@ -267,17 +293,22 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonsQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<LessonView>>, String> {
-        let lessons = repo.get_lessons().map_err(|e| e.to_string())?;
-        let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
-        Ok(Some(
-            lessons
-                .into_iter()
-                .map(|lesson| LessonView {
-                    bookmarked: bookmarks.iter().any(|b| b.lesson_id == lesson.id),
-                    lesson,
-                })
-                .collect(),
-        ))
+        let started = Instant::now();
+        let result = (|| {
+            let lessons = repo.get_lessons().map_err(|e| e.to_string())?;
+            let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
+            Ok(Some(
+                lessons
+                    .into_iter()
+                    .map(|lesson| LessonView {
+                        bookmarked: bookmarks.iter().any(|b| b.lesson_id == lesson.id),
+                        lesson,
+                    })
+                    .collect(),
+            ))
+        })();
+        repo.record_query("lessons", result.is_ok(), started.elapsed());
+        result
     }
 }
 
@@ -295,7 +326,10 @@ impl<S: Store> Query<Repository<S>, DataKey> for BookmarksQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<Bookmark>>, String> {
-        repo.get_bookmarks().map(Some).map_err(|e| e.to_string())
+        let started = Instant::now();
+        let result = repo.get_bookmarks().map(Some).map_err(|e| e.to_string());
+        repo.record_query("bookmarks", result.is_ok(), started.elapsed());
+        result
     }
 }
 
@@ -317,18 +351,21 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<LessonView>, String> {
-        let lesson = repo
-            .get_lesson(&self.id)
-            .map_err(|e| e.to_string())?;
-        Ok(match lesson {
-            Some(lesson) => {
-                let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
-                Some(LessonView {
-                    bookmarked: bookmarks.iter().any(|b| b.lesson_id == lesson.id),
-                    lesson,
-                })
-            }
-            None => None,
-        })
+        let started = Instant::now();
+        let result = (|| {
+            let lesson = repo.get_lesson(&self.id).map_err(|e| e.to_string())?;
+            Ok(match lesson {
+                Some(lesson) => {
+                    let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
+                    Some(LessonView {
+                        bookmarked: bookmarks.iter().any(|b| b.lesson_id == lesson.id),
+                        lesson,
+                    })
+                }
+                None => None,
+            })
+        })();
+        repo.record_query("lesson", result.is_ok(), started.elapsed());
+        result
     }
 }

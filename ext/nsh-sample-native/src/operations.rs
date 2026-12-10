@@ -4,8 +4,9 @@
 use crate::NativeApp;
 use crate::platform;
 use crate::snapshots::{
-    BookmarksSnapshot, ConnectivitySnapshot, LessonsSnapshot, ProfileSnapshot, bookmarks_snapshot,
-    connectivity_snapshot, lessons_snapshot, profile_snapshot,
+    BookmarksSnapshot, ConnectivitySnapshot, DiagnosticsSnapshot, LessonsSnapshot, ProfileSnapshot,
+    bookmarks_snapshot, connectivity_snapshot, diagnostics_snapshot, lessons_snapshot,
+    profile_snapshot,
 };
 use nsh_core::prelude::*;
 use std::sync::Arc;
@@ -59,6 +60,15 @@ impl NativeApp {
         subscribe_section(self.app.observe_bookmarks(), bookmarks_snapshot, listener)
     }
 
+    /// Subscribes to the bounded, redacted application diagnostics feed.
+    pub fn on_diagnostics(&mut self, listener: Callback<DiagnosticsSnapshot>) -> Stop {
+        subscribe_section(
+            self.app.observe_diagnostics(),
+            diagnostics_snapshot,
+            listener,
+        )
+    }
+
     /// Subscribes to connectivity snapshots, and starts reporting
     /// NSH's reactive `network()` fact into the application on first use.
     /// Async because starting the reporting effect needs a reactive
@@ -100,6 +110,16 @@ impl NativeApp {
     /// Current bookmarks snapshot, synchronously; see `initial_profile`.
     pub fn initial_bookmarks(&self) -> BookmarksSnapshot {
         bookmarks_snapshot(&self.app.observe_bookmarks().snapshot())
+    }
+
+    /// Current application diagnostics snapshot.
+    pub fn initial_diagnostics(&self) -> DiagnosticsSnapshot {
+        diagnostics_snapshot(&self.app.observe_diagnostics().snapshot())
+    }
+
+    /// Diagnostics are enabled only in debug builds.
+    pub fn diagnostics_enabled(&self) -> bool {
+        cfg!(debug_assertions)
     }
 
     /// Current connectivity snapshot, synchronously; see `initial_profile`.
