@@ -253,6 +253,10 @@ impl<S: Store> Query<Repository<S>, DataKey> for BookmarksQuery {
         vec![DataKey::Bookmarks]
     }
 
+    fn ready_message(&self, data: &Vec<Bookmark>) -> Option<String> {
+        Some(format!("{} bookmark(s)", data.len()))
+    }
+
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<Bookmark>>, String> {
         repo.get_bookmarks().map(Some).map_err(|e| e.to_string())
     }

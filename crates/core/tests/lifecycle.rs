@@ -105,7 +105,7 @@ fn initial_load_data_empty_and_list_semantics() {
     let lessons = empty.observe_lessons().snapshot();
     check(&lessons, Status::Ready, false, false, true, None, None);
     assert!(lessons.data.unwrap().is_empty());
-    check(&empty.observe_bookmarks().snapshot(), Status::Ready, false, false, true, None, None);
+    check(&empty.observe_bookmarks().snapshot(), Status::Ready, false, false, true, None, Some("0 bookmark(s)"));
 }
 
 #[test]

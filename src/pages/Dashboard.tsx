@@ -116,9 +116,6 @@ export function Dashboard() {
         <Text class="text-base font-semibold text-foreground">Bookmarks</Text>
         <DataSlot testID="bookmarks-section" snapshot={bookmarks}>
           <View class="gap-1">
-            <Text class="text-sm text-muted-foreground">
-              {`${bookmarks().data?.length ?? 0} bookmark(s)`}
-            </Text>
             <Each of={bookmarks().data ?? []}>
               {(bookmark) => (
                 <Text class="text-foreground">{bookmark().lessonId}</Text>

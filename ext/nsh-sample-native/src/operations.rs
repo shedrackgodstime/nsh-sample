@@ -136,7 +136,7 @@ impl NativeApp {
             begin,
             async {
                 timer(std::time::Duration::from_millis(30)).await;
-                Ok::<_, String>(crate::demo::demo_profile("Amina"))
+                Ok::<_, String>(crate::demo::remote_profile())
             },
             move |v| core2.commit_profile(v).map_err(app_error),
             move |token, msg| core.fail_profile_refresh(token, msg),

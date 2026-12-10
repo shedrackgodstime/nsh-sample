@@ -1151,7 +1151,6 @@ dependencies = [
 name = "nsh-sample-native"
 version = "0.1.0"
 dependencies = [
- "log",
  "nsh-base",
  "nsh-core",
  "nsh-extra",

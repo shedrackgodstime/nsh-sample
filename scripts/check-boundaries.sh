@@ -57,6 +57,9 @@ fi
 if grep -rn "format!" ext/nsh-sample-native/src/operations.rs ext/nsh-sample-native/src/platform; then
   violation "ext composes strings (copy is core's; ext converts only)"
 fi
+if grep -rnE "(warn|info|error|debug|trace)!" ext/nsh-sample-native/src/operations.rs ext/nsh-sample-native/src/platform; then
+  violation "ext logs composed strings (no copy in ext, logs included)"
+fi
 
 # 6. Every ext subscription goes through the one helper in
 #    operations.rs (subscribe_section) — no per-section variants.

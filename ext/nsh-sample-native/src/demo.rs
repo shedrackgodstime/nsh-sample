@@ -6,7 +6,11 @@
 
 use sample_domain::{Lesson, Profile};
 
-pub(crate) fn demo_profile(name: &str) -> Profile {
+pub(crate) fn remote_profile() -> Profile {
+    demo_profile("Amina")
+}
+
+fn demo_profile(name: &str) -> Profile {
     Profile {
         id: "u1".to_string(),
         name: name.to_string(),

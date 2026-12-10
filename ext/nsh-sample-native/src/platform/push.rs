@@ -18,9 +18,10 @@ impl PushRegistrar for NshPushRegistrar {
     fn register_push(&self) -> Result<(), String> {
         let core = self.core.clone();
         spawn(async move {
-            match nsh_extra::push::register().await {
-                Ok(token) => core.on_push_token(token.as_str().to_string()),
-                Err(e) => log::warn!("push registration failed: {e}"),
+            // Failure simply means no token arrives (core state
+            // unchanged). No composed log strings in ext.
+            if let Ok(token) = nsh_extra::push::register().await {
+                core.on_push_token(token.as_str().to_string());
             }
         });
         Ok(())

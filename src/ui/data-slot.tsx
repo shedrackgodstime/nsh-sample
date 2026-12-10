@@ -117,6 +117,9 @@ export function DataSlot<T>(props: {
       <If when={status() === "ready"}>
         <View class={`${SHELL} gap-2`}>
           {props.children}
+          <If when={!view().refreshing && view().message != null}>
+            <Text class="text-sm text-muted-foreground">{view().message}</Text>
+          </If>
           <If when={view().refreshing}>
             <View class="flex-row items-center gap-2">
               <View class="size-2 rounded-full bg-primary" />

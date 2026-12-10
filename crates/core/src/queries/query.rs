@@ -60,6 +60,13 @@ pub trait Query<R, K>: Send + Sync {
         None
     }
 
+    /// Explanation shown alongside ready data (e.g. a count line).
+    /// Presentation renders core text verbatim — never formats
+    /// data into sentences itself.
+    fn ready_message(&self, _data: &Self::Output) -> Option<String> {
+        None
+    }
+
     /// Run the read against the repository.
     /// `Ok(Some(v))` = data, `Ok(None)` = authoritatively empty.
     fn execute(&self, repo: &R) -> Result<Option<Self::Output>, String>;
@@ -151,7 +158,7 @@ fn status_after_error<T>(prev: &QueryState<T>) -> Status {
 fn next_from<T: Clone>(
     prev: &QueryState<T>,
     result: Result<Option<T>, String>,
-    empty_message: Option<String>,
+    state_message: Option<String>,
 ) -> QueryState<T> {
     match result {
         Ok(Some(v)) => QueryState {
@@ -159,7 +166,7 @@ fn next_from<T: Clone>(
             status: Status::Ready,
             refreshing: false,
             error: None,
-            message: None,
+            message: state_message,
             can_retry: false,
         },
         Ok(None) => QueryState {
@@ -167,7 +174,7 @@ fn next_from<T: Clone>(
             status: Status::Empty,
             refreshing: false,
             error: None,
-            message: empty_message,
+            message: state_message,
             can_retry: false,
         },
         Err(msg) => QueryState {
