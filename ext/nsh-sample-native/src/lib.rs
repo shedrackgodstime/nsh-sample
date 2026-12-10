@@ -137,6 +137,35 @@ fn app_error(e: sample_core::AppError) -> String {
     e.to_string()
 }
 
+// --- Sample composition only -------------------------------------
+// Demo seed/remote payloads live here and nowhere else in ext.
+// A real app replaces this section: construct AppCore over its
+// real store (e.g. SQLite under the platform data dir) and fetch
+// real payloads in the refresh methods. The adapter shape —
+// subscribe, convert, forward — stays identical.
+
+fn demo_profile(name: &str) -> Profile {
+    Profile {
+        id: "u1".to_string(),
+        name: name.to_string(),
+    }
+}
+
+fn demo_lesson(id: &str) -> Lesson {
+    Lesson {
+        id: id.to_string(),
+        title: format!("Lesson {id}"),
+    }
+}
+
+fn demo_lessons() -> Vec<Lesson> {
+    vec![demo_lesson("a"), demo_lesson("b")]
+}
+
+fn demo_remote_lessons() -> Vec<Lesson> {
+    vec![demo_lesson("a"), demo_lesson("b"), demo_lesson("c")]
+}
+
 /// The composed application core, as TSX sees it.
 #[class]
 pub struct NativeApp {
@@ -149,20 +178,8 @@ impl NativeApp {
     /// the store-first initial load of every section.
     pub fn new() -> Self {
         let store = Arc::new(MemoryStore::seeded(
-            Some(Profile {
-                id: "u1".to_string(),
-                name: "Amina".to_string(),
-            }),
-            vec![
-                Lesson {
-                    id: "a".to_string(),
-                    title: "Lesson a".to_string(),
-                },
-                Lesson {
-                    id: "b".to_string(),
-                    title: "Lesson b".to_string(),
-                },
-            ],
+            Some(demo_profile("Amina")),
+            demo_lessons(),
             vec![Bookmark {
                 lesson_id: "b".to_string(),
             }],
@@ -213,12 +230,7 @@ impl NativeApp {
     /// Saves the profile name; resolves when committed locally.
     /// On failure the error message is the core's, unchanged.
     pub fn save_profile(&mut self, name: String) -> Result<(), String> {
-        self.core
-            .save_profile(&Profile {
-                id: "u1".to_string(),
-                name,
-            })
-            .map_err(app_error)
+        self.core.save_profile(&demo_profile(&name)).map_err(app_error)
     }
 
     /// Bookmarks a lesson by id, after validating it exists locally.
@@ -236,12 +248,7 @@ impl NativeApp {
     /// a failure lands in the profile snapshot's `error`.
     pub fn refresh_profile(&mut self) -> Result<(), String> {
         self.core
-            .refresh_profile(|| {
-                Ok(Profile {
-                    id: "u1".to_string(),
-                    name: "Amina".to_string(),
-                })
-            })
+            .refresh_profile(|| Ok(demo_profile("Amina")))
             .map_err(app_error)
     }
 
@@ -249,22 +256,7 @@ impl NativeApp {
     /// current remote set, including a newly published lesson).
     pub fn refresh_lessons(&mut self) -> Result<(), String> {
         self.core
-            .refresh_lessons(|| {
-                Ok(vec![
-                    Lesson {
-                        id: "a".to_string(),
-                        title: "Lesson a".to_string(),
-                    },
-                    Lesson {
-                        id: "b".to_string(),
-                        title: "Lesson b".to_string(),
-                    },
-                    Lesson {
-                        id: "c".to_string(),
-                        title: "Lesson c".to_string(),
-                    },
-                ])
-            })
+            .refresh_lessons(|| Ok(demo_remote_lessons()))
             .map_err(app_error)
     }
 }

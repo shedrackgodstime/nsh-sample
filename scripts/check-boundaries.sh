@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Layer boundaries: crates own the app; ext/ adapts; src/ displays.
+#   crates/  — pure Rust, no NSH knowledge (must build/test without nsh)
+#   ext/     — thin NSH adapter over crates/core AppCore only:
+#              no Repository/Store direct use, no business rules
+#   src/     — presentation only: no status branching outside ui/,
+#              no polling, no fetching, no imports beyond nsh +
+#              the ext specifier + relative paths
+set -uo pipefail
+cd "$(dirname "$0")/.."
+fail=0
+
+violation() {
+  echo "BOUNDARY VIOLATION: $1"
+  fail=1
+}
+
+# 1. crates must not depend on or use NSH.
+if grep -rn "nsh-core\|nsh-base" crates/domain/Cargo.toml crates/storage/Cargo.toml crates/core/Cargo.toml; then
+  violation "crates Cargo.toml depends on NSH"
+fi
+if grep -rn "nsh_core::\|nsh_base::\|use nsh_" crates/domain/src crates/storage/src crates/core/src; then
+  violation "crates source uses NSH APIs"
+fi
+
+# 2. ext must go through AppCore, never the repository/store directly.
+if grep -rn "sample_core::Repository\|core::repository" ext/nsh-sample-native/src; then
+  violation "ext uses Repository directly (AppCore only)"
+fi
+if grep -rn "\.put_\|\.get_profile()\|\.get_lessons()\|\.get_bookmarks()" ext/nsh-sample-native/src; then
+  violation "ext reads/writes the store directly (via AppCore ops)"
+fi
+
+# 3. src pages/services must not branch on snapshot status —
+#    DataSlot (ui/) owns all state policy.
+if grep -rn "status ===\|status !==" src/pages src/services App.tsx; then
+  violation "screens/services branch on snapshot status (belongs in ui/data-slot)"
+fi
+
+# 4. No polling or networking in the UI layer.
+if grep -rn "setTimeout\|setInterval" src; then
+  violation "UI polls with timers (refresh lives in core runtime/ext)"
+fi
+if grep -rn "fetch(" src/pages src/ui src/services; then
+  violation "UI fetches network directly (ext/runtime owns fetching)"
+fi
+
+# 5. src imports only NSH, the ext specifier, or relative paths.
+if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
+  | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
+  violation "src imports outside nsh + ext specifier + relative"
+fi
+
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+echo "boundaries ok"

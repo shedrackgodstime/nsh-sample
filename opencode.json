@@ -1,0 +1,10 @@
+{
+  "mcp": {
+    "servers": {
+      "nsh-preview": {
+        "type": "remote",
+        "url": "https://mcp.nsh.dev"
+      }
+    }
+  }
+}
