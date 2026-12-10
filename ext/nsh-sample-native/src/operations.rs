@@ -40,7 +40,7 @@ impl NativeApp {
         platform::push::start_events(core.clone());
         NativeApp {
             core,
-            connectivity_started: AtomicBool::new(false),
+            connectivity_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -75,19 +75,23 @@ impl NativeApp {
 
     /// Subscribes to connectivity snapshots, and starts reporting
     /// NSH's reactive `network()` fact into the core on first use.
-    pub fn on_connectivity(
-        &mut self,
+    /// Async because starting the reporting effect needs a reactive
+    /// runtime, which a plain sync call does not have (creating it
+    /// there panics: "no reactive runtime"). Returns a promise in TS.
+    pub async fn on_connectivity(
+        this: Instance<Self>,
         listener: Callback<ConnectivitySnapshot>,
     ) -> Stop {
-        platform::connectivity::start_reporting(
-            self.core.clone(),
-            &self.connectivity_started,
-        );
-        let sub = self
-            .core
-            .connectivity()
-            .subscribe_local(move |state| listener.post(connectivity_snapshot(state)));
-        Stop::new(move || drop(sub))
+        this.with(|app| {
+            platform::connectivity::start_reporting(
+                app.core.clone(),
+                &app.connectivity_started,
+            );
+            let sub = app.core.connectivity().subscribe_local(
+                move |state| listener.post(connectivity_snapshot(state)),
+            );
+            Stop::new(move || drop(sub))
+        })
     }
 
     /// Saves the profile name; resolves when committed locally.
@@ -125,7 +129,9 @@ impl NativeApp {
 
     /// Starts push registration with the platform push service.
     /// The token arrives asynchronously via core's push token.
-    pub fn register_push(&mut self) -> Result<(), String> {
-        self.core.register_push()
+    /// Async for the same reason as `on_connectivity`: the
+    /// registrar spawns a task, which needs a reactive runtime.
+    pub async fn register_push(this: Instance<Self>) -> Result<(), String> {
+        this.with(|app| app.core.register_push())
     }
 }

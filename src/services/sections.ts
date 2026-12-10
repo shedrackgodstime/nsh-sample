@@ -1,4 +1,4 @@
-import { cleanup, computed, signal } from "nsh";
+import { cleanup, computed, resource, signal } from "nsh";
 import { nativeApp } from "./native";
 import type { SectionStatus, SectionView } from "../ui/data-slot";
 import type {
@@ -61,8 +61,15 @@ export function useLessons(): () => SectionView<LessonData[]> {
 
 export function useConnectivity(): () => SectionView<ConnectivityData> {
   const snap = signal<ConnectivitySnapshot | undefined>(undefined);
-  const stop = nativeApp.onConnectivity((s) => snap.set(s));
-  cleanup(() => stop());
+  // onConnectivity takes cx on the Rust side (starting the network
+  // effect needs a reactive runtime), so it returns a Promise:
+  // load the stop handle once via resource, unsubscribe on cleanup.
+  const stopHandle = resource(async () =>
+    nativeApp.onConnectivity((s) => snap.set(s)),
+  );
+  cleanup(() => {
+    stopHandle()?.();
+  });
   return computed(() => toView<ConnectivityData>(snap()));
 }
 

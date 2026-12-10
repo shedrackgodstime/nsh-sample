@@ -27,7 +27,7 @@ use std::sync::Arc;
 #[class]
 pub struct NativeApp {
     pub(crate) core: Arc<AppCore<Arc<MemoryStore>>>,
-    pub(crate) connectivity_started: AtomicBool,
+    pub(crate) connectivity_started: Arc<AtomicBool>,
 }
 
 // --- Sample composition only -------------------------------------
