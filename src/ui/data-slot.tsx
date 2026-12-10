@@ -72,7 +72,11 @@ export function DataSlot<T>(props: {
   return (
     <View testID={props.testID} class={props.class ?? ""}>
       <If when={status() === "unresolved" || status() === "loading"}>
-        <View class={`${SHELL} gap-2`} role="progressbar">
+        <View
+          class={`${SHELL} gap-2`}
+          role="progressbar"
+          accessibilityLabel={view().message ?? undefined}
+        >
           {props.skeleton ?? <DefaultSkeleton />}
           <If when={view().message != null}>
             <Text class="text-sm text-muted-foreground">{view().message}</Text>

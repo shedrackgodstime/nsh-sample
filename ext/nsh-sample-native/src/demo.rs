@@ -4,7 +4,21 @@
 //! callers fetch real payloads in `platform/` transports — the
 //! shapes they hand to core stay identical.
 
+use nsh_core::prelude::*;
 use sample_domain::{Lesson, Profile};
+use std::time::Duration;
+
+/// Simulated fetch futures (latency + payload), so transport
+/// sequencing in operations/platform never constructs demo data.
+pub(crate) async fn fetch_profile() -> Result<Profile, String> {
+    timer(Duration::from_millis(30)).await;
+    Ok(remote_profile())
+}
+
+pub(crate) async fn fetch_lessons() -> Result<Vec<Lesson>, String> {
+    timer(Duration::from_millis(30)).await;
+    Ok(remote_lessons())
+}
 
 pub(crate) fn remote_profile() -> Profile {
     demo_profile("Amina")

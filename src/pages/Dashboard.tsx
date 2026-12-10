@@ -34,9 +34,7 @@ export function Dashboard() {
 
       <DataSlot testID="connectivity-section" snapshot={connectivity}>
         <Text class="text-sm text-muted-foreground">
-          {connectivity().data?.online
-            ? `Online · ${connectivity().data?.kind}`
-            : "Offline"}
+          {connectivity().data?.label}
         </Text>
       </DataSlot>
 

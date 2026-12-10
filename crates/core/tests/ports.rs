@@ -136,6 +136,10 @@ fn connectivity_query_observes_reported_facts() {
         *seen.lock().unwrap(),
         vec![None, Some(LinkKind::None), Some(LinkKind::Wifi)]
     );
+    // Wording is core's: presentation renders label verbatim.
+    assert_eq!(conn.snapshot().data.unwrap().label(), "Online · wifi");
+    core.set_connectivity(Connectivity::offline());
+    assert_eq!(conn.snapshot().data.unwrap().label(), "Offline");
 }
 
 struct FakeRegistrar {

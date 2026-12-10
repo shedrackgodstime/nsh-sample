@@ -33,6 +33,19 @@ pub enum LinkKind {
     Unknown,
 }
 
+impl LinkKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            LinkKind::Wifi => "wifi",
+            LinkKind::Cellular => "cellular",
+            LinkKind::Wired => "wired",
+            LinkKind::Other => "other",
+            LinkKind::None => "none",
+            LinkKind::Unknown => "unknown",
+        }
+    }
+}
+
 /// One reported connectivity fact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connectivity {
@@ -52,6 +65,16 @@ impl Connectivity {
             kind,
             expensive,
             constrained,
+        }
+    }
+
+    /// Human-readable state line, owned here so presentation
+    /// renders it verbatim and never composes state wording.
+    pub fn label(&self) -> String {
+        if self.online {
+            format!("Online · {}", self.kind.name())
+        } else {
+            "Offline".to_string()
         }
     }
 

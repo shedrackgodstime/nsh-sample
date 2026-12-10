@@ -134,10 +134,7 @@ impl NativeApp {
         let core2 = core.clone();
         platform::fetch::run(
             begin,
-            async {
-                timer(std::time::Duration::from_millis(30)).await;
-                Ok::<_, String>(crate::demo::remote_profile())
-            },
+            crate::demo::fetch_profile(),
             move |v| core2.commit_profile(v).map_err(app_error),
             move |token, msg| core.fail_profile_refresh(token, msg),
         )
@@ -151,10 +148,7 @@ impl NativeApp {
         let core2 = core.clone();
         platform::fetch::run(
             begin,
-            async {
-                timer(std::time::Duration::from_millis(30)).await;
-                Ok::<_, String>(crate::demo::remote_lessons())
-            },
+            crate::demo::fetch_lessons(),
             move |v| core2.commit_lessons(v).map_err(app_error),
             move |token, msg| core.fail_lessons_refresh(token, msg),
         )

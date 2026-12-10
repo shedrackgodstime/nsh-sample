@@ -82,11 +82,23 @@ pub struct BookmarksSnapshot {
     pub data: Option<Vec<BookmarkData>>,
 }
 
+/// Link kind as TS sees it (string union).
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum KindValue {
+    Wifi,
+    Cellular,
+    Wired,
+    Other,
+    None,
+    Unknown,
+}
+
 /// A connectivity fact as shown on screen.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct ConnectivityData {
     pub online: bool,
-    pub kind: String,
+    pub kind: KindValue,
+    pub label: String,
     pub expensive: bool,
     pub constrained: bool,
 }
@@ -164,13 +176,14 @@ pub(crate) fn connectivity_snapshot(state: &QueryState<Connectivity>) -> Connect
         data: state.data.as_ref().map(|c| ConnectivityData {
             online: c.online,
             kind: match c.kind {
-                LinkKind::Wifi => "wifi".to_string(),
-                LinkKind::Cellular => "cellular".to_string(),
-                LinkKind::Wired => "wired".to_string(),
-                LinkKind::Other => "other".to_string(),
-                LinkKind::None => "none".to_string(),
-                LinkKind::Unknown => "unknown".to_string(),
+                LinkKind::Wifi => KindValue::Wifi,
+                LinkKind::Cellular => KindValue::Cellular,
+                LinkKind::Wired => KindValue::Wired,
+                LinkKind::Other => KindValue::Other,
+                LinkKind::None => KindValue::None,
+                LinkKind::Unknown => KindValue::Unknown,
             },
+            label: c.label(),
             expensive: c.expensive,
             constrained: c.constrained,
         }),

@@ -103,7 +103,27 @@ if grep -rn "nsh-sample-native" src/pages App.tsx; then
   violation "pages import ext directly (go through services/native)"
 fi
 
-# 11. src imports only NSH, the ext specifier, or relative paths.
+# 11. No state wording literals in pages/DataSlot: state text
+#     comes from core snapshots (message/error/label fields).
+if grep -rnE '"(Online|Offline|Loading|Refreshing|Nothing|Something)' src/pages src/ui/data-slot.tsx; then
+  violation "UI layer composes state wording (core owns all state text)"
+fi
+
+# 12. operations.rs contains no transport/demo details: no timers,
+#     no demo content literals — wiring only.
+if grep -rn "Duration\|timer(" ext/nsh-sample-native/src/operations.rs; then
+  violation "operations.rs contains transport timing (belongs in demo/platform)"
+fi
+if grep -rn '"Amina"\|"Lesson' ext/nsh-sample-native/src/operations.rs; then
+  violation "operations.rs contains demo content literals"
+fi
+
+# 13. Connectivity kind crosses as a typed union, never raw String.
+if grep -rn "pub kind: String" ext/nsh-sample-native/src/snapshots.rs; then
+  violation "connectivity kind must be a PropEnum, not String"
+fi
+
+# 14. src imports only NSH, the ext specifier, or relative paths.
 if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"
