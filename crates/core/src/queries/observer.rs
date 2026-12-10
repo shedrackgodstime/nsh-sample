@@ -40,7 +40,11 @@ where
                         super::query::panic_message(&p)
                     )),
                 };
-                handle.compute_next(result);
+                let empty_message = match &result {
+                    Ok(None) => definition.empty_message(),
+                    _ => None,
+                };
+                handle.compute_next(result, empty_message);
             })
         };
         let activate = {

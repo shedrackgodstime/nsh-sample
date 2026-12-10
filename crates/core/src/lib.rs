@@ -110,6 +110,10 @@ impl<S: Store> Query<Repository<S>, DataKey> for ProfileQuery {
         vec![DataKey::Profile]
     }
 
+    fn empty_message(&self) -> Option<String> {
+        Some("No profile saved yet".to_string())
+    }
+
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Profile>, String> {
         repo.get_profile().map_err(|e| e.to_string())
     }
@@ -154,6 +158,10 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
 
     fn dependencies(&self) -> Vec<DataKey> {
         vec![DataKey::Lessons]
+    }
+
+    fn empty_message(&self) -> Option<String> {
+        Some(format!("Lesson {} is not available", self.id))
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Lesson>, String> {

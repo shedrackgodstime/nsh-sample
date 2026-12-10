@@ -1,0 +1,55 @@
+name: NSH
+
+on:
+  push:
+  pull_request:
+
+env:
+  # Pinned to the nsh-core version in ext/nsh-sample-native/Cargo.toml.
+  NSH_VERSION: v0.9.0
+
+jobs:
+  core:
+    name: Core (cargo test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - run: cargo test --workspace
+
+  nsh:
+    name: NSH check + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux runtime build deps (GTK 4)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libglib2.0-dev
+      - name: Cache NSH distribution
+        id: nsh-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nsh
+            ~/.local/bin/nsh
+          key: nsh-${{ runner.os }}-${{ env.NSH_VERSION }}
+      - name: Install NSH (skipped on cache hit)
+        if: steps.nsh-cache.outputs.cache-hit != 'true'
+        run: NSH_VERSION=$NSH_VERSION curl -fsSL https://nsh.dev/install.sh | sh
+      - name: Put NSH on PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Type-check (nsh check)
+        run: nsh --version && nsh check .
+      - name: Headless UI tests (nsh test)
+        run: nsh test .

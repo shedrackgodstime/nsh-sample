@@ -1,11 +1,31 @@
-// `nsh test` runs this file in a headless runner it builds with the crate:
-// the count lives in Rust (`Counter`), its wording too (`Format.times`).
+// Headless tunnel proof: core snapshots reach the right sections,
+// background writes update them without a restart, and each
+// section's state stays its own.
 import { expect, open, test } from "nsh/test";
 
-test("counts presses", async () => {
+test("shows seeded store data first in each section", async () => {
   const app = await open("./App.tsx");
-  expect(app.texts()).toContain("Not pressed yet");
-  await app.press("Press me");
-  await app.press("Press me");
-  expect(app.texts()).toContain("Pressed twice");
+  await app.waitFor("text:Amina");
+  expect(app.texts()).toContain("Lesson a");
+  expect(app.texts()).toContain("1 bookmark(s)");
+});
+
+test("bookmark toggle updates the bookmarks section immediately", async () => {
+  const app = await open("./App.tsx");
+  await app.waitFor("text:Lesson a");
+  await app.press("id:bookmark-a");
+  await app.waitFor("text:2 bookmark(s)");
+});
+
+test("renaming the profile updates its section without a restart", async () => {
+  const app = await open("./App.tsx");
+  await app.type("id:name-input", "Bello");
+  await app.press("id:save-name");
+  await app.waitFor("text:Bello");
+});
+
+test("refreshing lessons brings the newly published lesson", async () => {
+  const app = await open("./App.tsx");
+  await app.press("id:refresh-lessons");
+  await app.waitFor("text:Lesson c");
 });

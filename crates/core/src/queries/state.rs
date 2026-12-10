@@ -45,7 +45,12 @@ pub struct QueryState<T> {
     pub data: Option<T>,
     pub status: Status,
     pub refreshing: bool,
+    /// Failure message when the latest load/refresh failed.
     pub error: Option<String>,
+    /// Rust-owned explanation for an `Empty` outcome (from the
+    /// query definition), so presentation never invents copy.
+    /// Preserved across refreshes of an empty section.
+    pub message: Option<String>,
 }
 
 impl<T> QueryState<T> {
@@ -55,6 +60,7 @@ impl<T> QueryState<T> {
             status: Status::Unresolved,
             refreshing: false,
             error: None,
+            message: None,
         }
     }
 }

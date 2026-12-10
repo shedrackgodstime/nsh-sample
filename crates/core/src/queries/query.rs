@@ -15,6 +15,9 @@
 //!   (its delivery lock is held while they run) — defer such writes.
 
 use super::state::{QueryState, Status};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -51,12 +54,29 @@ pub trait Query<R, K>: Send + Sync {
 
     fn dependencies(&self) -> Vec<K>;
 
+    /// Explanation shown when the read authoritatively finds
+    /// nothing. Owned by the query definition, next to the loader.
+    fn empty_message(&self) -> Option<String> {
+        None
+    }
+
     /// Run the read against the repository.
     /// `Ok(Some(v))` = data, `Ok(None)` = authoritatively empty.
     fn execute(&self, repo: &R) -> Result<Option<Self::Output>, String>;
 }
 
 static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
+
+// Engine-local listeners, for consumers whose callbacks cannot be
+// `Send + Sync` (e.g. NSH's Rc-based JS callbacks, which may only
+// be invoked on the engine thread). Keyed by query id, erased to
+// `dyn Any` (ids are unique per query, so downcasts cannot miss).
+// Contract: subscribe and drop on the same thread — dropping on
+// another thread leaves the entry registered on the owning thread.
+thread_local! {
+    static LOCAL_LISTENERS: RefCell<HashMap<u64, Vec<(u64, Rc<dyn Fn(&dyn std::any::Any)>)>>> =
+        RefCell::new(HashMap::new());
+}
 
 struct ObsInner<T> {
     state: QueryState<T>,
@@ -96,12 +116,25 @@ impl<T> Clone for ObservableQuery<T> {
 pub struct Subscription<T> {
     inner: Arc<Mutex<ObsInner<T>>>,
     id: u64,
+    /// `Some(query_id)` for engine-local subscriptions.
+    local_query: Option<u64>,
 }
 
 impl<T> Drop for Subscription<T> {
     fn drop(&mut self) {
         let mut inner = lock(&self.inner);
         inner.listeners.retain(|(id, _)| *id != self.id);
+        drop(inner);
+        if let Some(query_id) = self.local_query {
+            let id = self.id;
+            LOCAL_LISTENERS.with(|m| {
+                if let Ok(mut m) = m.try_borrow_mut() {
+                    if let Some(v) = m.get_mut(&query_id) {
+                        v.retain(|(entry_id, _)| *entry_id != id);
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -115,25 +148,32 @@ fn status_after_error<T>(prev: &QueryState<T>) -> Status {
     }
 }
 
-fn next_from<T: Clone>(prev: &QueryState<T>, result: Result<Option<T>, String>) -> QueryState<T> {
+fn next_from<T: Clone>(
+    prev: &QueryState<T>,
+    result: Result<Option<T>, String>,
+    empty_message: Option<String>,
+) -> QueryState<T> {
     match result {
         Ok(Some(v)) => QueryState {
             data: Some(v),
             status: Status::Ready,
             refreshing: false,
             error: None,
+            message: None,
         },
         Ok(None) => QueryState {
             data: None,
             status: Status::Empty,
             refreshing: false,
             error: None,
+            message: empty_message,
         },
         Err(msg) => QueryState {
             data: prev.data.clone(),
             status: status_after_error(prev),
             refreshing: false,
             error: Some(msg),
+            message: prev.message.clone(),
         },
     }
 }
@@ -188,17 +228,60 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         Subscription {
             inner: self.inner.clone(),
             id,
+            local_query: None,
+        }
+    }
+
+    /// Engine-local subscription for non-`Sync` callbacks (e.g. an
+    /// NSH adapter's JS callbacks): replay + updates identical to
+    /// `subscribe`, invoked after the shared listeners of the same
+    /// notification. Must be subscribed and dropped on the same
+    /// thread (the engine thread in NSH).
+    pub fn subscribe_local(
+        &self,
+        listener: impl Fn(&QueryState<T>) + 'static,
+    ) -> Subscription<T> {
+        let (id, current) = {
+            let mut inner = lock(&self.inner);
+            let id = inner.next_id;
+            inner.next_id += 1;
+            (id, inner.state.clone())
+        };
+        // Replay (isolated like any delivery), then register.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            listener(&current);
+        }));
+        let erased: Rc<dyn Fn(&dyn std::any::Any)> = Rc::new(move |any| {
+            let state = any
+                .downcast_ref::<QueryState<T>>()
+                .expect("local listener for wrong query type");
+            listener(state);
+        });
+        LOCAL_LISTENERS.with(|m| {
+            m.borrow_mut()
+                .entry(self.id)
+                .or_default()
+                .push((id, erased));
+        });
+        Subscription {
+            inner: self.inner.clone(),
+            id,
+            local_query: Some(self.id),
         }
     }
 
     /// Manager phase 1: compute the next state from a fresh load,
     /// store it as pending, publish nothing yet. Bumps the generation
     /// (superseding any in-flight refresh token).
-    pub(crate) fn compute_next(&self, result: Result<Option<T>, String>) {
+    pub(crate) fn compute_next(
+        &self,
+        result: Result<Option<T>, String>,
+        empty_message: Option<String>,
+    ) {
         let mut inner = lock(&self.inner);
         inner.generation += 1;
         let gen = inner.generation;
-        let next = next_from(&inner.state, result);
+        let next = next_from(&inner.state, result, empty_message);
         inner.pending = Some((gen, next));
     }
 
@@ -256,6 +339,19 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 listener(&state);
             }));
         }
+        // Engine-local listeners for this query, after shared ones.
+        // Cloned out first: callbacks may subscribe/unsubscribe.
+        let locals: Vec<Rc<dyn Fn(&dyn std::any::Any)>> = LOCAL_LISTENERS.with(|m| {
+            m.borrow()
+                .get(&self.id)
+                .map(|v| v.iter().map(|(_, l)| l.clone()).collect())
+                .unwrap_or_default()
+        });
+        for listener in locals {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(&state as &dyn std::any::Any);
+            }));
+        }
     }
 
     fn swap_and_notify(&self, next: QueryState<T>) {
@@ -306,6 +402,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 },
                 refreshing: true,
                 error: None,
+                message: prev.message.clone(),
             };
             (token, next)
         };
@@ -327,6 +424,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 status: status_after_error(prev),
                 refreshing: false,
                 error: Some(message),
+                message: prev.message.clone(),
             }
         };
         self.swap_and_notify(next);
