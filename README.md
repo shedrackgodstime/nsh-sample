@@ -57,6 +57,35 @@ Its methods delegate operations, and its subscriptions translate Rust query
 snapshots to JS values. NSH-specific reactive effects and platform services stay
 in the adapter; app workflows stay in Rust crates.
 
+## Extending the app
+
+Every new section, operation, or capability follows the same path — no
+layer invents its own version:
+
+1. **Core first** (`crates/core`): define the `Query` (dependencies,
+   `execute`, empty/ready messages) or the service operation
+   (validate via `execute()`, decide, write via the repository —
+   publication after commit is automatic). Add core tests.
+2. **Facade** (`core/src/app/application.rs`): forward it on
+   `ApplicationWith`. Hosts depend only on `sample_core::app`.
+3. **Ext**: snapshot type + converter in `snapshots.rs`; subscription
+   via the one `subscribe_section` helper; operation = one-line
+   delegation in `operations.rs`; capability implementations in
+   `platform/<capability>.rs` behind a core-owned port
+   (`ports.rs` first, ext implements).
+4. **TSX**: hook in `src/services/sections.ts` (seeded from
+   `initial_*`, mirrored from posts), `DataSlot` in `src/pages/`,
+   intents via the `ui/action` runner. No status branching,
+   fallback copy, timers, or fetches in pages.
+5. **CI**: `scripts/check-boundaries.sh` fails layer violations;
+   cargo tests, `nsh check`, and a headless UI test per new flow
+   must pass.
+
+Frozen by design: query lifecycle states (`queries/state.rs`),
+write-via-repository publish-after-commit, capability ports in
+core, and DataSlot's per-section display policy. Changing any of
+these is a breaking change — do it deliberately, with tests.
+
 ## Debugging
 
 Use NSH's tooling for host and rendering diagnostics: `nsh run -v` for detailed

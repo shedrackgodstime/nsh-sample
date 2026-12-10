@@ -89,9 +89,10 @@ if grep -rn "Lesson\|Profile\|Bookmark" ext/nsh-sample-native/src/platform; then
   violation "platform/ knows app sections (it must stay generic capability plumbing)"
 fi
 
-# 11. Ext never names a concrete store; application composition owns it.
-if grep -rn "sample_storage" ext/nsh-sample-native/src; then
-  violation "ext names a concrete store (composition lives in crates/core)"
+# 11. Ext never names a concrete store outside host composition;
+#     application composition owns store choice.
+if grep -rn "sample_storage" ext/nsh-sample-native/src | grep -v "host.rs"; then
+  violation "ext names a concrete store outside host.rs (composition lives in crates/core)"
 fi
 
 # Core composition is a deliberately small dependency builder:
@@ -148,6 +149,26 @@ fi
 if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"
+fi
+
+# 16. Ext reaches core only through the application facade.
+if grep -rn "AppCore" ext/nsh-sample-native/src; then
+  violation "ext bypasses the application facade (use sample_core::app)"
+fi
+
+# 17. Demo references in ext live only in lib.rs (type alias) and
+#     host.rs (sample bootstrap composition).
+if grep -rn "demo" ext/nsh-sample-native/src | grep -vE "lib.rs:|host.rs:"; then
+  violation "demo references outside lib.rs/host.rs composition"
+fi
+
+# 18. host.rs stays thin composition: size cap, no branching.
+host_lines=$(wc -l < ext/nsh-sample-native/src/host.rs)
+if [ "$host_lines" -gt 30 ]; then
+  violation "host.rs grows beyond thin composition (<=30 lines)"
+fi
+if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/host.rs; then
+  violation "host.rs branches (composition only, no policy)"
 fi
 
 if [ "$fail" -ne 0 ]; then
