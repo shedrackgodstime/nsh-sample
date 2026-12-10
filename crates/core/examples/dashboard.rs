@@ -30,6 +30,7 @@ fn watch<T: Clone + PartialEq + Send + Sync + std::fmt::Debug + 'static>(
 
 fn main() {
     let store = Arc::new(MemoryStore::seeded(
+        None,
         Some(Profile {
             id: "u1".into(),
             name: "Amina".into(),
@@ -40,6 +41,7 @@ fn main() {
         }],
     ));
     let core = AppCore::new(store.clone());
+    core.sign_in("Amina").unwrap();
 
     println!("1) open: subscribe before any load");
     assert_eq!(core.observe_lessons().snapshot().status, Status::Unresolved);

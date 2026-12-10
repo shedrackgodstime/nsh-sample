@@ -5,8 +5,8 @@ use crate::NativeApp;
 use crate::platform;
 use crate::snapshots::{
     BookmarksSnapshot, ConnectivitySnapshot, DiagnosticsSnapshot, LessonsSnapshot, ProfileSnapshot,
-    bookmarks_snapshot, connectivity_snapshot, diagnostics_snapshot, lessons_snapshot,
-    profile_snapshot,
+    SessionSnapshot, bookmarks_snapshot, connectivity_snapshot, diagnostics_snapshot,
+    lessons_snapshot, profile_snapshot, session_snapshot,
 };
 use nsh_core::prelude::*;
 use std::sync::Arc;
@@ -41,6 +41,11 @@ impl NativeApp {
             app: crate::host::install(),
             connectivity_started: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Subscribes to session snapshots; see `on_profile`.
+    pub fn on_session(&mut self, listener: Callback<SessionSnapshot>) -> Stop {
+        subscribe_section(self.app.observe_session(), session_snapshot, listener)
     }
 
     /// Subscribes to profile snapshots. The listener is replayed the
@@ -82,6 +87,22 @@ impl NativeApp {
             platform::connectivity::start_reporting(app.app.clone(), &app.connectivity_started);
             subscribe_section(app.app.connectivity(), connectivity_snapshot, listener)
         })
+    }
+
+    /// Current session snapshot, synchronously; see `initial_profile`.
+    pub fn initial_session(&self) -> SessionSnapshot {
+        session_snapshot(&self.app.observe_session().snapshot())
+    }
+
+    /// Signs in with a display name (placeholder auth: validates
+    /// and stores the session; real auth arrives behind a port).
+    pub fn sign_in(&mut self, name: String) -> Result<(), String> {
+        self.app.sign_in(&name).map_err(app_error)
+    }
+
+    /// Signs out: clears the stored session.
+    pub fn sign_out(&mut self) -> Result<(), String> {
+        self.app.sign_out().map_err(app_error)
     }
 
     /// Saves the profile name; resolves when committed locally.

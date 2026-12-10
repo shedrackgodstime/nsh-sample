@@ -12,7 +12,7 @@
 //! reported to its caller, a failed refresh keeps usable data.
 
 use sample_core::{AppCore, ObservableQuery, QueryState, QuerySubscription, Status};
-use sample_domain::{Bookmark, Lesson, Profile};
+use sample_domain::{Bookmark, Lesson, Profile, Session};
 use sample_storage::MemoryStore;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +25,10 @@ fn lesson(id: &str) -> Lesson {
 
 fn seeded_store() -> MemoryStore {
     MemoryStore::seeded(
+        Some(Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }),
         Some(Profile {
             id: "u1".to_string(),
             name: "Amina".to_string(),
@@ -169,14 +173,17 @@ fn not_found_is_honest_and_empty_is_not_loading() {
     assert!(err.to_string().contains("not in the local store"));
     assert_eq!(len(&bookmarks_log), 1, "rejected intent publishes nothing");
 
-    // Authoritative empty store: Profile=Empty, lists=Ready(empty).
-    // None of them claims Unresolved/Loading or Error.
+    // Empty store, signed out: every section is authoritatively
+    // Empty (gated) — none claims Unresolved/Loading or Error.
+    // Sign-in ungates: lists become Ready(empty).
     let empty = AppCore::new(MemoryStore::new());
     empty.load_initial();
     let profile = empty.observe_profile().snapshot();
     assert_eq!(profile.status, Status::Empty);
     assert_eq!(profile.data, None);
     assert_eq!(profile.error, None);
+    assert_eq!(empty.observe_lessons().snapshot().status, Status::Empty);
+    empty.sign_in("Amina").unwrap();
     assert_eq!(empty.observe_lessons().snapshot().status, Status::Ready);
     assert_eq!(empty.observe_lessons().snapshot().data.unwrap().len(), 0);
 }
@@ -260,6 +267,10 @@ fn superseded_refresh_failure_cannot_clobber_newer_state() {
 #[test]
 fn multi_key_commit_never_shows_torn_sections() {
     let store = MemoryStore::seeded(
+        Some(Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }),
         None,
         vec![lesson("a"), lesson("b")],
         vec![

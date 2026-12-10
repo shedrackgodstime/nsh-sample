@@ -8,6 +8,7 @@ use std::sync::Arc;
 /// Sample seed store (fixture data for the sample app only).
 pub(crate) fn seeded_store() -> Arc<MemoryStore> {
     Arc::new(MemoryStore::seeded(
+        None,
         Some(Profile {
             id: "u1".to_string(),
             name: "Amina".to_string(),

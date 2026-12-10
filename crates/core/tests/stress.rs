@@ -3,7 +3,7 @@
 //!   cargo test -p sample-core --test stress
 
 use sample_core::{AppCore, ObservableQuery, QueryState, QuerySubscription, Status};
-use sample_domain::{Bookmark, Lesson, Profile};
+use sample_domain::{Bookmark, Lesson, Profile, Session};
 use sample_storage::MemoryStore;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,7 +26,10 @@ fn amy() -> Profile {
 type Core = Arc<AppCore<Arc<MemoryStore>>>;
 
 fn make_core(lessons: Vec<Lesson>, bookmarks: Vec<Bookmark>) -> Core {
-    let store = Arc::new(MemoryStore::seeded(Some(amy()), lessons, bookmarks));
+    let store = Arc::new(MemoryStore::seeded(Some(Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }), Some(amy()), lessons, bookmarks));
     let core = Arc::new(AppCore::new(store));
     core.load_initial();
     core

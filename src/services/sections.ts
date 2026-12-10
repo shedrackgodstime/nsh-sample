@@ -12,6 +12,8 @@ import type {
   LessonsSnapshot,
   ProfileData,
   ProfileSnapshot,
+  SessionData,
+  SessionSnapshot,
 } from "./native";
 
 /**
@@ -39,6 +41,13 @@ function toView<D>(s: RawSnapshot<D>): SectionView<D> {
     message: s.message ?? null,
     data: s.data ?? null,
   };
+}
+
+export function useSession(): () => SectionView<SessionData> {
+  const snap = signal<SessionSnapshot>(nativeApp.initialSession());
+  const stop = nativeApp.onSession((s) => snap.set(s));
+  cleanup(() => stop());
+  return computed(() => toView<SessionData>(snap()));
 }
 
 export function useProfile(): () => SectionView<ProfileData> {

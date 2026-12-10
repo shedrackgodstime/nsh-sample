@@ -30,7 +30,17 @@ export function Dashboard() {
 
   return (
     <View class="flex-1 gap-6 bg-background p-6">
-      <Text class="text-2xl font-semibold text-foreground">Today</Text>
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="text-2xl font-semibold text-foreground">Today</Text>
+        <Button
+          variant="ghost"
+          size="sm"
+          testID="sign-out"
+          onPress={() => act(() => nativeApp.signOut())}
+        >
+          Sign out
+        </Button>
+      </View>
 
       <DataSlot testID="connectivity-section" snapshot={connectivity}>
         <Text class="text-sm text-muted-foreground">

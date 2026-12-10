@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use sample_core::DataKey;
 use sample_core::app::{
     Bookmark, Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, LessonView,
-    Profile, QueryState, Status as CoreStatus,
+    Profile, QueryState, Session, Status as CoreStatus,
 };
 
 /// Lifecycle status as TS sees it (string union).
@@ -146,6 +146,7 @@ fn diagnostic_event(event: &DiagnosticEvent) -> DiagnosticEventData {
             .changed_keys
             .iter()
             .map(|key| match key {
+                DataKey::Session => "session",
                 DataKey::Profile => "profile",
                 DataKey::Lessons => "lessons",
                 DataKey::Bookmarks => "bookmarks",
@@ -163,6 +164,38 @@ pub(crate) fn diagnostics_snapshot(
             .data
             .as_ref()
             .map(|events| events.iter().map(diagnostic_event).collect()),
+    }
+}
+
+/// A signed-in session as shown on screen.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct SessionData {
+    pub user_id: String,
+    pub display_name: String,
+}
+
+/// Complete session-section snapshot. `data` present iff signed in.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct SessionSnapshot {
+    pub status: StatusValue,
+    pub refreshing: bool,
+    pub can_retry: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub data: Option<SessionData>,
+}
+
+pub(crate) fn session_snapshot(state: &QueryState<Session>) -> SessionSnapshot {
+    SessionSnapshot {
+        status: status_value(state.status),
+        refreshing: state.refreshing,
+        can_retry: state.can_retry,
+        error: state.error.clone(),
+        message: state.message.clone(),
+        data: state.data.as_ref().map(|s| SessionData {
+            user_id: s.user_id.clone(),
+            display_name: s.display_name.clone(),
+        }),
     }
 }
 
