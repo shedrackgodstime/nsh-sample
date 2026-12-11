@@ -26,6 +26,10 @@ fn report(label: &str, ops: usize, elapsed: std::time::Duration) {
 
 fn main() {
     let store = Arc::new(MemoryStore::seeded(
+        Some(sample_domain::Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }),
         Some(Profile {
             id: "u1".into(),
             name: "Amina".into(),

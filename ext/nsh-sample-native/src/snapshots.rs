@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use sample_core::DataKey;
 use sample_core::app::{
     Bookmark, Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, LessonView,
-    Profile, QueryState, Status as CoreStatus,
+    Profile, QueryState, Session, Status as CoreStatus,
 };
 
 /// Lifecycle status as TS sees it (string union).
@@ -108,15 +108,41 @@ pub struct ConnectivitySnapshot {
     pub data: Option<ConnectivityData>,
 }
 
+/// Diagnostics category as TS sees it (string union, generated
+/// from the core enum — the single declaration of this vocabulary).
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum CategoryValue {
+    Query,
+    Repository,
+    Runtime,
+}
+
+/// Diagnostics outcome as TS sees it (string union).
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum OutcomeValue {
+    Started,
+    Succeeded,
+    Failed,
+}
+
+/// Changed-key as TS sees it (string union).
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum KeyValue {
+    Session,
+    Profile,
+    Lessons,
+    Bookmarks,
+}
+
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct DiagnosticEventData {
     pub sequence: u64,
     pub elapsed_ms: u64,
-    pub category: String,
+    pub category: CategoryValue,
     pub operation: String,
-    pub outcome: String,
+    pub outcome: OutcomeValue,
     pub duration_ms: Option<u64>,
-    pub changed_keys: Vec<String>,
+    pub changed_keys: Vec<KeyValue>,
 }
 
 #[derive(Clone, Debug, PartialEq, JsObject)]
@@ -129,28 +155,26 @@ fn diagnostic_event(event: &DiagnosticEvent) -> DiagnosticEventData {
         sequence: event.sequence,
         elapsed_ms: event.elapsed_ms,
         category: match event.category {
-            DiagnosticCategory::Query => "query",
-            DiagnosticCategory::Repository => "repository",
-            DiagnosticCategory::Runtime => "runtime",
-        }
-        .to_string(),
+            DiagnosticCategory::Query => CategoryValue::Query,
+            DiagnosticCategory::Repository => CategoryValue::Repository,
+            DiagnosticCategory::Runtime => CategoryValue::Runtime,
+        },
         operation: event.operation.clone(),
         outcome: match event.outcome {
-            DiagnosticOutcome::Started => "started",
-            DiagnosticOutcome::Succeeded => "succeeded",
-            DiagnosticOutcome::Failed => "failed",
-        }
-        .to_string(),
+            DiagnosticOutcome::Started => OutcomeValue::Started,
+            DiagnosticOutcome::Succeeded => OutcomeValue::Succeeded,
+            DiagnosticOutcome::Failed => OutcomeValue::Failed,
+        },
         duration_ms: event.duration_ms,
         changed_keys: event
             .changed_keys
             .iter()
             .map(|key| match key {
-                DataKey::Profile => "profile",
-                DataKey::Lessons => "lessons",
-                DataKey::Bookmarks => "bookmarks",
+                DataKey::Session => KeyValue::Session,
+                DataKey::Profile => KeyValue::Profile,
+                DataKey::Lessons => KeyValue::Lessons,
+                DataKey::Bookmarks => KeyValue::Bookmarks,
             })
-            .map(str::to_string)
             .collect(),
     }
 }
@@ -163,6 +187,38 @@ pub(crate) fn diagnostics_snapshot(
             .data
             .as_ref()
             .map(|events| events.iter().map(diagnostic_event).collect()),
+    }
+}
+
+/// A signed-in session as shown on screen.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct SessionData {
+    pub user_id: String,
+    pub display_name: String,
+}
+
+/// Complete session-section snapshot. `data` present iff signed in.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct SessionSnapshot {
+    pub status: StatusValue,
+    pub refreshing: bool,
+    pub can_retry: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub data: Option<SessionData>,
+}
+
+pub(crate) fn session_snapshot(state: &QueryState<Session>) -> SessionSnapshot {
+    SessionSnapshot {
+        status: status_value(state.status),
+        refreshing: state.refreshing,
+        can_retry: state.can_retry,
+        error: state.error.clone(),
+        message: state.message.clone(),
+        data: state.data.as_ref().map(|s| SessionData {
+            user_id: s.user_id.clone(),
+            display_name: s.display_name.clone(),
+        }),
     }
 }
 

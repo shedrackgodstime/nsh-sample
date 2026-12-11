@@ -5,10 +5,33 @@
 //! unconditional intents and render resulting snapshots.
 
 use crate::{AppCore, AppError, AppResult, LessonQuery, ProfileQuery};
-use sample_domain::{Bookmark, Profile};
+use sample_domain::{Bookmark, Profile, Session};
 use sample_storage::Store;
 
 impl<S: Store> AppCore<S> {
+    /// Placeholder sign-in (sample auth): validates the display
+    /// name, then stores the session. Real auth arrives behind a
+    /// port in ext (secure storage + network) — core decides the
+    /// resulting session state either way.
+    pub fn sign_in(&self, display_name: &str) -> AppResult<()> {
+        let name = display_name.trim();
+        if name.is_empty() {
+            return Err(AppError::Validation(
+                "name must not be empty".to_string(),
+            ));
+        }
+        self.repo.put_session(&Session {
+            user_id: name.to_lowercase(),
+            display_name: name.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn sign_out(&self) -> AppResult<()> {
+        self.repo.clear_session()?;
+        Ok(())
+    }
+
     pub fn save_profile(&self, profile: &Profile) -> AppResult<()> {
         // Validation is a business rule: core owns it, presentation
         // shows the returned message verbatim. Stored trimmed.

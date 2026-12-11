@@ -2,17 +2,23 @@ import { mount, signal, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Dashboard } from "./src/pages/Dashboard";
 import { Diagnostics } from "./src/pages/Diagnostics";
+import { LoginPage } from "./src/pages/Login";
 import { nativeApp } from "./src/services/native";
+import { useSession } from "./src/services/sections";
 import { Button } from "./src/ui/button";
 
+// The shell owns no startup sequencing: it mounts immediately and
+// selects the page purely from the session snapshot (signed in →
+// main sections, otherwise → login). No session ⇒ login page.
 mount(() => {
+  const session = useSession();
   const diagnosticsOpen = signal(false);
   const diagnosticsEnabled = nativeApp.diagnosticsEnabled();
 
   return (
     <Window id="main">
       <View class="relative flex-1">
-        <Dashboard />
+        {session().data != null ? <Dashboard /> : <LoginPage />}
         <If when={diagnosticsEnabled && !diagnosticsOpen()}>
           <Button
             testID="open-diagnostics"

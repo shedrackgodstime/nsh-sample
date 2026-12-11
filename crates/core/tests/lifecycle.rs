@@ -4,7 +4,7 @@
 //! the caller — are wrong. See `queries/state.rs` for the matrix.
 
 use sample_core::{AppCore, ObservableQuery, QueryState, QuerySubscription, Status};
-use sample_domain::{Lesson, Profile};
+use sample_domain::{Lesson, Profile, Session};
 use sample_storage::MemoryStore;
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +24,10 @@ fn amy() -> Profile {
 
 fn seeded() -> Arc<MemoryStore> {
     Arc::new(MemoryStore::seeded(
+        Some(Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }),
         Some(amy()),
         vec![lesson("a")],
         vec![],
@@ -97,11 +101,16 @@ fn initial_load_data_empty_and_list_semantics() {
     check(&core.observe_profile().snapshot(), Status::Ready, false, false, true, None, None);
     check(&core.observe_lessons().snapshot(), Status::Ready, false, false, true, None, None);
 
-    // Empty store: profile (Option) is authoritatively Empty,
-    // lists (Vec) are Ready with an empty list — never Loading.
+    // Empty store (and signed out): every data section is gated
+    // to authoritatively Empty — never Loading, never Ready-empty.
     let empty = AppCore::new(Arc::new(MemoryStore::new()));
     empty.load_initial();
     check(&empty.observe_profile().snapshot(), Status::Empty, false, false, false, None, Some("No profile saved yet"));
+    check(&empty.observe_lessons().snapshot(), Status::Empty, false, false, false, None, None);
+    check(&empty.observe_bookmarks().snapshot(), Status::Empty, false, false, false, None, None);
+
+    // Sign-in ungates: lists (Vec) become Ready with empty lists.
+    empty.sign_in("Amina").unwrap();
     let lessons = empty.observe_lessons().snapshot();
     check(&lessons, Status::Ready, false, false, true, None, None);
     assert!(lessons.data.unwrap().is_empty());
@@ -343,6 +352,10 @@ fn offline_failure_offers_no_manual_retry() {
     // not offer a retry button for offline-gated failures.
     let (core, _store) = {
         let store = Arc::new(MemoryStore::seeded(
+            Some(Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }),
             None,
             vec![lesson("a")],
             vec![],

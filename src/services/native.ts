@@ -12,6 +12,8 @@ export type {
   LessonsSnapshot,
   ProfileData,
   ProfileSnapshot,
+  SessionData,
+  SessionSnapshot,
   StatusValue,
 } from "nsh-sample-native";
 

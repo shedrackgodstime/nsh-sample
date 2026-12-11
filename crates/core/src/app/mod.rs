@@ -11,4 +11,4 @@ pub use crate::{
 };
 pub use application::{ApplicationWith, RemoteData, RemoteFuture};
 pub use composition::{ComposedApp, compose_app, compose_with};
-pub use sample_domain::{Bookmark, Lesson, LessonView, Profile};
+pub use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};

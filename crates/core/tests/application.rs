@@ -43,6 +43,10 @@ fn block_on_ready<F: Future>(future: F) -> F::Output {
 #[test]
 fn explicit_demo_bootstrap_loads_sample_data() {
     let app = compose_app();
+    // Demo bootstrap starts signed out: data sections stay gated
+    // until sign-in (placeholder auth), then store-first data shows.
+    assert_eq!(app.observe_profile().snapshot().status, Status::Empty);
+    app.sign_in("Amina").unwrap();
     let profile = app.observe_profile().snapshot();
     assert_eq!(profile.status, Status::Ready);
     assert_eq!(profile.data.unwrap().name, "Amina");
@@ -55,6 +59,10 @@ fn explicit_demo_bootstrap_loads_sample_data() {
 #[test]
 fn composition_loads_the_app_and_refresh_is_an_application_operation() {
     let store = Arc::new(MemoryStore::seeded(
+        Some(sample_core::app::Session {
+            user_id: "u1".to_string(),
+            display_name: "Stored".to_string(),
+        }),
         Some(Profile {
             id: "u1".to_string(),
             name: "Stored".to_string(),

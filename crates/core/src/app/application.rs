@@ -3,7 +3,7 @@ use crate::{
     Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, PushNotification,
     PushRegistrar,
 };
-use sample_domain::{Bookmark, Lesson, LessonView, Profile};
+use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};
 use sample_storage::Store;
 use std::future::Future;
 use std::pin::Pin;
@@ -33,6 +33,10 @@ impl<S: Store> ApplicationWith<S> {
         }
     }
 
+    pub fn observe_session(&self) -> crate::ObservableQuery<Session> {
+        self.core.observe_session()
+    }
+
     pub fn observe_profile(&self) -> crate::ObservableQuery<Profile> {
         self.core.observe_profile()
     }
@@ -55,6 +59,14 @@ impl<S: Store> ApplicationWith<S> {
 
     pub fn set_connectivity(&self, connectivity: Connectivity) {
         self.core.set_connectivity(connectivity);
+    }
+
+    pub fn sign_in(&self, display_name: &str) -> crate::AppResult<()> {
+        self.core.sign_in(display_name)
+    }
+
+    pub fn sign_out(&self) -> crate::AppResult<()> {
+        self.core.sign_out()
     }
 
     pub fn save_profile(&self, name: &str) -> crate::AppResult<()> {

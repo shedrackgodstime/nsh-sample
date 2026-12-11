@@ -4,6 +4,14 @@
 //! On the other device these stay exactly as they are; only new crates
 //! (ext adapter, real storage impl) get added around core.
 
+/// A signed-in session as stored locally. Placeholder auth in the
+/// sample: created by `sign_in` with the entered display name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub user_id: String,
+    pub display_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub id: String,

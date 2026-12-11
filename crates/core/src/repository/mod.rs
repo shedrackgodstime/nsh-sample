@@ -11,7 +11,7 @@
 use crate::error::RepoResult;
 use crate::queries::ChangeBus;
 use crate::{DiagnosticCategory, DiagnosticFeed, DiagnosticOutcome};
-use sample_domain::{Bookmark, Lesson, Profile};
+use sample_domain::{Bookmark, Lesson, Profile, Session};
 use sample_storage::{CoreStore, Store, StoreResult};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 /// to whoever changed it (UI intent, background runtime, a service).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DataKey {
+    Session,
     Profile,
     Lessons,
     Bookmarks,
@@ -129,6 +130,54 @@ impl<S: Store> Repository<S> {
         Ok(self.store.get_profile()?)
     }
 
+    // --- Session ---
+
+    pub fn get_session(&self) -> RepoResult<Option<Session>> {
+        Ok(self.store.get_session()?)
+    }
+
+    pub fn put_session(&self, session: &Session) -> RepoResult<()> {
+        let started = Instant::now();
+        let result = self.store.put_session(session);
+        self.finish_write("put_session", vec![DataKey::Session], started, result)
+    }
+
+    pub fn clear_session(&self) -> RepoResult<bool> {
+        let started = Instant::now();
+        let cleared = match self.store.clear_session() {
+            Ok(cleared) => {
+                self.diagnostics.record(
+                    DiagnosticCategory::Repository,
+                    "clear_session",
+                    DiagnosticOutcome::Succeeded,
+                    if cleared {
+                        vec![DataKey::Session]
+                    } else {
+                        Vec::new()
+                    },
+                    Some(started.elapsed()),
+                );
+                cleared
+            }
+            Err(error) => {
+                self.diagnostics.record(
+                    DiagnosticCategory::Repository,
+                    "clear_session",
+                    DiagnosticOutcome::Failed,
+                    vec![DataKey::Session],
+                    Some(started.elapsed()),
+                );
+                return Err(error.into());
+            }
+        };
+        if cleared {
+            self.bus.publish(vec![DataKey::Session]);
+        }
+        Ok(cleared)
+    }
+
+    // --- Profile ---
+
     pub fn save_profile(&self, profile: &Profile) -> RepoResult<()> {
         let started = Instant::now();
         let result = self.store.put_profile(profile);
@@ -219,6 +268,7 @@ mod tests {
     #[test]
     fn transact_rolls_back_on_partial_failure_and_publishes_once_on_success() {
         let store = Arc::new(MemoryStore::seeded(
+            None,
             None,
             vec![lesson("a")],
             vec![Bookmark {

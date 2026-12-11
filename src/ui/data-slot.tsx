@@ -9,12 +9,11 @@ import { Button } from "./button";
  * set). `message` is core's text for the current state (empty
  * explanation, loading/refreshing label) — rendered verbatim.
  */
-export type SectionStatus =
-  | "unresolved"
-  | "loading"
-  | "ready"
-  | "empty"
-  | "error";
+// Single declaration of the status vocabulary: generated from
+// core's Status enum via ext's PropEnum. Never re-declare it here.
+import type { StatusValue } from "nsh-sample-native";
+
+export type SectionStatus = StatusValue;
 
 export interface SectionView<T> {
   status: SectionStatus;

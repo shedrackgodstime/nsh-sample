@@ -34,7 +34,7 @@ pub use repository::{DataKey, Repository};
 pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};
 pub use queries::{ChangeBus, ChangeSet, Query, QueryManager, QueryState, Status};
 
-use sample_domain::{Bookmark, Lesson, LessonView, Profile};
+use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};
 use sample_storage::Store;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -57,6 +57,7 @@ pub struct AppCore<S: Store> {
     diagnostics: DiagnosticFeed,
     repo: Arc<Repository<S>>,
     obs: QueryManager<Repository<S>, DataKey>,
+    session: ObservableQuery<Session>,
     profile: ObservableQuery<Profile>,
     lessons: ObservableQuery<Vec<LessonView>>,
     bookmarks: ObservableQuery<Vec<Bookmark>>,
@@ -80,6 +81,7 @@ impl<S: Store> AppCore<S> {
         ));
         let obs = QueryManager::new(repo.clone(), bus);
 
+        let session = obs.observe(SessionQuery);
         let profile = obs.observe(ProfileQuery);
         let lessons = obs.observe(LessonsQuery);
         let bookmarks = obs.observe(BookmarksQuery);
@@ -88,6 +90,7 @@ impl<S: Store> AppCore<S> {
             diagnostics,
             repo,
             obs,
+            session,
             profile,
             lessons,
             bookmarks,
@@ -212,6 +215,10 @@ impl<S: Store> AppCore<S> {
 
     // --- Query handles (what a UI/consumer subscribes to) ---
 
+    pub fn observe_session(&self) -> ObservableQuery<Session> {
+        self.session.clone()
+    }
+
     pub fn observe_profile(&self) -> ObservableQuery<Profile> {
         self.profile.clone()
     }
@@ -262,13 +269,41 @@ impl<S: Store> AppCore<S> {
 // same definitions once for internal one-off reads (e.g. validating
 // a lesson before bookmarking it lives in `services.rs`).
 
+/// Whether a session exists in the store. Data queries gate on
+/// this: signed-out means authoritatively no user data to show,
+/// regardless of what an earlier session left on disk.
+fn signed_in<S: Store>(repo: &Repository<S>) -> Result<bool, String> {
+    Ok(repo.get_session().map_err(|e| e.to_string())?.is_some())
+}
+
+pub struct SessionQuery;
+
+impl<S: Store> Query<Repository<S>, DataKey> for SessionQuery {
+    type Output = Session;
+
+    fn dependencies(&self) -> Vec<DataKey> {
+        vec![DataKey::Session]
+    }
+
+    fn empty_message(&self) -> Option<String> {
+        Some("Not signed in".to_string())
+    }
+
+    fn execute(&self, repo: &Repository<S>) -> Result<Option<Session>, String> {
+        let started = Instant::now();
+        let result = repo.get_session().map_err(|e| e.to_string());
+        repo.record_query("session", result.is_ok(), started.elapsed());
+        result
+    }
+}
+
 pub struct ProfileQuery;
 
 impl<S: Store> Query<Repository<S>, DataKey> for ProfileQuery {
     type Output = Profile;
 
     fn dependencies(&self) -> Vec<DataKey> {
-        vec![DataKey::Profile]
+        vec![DataKey::Profile, DataKey::Session]
     }
 
     fn empty_message(&self) -> Option<String> {
@@ -276,6 +311,9 @@ impl<S: Store> Query<Repository<S>, DataKey> for ProfileQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Profile>, String> {
+        if !signed_in(repo)? {
+            return Ok(None);
+        }
         let started = Instant::now();
         let result = repo.get_profile().map_err(|e| e.to_string());
         repo.record_query("profile", result.is_ok(), started.elapsed());
@@ -289,10 +327,13 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonsQuery {
     type Output = Vec<LessonView>;
 
     fn dependencies(&self) -> Vec<DataKey> {
-        vec![DataKey::Lessons, DataKey::Bookmarks]
+        vec![DataKey::Lessons, DataKey::Bookmarks, DataKey::Session]
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<LessonView>>, String> {
+        if !signed_in(repo)? {
+            return Ok(None);
+        }
         let started = Instant::now();
         let result = (|| {
             let lessons = repo.get_lessons().map_err(|e| e.to_string())?;
@@ -318,7 +359,7 @@ impl<S: Store> Query<Repository<S>, DataKey> for BookmarksQuery {
     type Output = Vec<Bookmark>;
 
     fn dependencies(&self) -> Vec<DataKey> {
-        vec![DataKey::Bookmarks]
+        vec![DataKey::Bookmarks, DataKey::Session]
     }
 
     fn ready_message(&self, data: &Vec<Bookmark>) -> Option<String> {
@@ -326,6 +367,9 @@ impl<S: Store> Query<Repository<S>, DataKey> for BookmarksQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<Bookmark>>, String> {
+        if !signed_in(repo)? {
+            return Ok(None);
+        }
         let started = Instant::now();
         let result = repo.get_bookmarks().map(Some).map_err(|e| e.to_string());
         repo.record_query("bookmarks", result.is_ok(), started.elapsed());
@@ -343,7 +387,7 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
     type Output = LessonView;
 
     fn dependencies(&self) -> Vec<DataKey> {
-        vec![DataKey::Lessons]
+        vec![DataKey::Lessons, DataKey::Bookmarks, DataKey::Session]
     }
 
     fn empty_message(&self) -> Option<String> {
@@ -351,6 +395,9 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<LessonView>, String> {
+        if !signed_in(repo)? {
+            return Ok(None);
+        }
         let started = Instant::now();
         let result = (|| {
             let lesson = repo.get_lesson(&self.id).map_err(|e| e.to_string())?;

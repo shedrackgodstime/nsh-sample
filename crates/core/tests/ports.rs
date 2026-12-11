@@ -3,7 +3,7 @@
 //! push registration is delegated to an injected registrar.
 
 use sample_core::{AppCore, Connectivity, PushRegistrar, Status};
-use sample_domain::{Lesson, Profile};
+use sample_domain::{Lesson, Profile, Session};
 use sample_storage::MemoryStore;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,10 @@ fn amy() -> Profile {
 
 fn loaded() -> AppCore<Arc<MemoryStore>> {
     let store = Arc::new(MemoryStore::seeded(
+        Some(Session {
+            user_id: "u1".to_string(),
+            display_name: "Amina".to_string(),
+        }),
         Some(amy()),
         vec![lesson("a")],
         vec![],

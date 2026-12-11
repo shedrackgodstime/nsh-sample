@@ -6,7 +6,7 @@
 //! (SQLite/IndexedDB) later satisfies this same trait and core does not
 //! change.
 
-use sample_domain::{Bookmark, Lesson, Profile};
+use sample_domain::{Bookmark, Lesson, Profile, Session};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -28,6 +28,10 @@ pub type StoreResult<T> = Result<T, StoreError>;
 /// transaction sessions. (Kept free of generic methods so sessions
 /// can be used as `&dyn CoreStore` inside `transact` closures.)
 pub trait CoreStore: Send + Sync {
+    fn get_session(&self) -> StoreResult<Option<Session>>;
+    fn put_session(&self, session: &Session) -> StoreResult<()>;
+    fn clear_session(&self) -> StoreResult<bool>;
+
     fn get_profile(&self) -> StoreResult<Option<Profile>>;
     fn put_profile(&self, profile: &Profile) -> StoreResult<()>;
 
@@ -69,6 +73,7 @@ pub trait Store: CoreStore + Send + Sync + 'static {
 
 #[derive(Clone, Default)]
 struct Mem {
+    session: Option<Session>,
     profile: Option<Profile>,
     lessons: Vec<Lesson>,
     bookmarks: Vec<Bookmark>,
@@ -90,9 +95,10 @@ impl MemoryStore {
     }
 
     /// Test/proof seeding: what is already on the device at app open.
-    pub fn seeded(profile: Option<Profile>, lessons: Vec<Lesson>, bookmarks: Vec<Bookmark>) -> Self {
+    pub fn seeded(session: Option<Session>, profile: Option<Profile>, lessons: Vec<Lesson>, bookmarks: Vec<Bookmark>) -> Self {
         MemoryStore {
             mem: Mutex::new(Mem {
+                session,
                 profile,
                 lessons,
                 bookmarks,
@@ -181,6 +187,21 @@ impl TxSession for MemoryTx<'_> {
 }
 
 impl CoreStore for MemoryTx<'_> {
+    fn get_session(&self) -> StoreResult<Option<Session>> {
+        Ok(self.read().session.clone())
+    }
+
+    fn put_session(&self, session: &Session) -> StoreResult<()> {
+        self.store.check_write()?;
+        self.read().session = Some(session.clone());
+        Ok(())
+    }
+
+    fn clear_session(&self) -> StoreResult<bool> {
+        self.store.check_write()?;
+        Ok(self.read().session.take().is_some())
+    }
+
     fn get_profile(&self) -> StoreResult<Option<Profile>> {
         Ok(self.read().profile.clone())
     }
@@ -231,6 +252,15 @@ impl CoreStore for MemoryTx<'_> {
 /// Shared ownership: lets a composition root (and the failure-mode
 /// proof) keep a handle to the same store core writes through.
 impl CoreStore for std::sync::Arc<MemoryStore> {
+    fn get_session(&self) -> StoreResult<Option<Session>> {
+        (**self).get_session()
+    }
+    fn put_session(&self, session: &Session) -> StoreResult<()> {
+        (**self).put_session(session)
+    }
+    fn clear_session(&self) -> StoreResult<bool> {
+        (**self).clear_session()
+    }
     fn get_profile(&self) -> StoreResult<Option<Profile>> {
         (**self).get_profile()
     }
@@ -258,6 +288,18 @@ impl CoreStore for std::sync::Arc<MemoryStore> {
 }
 
 impl CoreStore for MemoryStore {
+    fn get_session(&self) -> StoreResult<Option<Session>> {
+        Ok(self.lock_read()?.session.clone())
+    }
+
+    fn put_session(&self, session: &Session) -> StoreResult<()> {
+        self.lock_write()?.session = Some(session.clone());
+        Ok(())
+    }
+
+    fn clear_session(&self) -> StoreResult<bool> {
+        Ok(self.lock_write()?.session.take().is_some())
+    }
 
     fn get_profile(&self) -> StoreResult<Option<Profile>> {
         Ok(self.lock_read()?.profile.clone())
