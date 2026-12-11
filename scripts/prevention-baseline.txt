@@ -1,0 +1,24 @@
+# Prevention baseline — known violations, tied to docs/PROBLEMS.md rows.
+# Format: <candidate-key>\t<problem-id>
+# A candidate matching a line here prints KNOWN VIOLATION (tracked, red in
+# the ledger). A candidate with no line fails CI. A line whose candidate no
+# longer appears fails CI as STALE BASELINE: remove the line and update the
+# ledger row in the same commit as the fix.
+# Counts: COUNT\t<metric>\t<baseline>\t<problem-id> — drift either way fails.
+hardcoded-identity:crates/core/src/services.rs	P-03
+root-import:ext/nsh-sample-native/src/snapshots.rs	P-11
+shell-data-gate:App.tsx	P-04
+diagnostics-shape:ext/nsh-sample-native/src/snapshots.rs	P-05
+release-diagnostics-off:crates/core/src/diagnostics/mod.rs	P-05
+push-invisible:crates/core/src/lib.rs	P-02
+facade-offline-proof:crates/core/tests/application.rs	P-01
+no-timeout:crates/core/src/app/application.rs	P-08
+empty-refreshing-invisible:src/ui/data-slot.tsx	P-09
+diag-copy:(error present)	P-06
+diag-copy:Diagnostics feed initializing.	P-06
+diag-copy:recent event(s) retained.	P-06
+diag-copy:Diagnostics feed is initializing.	P-06
+diag-copy:No events recorded for this view yet.	P-06
+COUNT	signal-sites	11	P-10
+COUNT	mutex-option-core	6	P-10
+COUNT	pending-fetchers	2	P-10

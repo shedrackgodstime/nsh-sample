@@ -14,6 +14,78 @@ violation() {
   fail=1
 }
 
+# 0. Prevention ratchet (docs/PROBLEMS.md): known defects are listed in
+#    scripts/prevention-baseline.txt and print as KNOWN VIOLATION. Anything
+#    matching a red-ledger pattern without a baseline line is a NEW
+#    VIOLATION and fails; a baseline line that no longer matches is STALE
+#    and fails until the ledger row is updated in the same commit as the
+#    fix. Inventory counts drift-fail in either direction.
+ledger=docs/PROBLEMS.md
+baseline_file=scripts/prevention-baseline.txt
+if [ ! -f "$ledger" ] || [ ! -f "$baseline_file" ]; then
+  violation "prevention ledger or baseline missing (docs/PROBLEMS.md, scripts/prevention-baseline.txt)"
+fi
+declare -A BASELINE=() USED=() COUNT_BASE=() COUNT_ID=()
+while IFS="$(printf '\t')" read -r f1 f2 f3 f4; do
+  case "$f1" in
+    ''|'#'*) continue ;;
+    COUNT) COUNT_BASE["$f2"]="$f3"; COUNT_ID["$f2"]="$f4" ;;
+    *) BASELINE["$f1"]="$f2" ;;
+  esac
+done < "$baseline_file" 2>/dev/null
+for pid in $(printf '%s\n' "${BASELINE[@]}" "${COUNT_ID[@]}" | sort -u); do
+  grep -q "$pid" "$ledger" 2>/dev/null || violation "baseline id $pid has no row in $ledger"
+done
+candidate() {
+  local key="$1"
+  if [ -n "${BASELINE[$key]:-}" ]; then
+    echo "KNOWN VIOLATION [${BASELINE[$key]}] $key (see $ledger)"
+    USED["$key"]=1
+  else
+    violation "NEW VIOLATION $key — fix it, or classify it in $ledger + $baseline_file in this commit"
+  fi
+}
+count_check() {
+  local metric="$1" actual="$2"
+  local want="${COUNT_BASE[$metric]:-}"
+  if [ -z "$want" ]; then
+    violation "INVENTORY DRIFT $metric actual=$actual has no baseline — classify it in $ledger"
+  elif [ "$actual" != "$want" ]; then
+    violation "INVENTORY DRIFT $metric actual=$actual baseline=$want [${COUNT_ID[$metric]}] — classify the change in $ledger and update $baseline_file"
+  else
+    echo "inventory ok $metric=$actual"
+  fi
+}
+# Pattern candidates: each fires only while its red-ledger defect exists.
+grep -q '"u1"' crates/core/src/services.rs 2>/dev/null && candidate "hardcoded-identity:crates/core/src/services.rs"
+while IFS= read -r f; do [ -n "$f" ] && candidate "root-import:$f"; done <<< "$(grep -rnE "use sample_core::[A-Za-z]" ext/nsh-sample-native/src 2>/dev/null | grep -v "sample_core::app" | cut -d: -f1 | sort -u)"
+grep -qE "\.data (!=|==) null \?" App.tsx 2>/dev/null && candidate "shell-data-gate:App.tsx"
+if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots.rs 2>/dev/null && ! sed -n '/pub struct DiagnosticsSnapshot/,/^}/p' ext/nsh-sample-native/src/snapshots.rs | grep -q "pub status"; then
+  candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots.rs"
+fi
+grep -q "if !cfg!(debug_assertions)" crates/core/src/diagnostics/mod.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/diagnostics/mod.rs"
+if grep -q "push_token" crates/core/src/lib.rs 2>/dev/null && ! grep -q "push_token" ext/nsh-sample-native/src/operations.rs 2>/dev/null; then
+  candidate "push-invisible:crates/core/src/lib.rs"
+fi
+grep -qi "offline" crates/core/tests/application.rs 2>/dev/null || candidate "facade-offline-proof:crates/core/tests/application.rs"
+grep -qi "timeout" crates/core/src/app/application.rs 2>/dev/null || candidate "no-timeout:crates/core/src/app/application.rs"
+if grep -q 'status() === "empty"' src/ui/data-slot.tsx 2>/dev/null && ! grep -A8 'status() === "empty"' src/ui/data-slot.tsx | grep -q "refreshing"; then
+  candidate "empty-refreshing-invisible:src/ui/data-slot.tsx"
+fi
+for phrase in "(error present)" "Diagnostics feed initializing." "recent event(s) retained." "Diagnostics feed is initializing." "No events recorded for this view yet."; do
+  grep -qF "$phrase" src/pages/Diagnostics.tsx 2>/dev/null && candidate "diag-copy:$phrase"
+done
+for key in "${!BASELINE[@]}"; do
+  [ -z "${USED[$key]:-}" ] && violation "STALE BASELINE $key [${BASELINE[$key]}] no longer matches — the fix landed: remove the baseline line and set its row FIXED-PROVEN in $ledger"
+done
+# Inventory counts: new state copies cannot land unclassified.
+signal_sites=$(grep -rnE "signal(<|\()" src App.tsx --include="*.ts" --include="*.tsx" 2>/dev/null | grep -v "\.test\." | wc -l | tr -d ' ')
+mutex_options=$(grep -rn "Mutex<Option<" crates/core/src --include="*.rs" 2>/dev/null | wc -l | tr -d ' ')
+pending_fetchers=$(grep -c "Option<Arc<dyn Fn" crates/core/src/lib.rs 2>/dev/null || true)
+count_check "signal-sites" "$signal_sites"
+count_check "mutex-option-core" "$mutex_options"
+count_check "pending-fetchers" "$pending_fetchers"
+
 # 1. crates must not depend on or use NSH.
 if grep -rn "nsh-core\|nsh-base" crates/domain/Cargo.toml crates/storage/Cargo.toml crates/core/Cargo.toml; then
   violation "crates Cargo.toml depends on NSH"
