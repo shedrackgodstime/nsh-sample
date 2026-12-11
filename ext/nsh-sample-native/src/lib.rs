@@ -10,10 +10,11 @@
 //! NSH means replacing this adapter; the Rust application remains.
 
 mod components;
+mod generated;
 mod host;
 mod operations;
 pub mod platform;
-mod snapshots;
+mod wire;
 
 use nsh_core::prelude::*;
 use sample_core::app::ComposedApp;

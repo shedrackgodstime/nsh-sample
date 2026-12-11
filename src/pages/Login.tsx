@@ -3,7 +3,7 @@ import { Input } from "nsh/base";
 import { Button } from "../ui/button";
 import { useActionError } from "../ui/action";
 import { nativeApp } from "../services/native";
-import { useSession } from "../services/sections";
+import { useSession, useCopy } from "../generated/sections";
 
 /**
  * The no-session page. Draft credentials stay local; submitting an
@@ -17,24 +17,27 @@ import { useSession } from "../services/sections";
  */
 export function LoginPage() {
   const session = useSession();
+  const copy = useCopy();
   const name = signal("");
   const { opError, act } = useActionError();
 
   return (
     <View class="flex-1 items-center justify-center gap-4 bg-background p-6">
-      <Text class="text-2xl font-semibold text-foreground">Sign in</Text>
+      <Text class="text-2xl font-semibold text-foreground">
+        {copy().signInTitle}
+      </Text>
       <View class="w-full max-w-sm gap-3">
         <Input
           testID="login-name"
           value={name()}
           onChange={({ value }) => name.set(value)}
-          placeholder="Display name"
+          placeholder={copy().displayNamePlaceholder}
         />
         <Button
           testID="sign-in"
           onPress={() => act(() => nativeApp.signIn(name()))}
         >
-          Sign in
+          {copy().signInAction}
         </Button>
         <If when={opError() != null}>
           <Text class="text-sm text-destructive">{opError()}</Text>
@@ -48,7 +51,7 @@ export function LoginPage() {
             variant="secondary"
             onPress={() => act(() => nativeApp.retrySession())}
           >
-            Retry
+            {copy().retryAction}
           </Button>
         </If>
       </View>

@@ -16,6 +16,7 @@
 //! see `queries` module docs and `tests/foreign.rs`.
 
 pub mod app;
+mod copy;
 pub mod diagnostics;
 pub mod error;
 pub mod ports;
@@ -23,6 +24,9 @@ pub mod queries;
 pub mod repository;
 mod runtime;
 mod services;
+pub mod truth;
+
+pub use copy::UiCopy;
 
 pub use diagnostics::{
     DIAGNOSTIC_EVENT_LIMIT, DiagnosticCategory, DiagnosticEvent, DiagnosticFeed, DiagnosticOutcome,
@@ -39,6 +43,8 @@ use sample_storage::Store;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::copy::CopyQuery;
+
 /// Refresh fetchers deferred while offline (retried on
 /// reconnect). The connectivity fact itself lives only in the
 /// connectivity query — there is no second copy to drift.
@@ -51,7 +57,17 @@ pub(crate) struct ConnState {
 /// observable snapshot: the token, the last registration error,
 /// and the last press/notification. Inbound setters publish it;
 /// nobody needs a side channel to learn what the slots hold.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
 pub struct PushState {
     pub token: Option<String>,
     pub registration_error: Option<String>,
@@ -74,6 +90,7 @@ pub struct AppCore<S: Store> {
     lessons: ObservableQuery<Vec<LessonView>>,
     bookmarks: ObservableQuery<Vec<Bookmark>>,
     connectivity: ObservableQuery<Connectivity>,
+    copy: ObservableQuery<UiCopy>,
     conn: Arc<Mutex<ConnState>>,
     push_registrar: Mutex<Option<Arc<dyn PushRegistrar>>>,
     push: ObservableQuery<PushState>,
@@ -99,6 +116,7 @@ impl<S: Store> AppCore<S> {
         let profile = obs.observe(ProfileQuery);
         let lessons = obs.observe(LessonsQuery);
         let bookmarks = obs.observe(BookmarksQuery);
+        let copy = obs.observe(CopyQuery);
 
         AppCore {
             diagnostics,
@@ -109,6 +127,7 @@ impl<S: Store> AppCore<S> {
             lessons,
             bookmarks,
             connectivity: ObservableQuery::new(),
+            copy,
             conn: Arc::new(Mutex::new(ConnState {
                 pending_lessons: None,
                 pending_profile: None,
@@ -289,6 +308,11 @@ impl<S: Store> AppCore<S> {
 
     pub fn observe_bookmarks(&self) -> ObservableQuery<Vec<Bookmark>> {
         self.bookmarks.clone()
+    }
+
+    /// The core-owned UI copy section (labels, placeholders, tab captions).
+    pub fn observe_copy(&self) -> ObservableQuery<UiCopy> {
+        self.copy.clone()
     }
 
     pub fn observe_diagnostics(&self) -> ObservableQuery<Vec<DiagnosticEvent>> {

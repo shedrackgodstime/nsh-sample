@@ -17,7 +17,18 @@ use std::time::{Duration, Instant};
 
 /// Logical data sections. A consumer subscribes to the *data*, not
 /// to whoever changed it (UI intent, background runtime, a service).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
 pub enum DataKey {
     Session,
     Profile,

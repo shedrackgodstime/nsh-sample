@@ -8,7 +8,12 @@ publish.workspace = true
 sample-domain = { path = "../domain" }
 sample-storage = { path = "../storage" }
 futures-timer = "3"
+serde.workspace = true
+schemars.workspace = true
 tokio = { version = "1", features = ["sync"], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [features]
 # Tokio watch mirrors of every query state, for async consumers.

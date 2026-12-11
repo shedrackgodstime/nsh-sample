@@ -1,14 +1,20 @@
-//! The TSX-facing binding surface: snapshot forwarding and calls to
+//! The TSX-facing binding surface: generic wire forwarding and calls to
 //! the Rust application API. Application workflows live in core modules.
+//!
+//! Every section uses the same `subscribe_section` bridge and the
+//! generated `Wire<QueryState<T>, K>` alias. There is no per-section DTO
+//! or converter to drift from the core type.
 
 use crate::NativeApp;
-use crate::platform;
-use crate::snapshots::{
-    BookmarksSnapshot, ConnectivitySnapshot, DiagnosticsSnapshot, LessonsSnapshot, ProfileSnapshot,
-    PushSnapshot, SessionSnapshot, bookmarks_snapshot, connectivity_snapshot,
-    diagnostics_snapshot, lessons_snapshot, profile_snapshot, push_snapshot, session_snapshot,
+use crate::generated::{
+    BookmarksSnapshot, ConnectivitySnapshot, CopySnapshot, DiagnosticsSnapshot, LessonsSnapshot,
+    ProfileSnapshot, PushSnapshot, SessionSnapshot,
 };
+use crate::platform;
+use crate::wire::{Wire, WireKind};
 use nsh_core::prelude::*;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -16,20 +22,19 @@ fn app_error(e: sample_core::app::AppError) -> String {
     e.to_string()
 }
 
-/// The one subscription path every section follows: subscribe to a
-/// core query, convert each snapshot, post it to TS. Sections add
-/// no variations of this — `check-boundaries.sh` enforces that this
-/// helper is the only `subscribe_local` call site in this file.
-fn subscribe_section<T, S>(
+/// The one subscription path every section follows: subscribe to a core
+/// query, serialise each snapshot generically, post it to TS. Sections add
+/// no variations of this — `check-boundaries.sh` enforces that this helper
+/// is the only `subscribe_local` call site in this file.
+fn subscribe_section<T, K>(
     query: sample_core::app::ObservableQuery<T>,
-    convert: fn(&sample_core::app::QueryState<T>) -> S,
-    listener: Callback<S>,
+    listener: Callback<Wire<sample_core::app::QueryState<T>, K>>,
 ) -> Stop
 where
-    T: Clone + PartialEq + Send + Sync + 'static,
-    S: JsValue + 'static,
+    T: Clone + PartialEq + Serialize + DeserializeOwned + Send + Sync + 'static,
+    K: WireKind + 'static,
 {
-    let sub = query.subscribe_local(move |state| listener.post(convert(state)));
+    let sub = query.subscribe_local(move |state| listener.post(Wire::new(state.clone())));
     Stop::new(move || drop(sub))
 }
 
@@ -45,33 +50,29 @@ impl NativeApp {
 
     /// Subscribes to session snapshots; see `on_profile`.
     pub fn on_session(&mut self, listener: Callback<SessionSnapshot>) -> Stop {
-        subscribe_section(self.app.observe_session(), session_snapshot, listener)
+        subscribe_section(self.app.observe_session(), listener)
     }
 
     /// Subscribes to profile snapshots. The listener is replayed the
     /// current snapshot, then receives every change. The returned
     /// stop function unsubscribes.
     pub fn on_profile(&mut self, listener: Callback<ProfileSnapshot>) -> Stop {
-        subscribe_section(self.app.observe_profile(), profile_snapshot, listener)
+        subscribe_section(self.app.observe_profile(), listener)
     }
 
     /// Subscribes to lessons snapshots; see `on_profile`.
     pub fn on_lessons(&mut self, listener: Callback<LessonsSnapshot>) -> Stop {
-        subscribe_section(self.app.observe_lessons(), lessons_snapshot, listener)
+        subscribe_section(self.app.observe_lessons(), listener)
     }
 
     /// Subscribes to bookmarks snapshots; see `on_profile`.
     pub fn on_bookmarks(&mut self, listener: Callback<BookmarksSnapshot>) -> Stop {
-        subscribe_section(self.app.observe_bookmarks(), bookmarks_snapshot, listener)
+        subscribe_section(self.app.observe_bookmarks(), listener)
     }
 
     /// Subscribes to the bounded, redacted application diagnostics feed.
     pub fn on_diagnostics(&mut self, listener: Callback<DiagnosticsSnapshot>) -> Stop {
-        subscribe_section(
-            self.app.observe_diagnostics(),
-            diagnostics_snapshot,
-            listener,
-        )
+        subscribe_section(self.app.observe_diagnostics(), listener)
     }
 
     /// Subscribes to connectivity snapshots, and starts reporting
@@ -104,23 +105,28 @@ impl NativeApp {
                     }
                 },
             );
-            subscribe_section(app.app.connectivity(), connectivity_snapshot, listener)
+            subscribe_section(app.app.connectivity(), listener)
         })
+    }
+
+    /// Subscribes to the core-owned UI copy section.
+    pub fn on_copy(&mut self, listener: Callback<CopySnapshot>) -> Stop {
+        subscribe_section(self.app.observe_copy(), listener)
     }
 
     /// Current session snapshot, synchronously; see `initial_profile`.
     pub fn initial_session(&self) -> SessionSnapshot {
-        session_snapshot(&self.app.observe_session().snapshot())
+        Wire::new(self.app.observe_session().snapshot())
     }
 
     /// Subscribes to push-state snapshots; see `on_profile`.
     pub fn on_push(&mut self, listener: Callback<PushSnapshot>) -> Stop {
-        subscribe_section(self.app.observe_push(), push_snapshot, listener)
+        subscribe_section(self.app.observe_push(), listener)
     }
 
     /// Current push snapshot, synchronously; see `initial_profile`.
     pub fn initial_push(&self) -> PushSnapshot {
-        push_snapshot(&self.app.observe_push().snapshot())
+        Wire::new(self.app.observe_push().snapshot())
     }
 
     /// Retries the session load (the session section's Retry intent).
@@ -154,22 +160,27 @@ impl NativeApp {
     /// Current profile snapshot, synchronously (seeds the TS mirror
     /// with a real application snapshot — TS never fabricates one).
     pub fn initial_profile(&self) -> ProfileSnapshot {
-        profile_snapshot(&self.app.observe_profile().snapshot())
+        Wire::new(self.app.observe_profile().snapshot())
     }
 
     /// Current lessons snapshot, synchronously; see `initial_profile`.
     pub fn initial_lessons(&self) -> LessonsSnapshot {
-        lessons_snapshot(&self.app.observe_lessons().snapshot())
+        Wire::new(self.app.observe_lessons().snapshot())
     }
 
     /// Current bookmarks snapshot, synchronously; see `initial_profile`.
     pub fn initial_bookmarks(&self) -> BookmarksSnapshot {
-        bookmarks_snapshot(&self.app.observe_bookmarks().snapshot())
+        Wire::new(self.app.observe_bookmarks().snapshot())
     }
 
     /// Current application diagnostics snapshot.
     pub fn initial_diagnostics(&self) -> DiagnosticsSnapshot {
-        diagnostics_snapshot(&self.app.observe_diagnostics().snapshot())
+        Wire::new(self.app.observe_diagnostics().snapshot())
+    }
+
+    /// Current UI copy snapshot (core-owned labels).
+    pub fn initial_copy(&self) -> CopySnapshot {
+        Wire::new(self.app.observe_copy().snapshot())
     }
 
     /// Diagnostics are enabled only in debug builds.
@@ -179,7 +190,7 @@ impl NativeApp {
 
     /// Current connectivity snapshot, synchronously; see `initial_profile`.
     pub fn initial_connectivity(&self) -> ConnectivitySnapshot {
-        connectivity_snapshot(&self.app.connectivity().snapshot())
+        Wire::new(self.app.connectivity().snapshot())
     }
 
     /// Refreshes the profile through the application use case.

@@ -25,6 +25,11 @@
 /// acts on. How the link is technically reached (wifi, cellular,
 /// wired…) is platform reporting detail: it stays in the host
 /// adapter/presentation, never in core.
+///
+/// Wire shape: the semantic facts plus core's derived `label`.
+/// `label` is not stored — it is computed by this type's
+/// `Serialize`/`JsonSchema` impls, so the wire can never carry a
+/// second, stale label field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Connectivity {
     /// A route to the network is believed to exist. `false` only
@@ -72,6 +77,68 @@ impl Connectivity {
     }
 }
 
+/// The wire projection of [`Connectivity`]: stored facts plus the one
+/// derived label. Kept private so nothing can construct a second,
+/// inconsistent wire value.
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ConnectivityWire {
+    online: bool,
+    label: String,
+    expensive: bool,
+    constrained: bool,
+}
+
+impl serde::Serialize for Connectivity {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        ConnectivityWire {
+            online: self.online,
+            label: self.label(),
+            expensive: self.expensive,
+            constrained: self.constrained,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Connectivity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Incoming {
+            online: bool,
+            expensive: bool,
+            constrained: bool,
+        }
+        let value = Incoming::deserialize(deserializer)?;
+        Ok(Connectivity {
+            online: value.online,
+            expensive: value.expensive,
+            constrained: value.constrained,
+        })
+    }
+}
+
+impl schemars::JsonSchema for Connectivity {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Connectivity".into()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        concat!(module_path!(), "::Connectivity").into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        ConnectivityWire::json_schema(generator)
+    }
+}
+
 /// Host push-notification registration, injected at composition.
 /// The adapter implements it over the platform push service
 /// (e.g. NSH's `nsh-extra` push feature); core only delegates.
@@ -82,7 +149,16 @@ pub trait PushRegistrar: Send + Sync + 'static {
 /// One push notification as delivered to core (payload is the
 /// service's JSON, verbatim as a string). Untrusted input: core
 /// records it; interpretation is a feature decision, not a port's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
 pub struct PushNotification {
     pub id: String,
     pub thread_id: String,

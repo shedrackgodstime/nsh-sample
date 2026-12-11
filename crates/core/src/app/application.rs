@@ -9,7 +9,7 @@ use sample_storage::Store;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub type RemoteFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 
@@ -59,6 +59,10 @@ impl<S: Store> ApplicationWith<S> {
 
     pub fn observe_bookmarks(&self) -> crate::ObservableQuery<Vec<Bookmark>> {
         self.core.observe_bookmarks()
+    }
+
+    pub fn observe_copy(&self) -> crate::ObservableQuery<crate::UiCopy> {
+        self.core.observe_copy()
     }
 
     pub fn connectivity(&self) -> crate::ObservableQuery<Connectivity> {

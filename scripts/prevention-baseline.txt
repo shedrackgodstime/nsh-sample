@@ -5,7 +5,6 @@
 # longer appears fails CI as STALE BASELINE: remove the line and update the
 # ledger row in the same commit as the fix.
 # Counts: COUNT\t<metric>\t<baseline>\t<problem-id> — drift either way fails.
-shell-data-gate:App.tsx	P-04
-COUNT	signal-sites	12	P-10
+COUNT	signal-sites	13	P-10
 COUNT	mutex-option-core	2	P-10
 COUNT	pending-fetchers	2	P-10

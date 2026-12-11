@@ -1,29 +1,18 @@
 import type { JSX } from "nsh";
 import { Text, View } from "nsh";
 import { Button } from "./button";
+import type { Snapshot } from "../generated/wire";
+import { useCopy } from "../generated/sections";
 
 /**
- * One section's complete display snapshot, as core publishes it.
- * `data` is present in every Ready state (including while
- * `refreshing` or after a failed refresh, when `error` is also
- * set). `message` is core's text for the current state (empty
- * explanation, loading/refreshing label) — rendered verbatim.
+ * The one section renderer. Policy lives here and nowhere else,
+ * and every word it shows comes from the core snapshot.
+ *
+ * The snapshot type is generated from the core `QueryState<T>`
+ * schema; `data` is a core fact. `Ready` hands the non-null data
+ * to the render prop, so pages never see `T | null` and never
+ * invent a fallback (`?.`, `?? []`).
  */
-// Single declaration of the status vocabulary: generated from
-// core's Status enum via ext's PropEnum. Never re-declare it here.
-import type { StatusValue } from "nsh-sample-native";
-
-export type SectionStatus = StatusValue;
-
-export interface SectionView<T> {
-  status: SectionStatus;
-  refreshing: boolean;
-  canRetry: boolean;
-  error: string | null;
-  message: string | null;
-  data: T | null;
-}
-
 const SHELL = "rounded-lg border border-border p-4";
 
 function DefaultSkeleton() {
@@ -37,37 +26,32 @@ function DefaultSkeleton() {
 }
 
 /**
- * The one section renderer. Policy lives here and nowhere else,
- * and every word it shows comes from the core snapshot:
- *
- * - unresolved/loading → skeleton in the section's own shell
- *   (shape supplied by caller to match the ready layout, so the
- *   section neither grows nor collapses when data lands), plus
- *   the core message when present
- * - ready → children, plus refreshing indicator and inline error
- *   line from the snapshot — data never blanks
- * - empty → the core message (plus the refreshing indicator while
- *   a refresh runs — empty-with-refreshing must stay visible)
- * - error (no usable data) → core error text, and a small ghost
- *   Retry *only* when the snapshot says a manual retry applies
- *   (`canRetry`) — offline/auto-recovered failures never show one
+ * - unresolved/loading → skeleton in the section's own shell,
+ *   plus the core message when present
+ * - ready → children with non-null data, plus refreshing
+ *   indicator and inline error from the snapshot — data never
+ *   blanks
+ * - empty → the core message (plus the refreshing indicator)
+ * - error → core error text, and a ghost Retry only when the
+ *   snapshot says a manual retry applies (`canRetry`)
  *
  * Features supply only: snapshot accessor, ready content, an
- * optional skeleton shape, and the retry intent. There are no
- * loading/empty/error override slots and no fallback copy.
- * "Retry" is presentation chrome (the user intent's label), not
- * an app message — the only literal this file owns.
+ * optional skeleton shape, and the retry intent.
  */
 export function DataSlot<T>(props: {
-  snapshot: () => SectionView<T>;
+  snapshot: () => Snapshot<T>;
   skeleton?: JSX.Element;
   onRetry?: () => void;
   testID?: string;
   class?: string;
-  children: JSX.Element;
+  children: (data: () => T) => JSX.Element;
 }) {
+  const copy = useCopy();
   const view = () => props.snapshot();
   const status = () => view().status;
+  // Core guarantees Ready carries data. One assertion, in the one
+  // status owner, hands pages a non-null reactive accessor.
+  const ready = () => view().data!;
 
   return (
     <View testID={props.testID} class={props.class ?? ""}>
@@ -124,7 +108,7 @@ export function DataSlot<T>(props: {
                 disabled={view().refreshing}
                 onPress={() => props.onRetry?.()}
               >
-                Retry
+                {copy().retryAction}
               </Button>
             </View>
           ) : null}
@@ -133,7 +117,7 @@ export function DataSlot<T>(props: {
 
       <If when={status() === "ready"}>
         <View class={`${SHELL} gap-2`}>
-          {props.children}
+          {props.children(ready)}
           <If when={!view().refreshing && view().message != null}>
             <Text class="text-sm text-muted-foreground">{view().message}</Text>
           </If>

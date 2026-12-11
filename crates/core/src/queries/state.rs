@@ -30,7 +30,10 @@
 /// lands in `Error`, with the exact message in `error`. Commit-driven
 /// reloads never publish a refreshing intermediate. Identical
 /// reloads publish nothing. See `tests/lifecycle.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
 pub enum Status {
     /// Load never ran.
     Unresolved,
@@ -47,7 +50,15 @@ pub enum Status {
 /// Complete, internally-consistent snapshot of one query. `data`,
 /// `status`, `refreshing` and `error` always change together, so a
 /// consumer never reconstructs loading/error from separate booleans.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
 pub struct QueryState<T> {
     pub data: Option<T>,
     pub status: Status,

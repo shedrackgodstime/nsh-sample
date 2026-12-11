@@ -144,9 +144,14 @@ if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/oper
   violation "ext operations contain decisions (logic lives in crates)"
 fi
 
-# 8. Snapshot converters copy core fields only — no invented defaults.
-if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots.rs; then
-  violation "snapshot converters invent defaults (copy core fields only)"
+# 8. ext has no hand-written snapshot DTO or converter: the wire is the
+#    core type, serialised generically by wire.rs from generated aliases.
+if [ -e ext/nsh-sample-native/src/snapshots.rs ]; then
+  violation "hand-written snapshot module exists (the wire is the core type)"
+fi
+if grep -rnE "struct [A-Za-z]*Snapshot|struct [A-Za-z]*Data\b|enum StatusValue|fn [a-z_]*_snapshot\(" ext/nsh-sample-native/src \
+  | grep -v "generated.rs"; then
+  violation "ext declares a hand-written snapshot DTO/converter"
 fi
 
 # 9. NSH operations delegate workflows to the application facade.
@@ -209,12 +214,9 @@ if grep -rn '"Amina"\|"Lesson' ext/nsh-sample-native/src/operations.rs; then
   violation "operations.rs contains demo content literals"
 fi
 
-# 13. Vocabularies cross as generated PropEnum unions, never raw
-#     String fields (connectivity kind, diagnostics category/
-#     outcome/changed keys) — TS compares typed unions, and the
-#     Rust converters are exhaustive over core enums.
-if grep -rnE "pub (kind|category|outcome): String|changed_keys: Vec<String>" ext/nsh-sample-native/src/snapshots.rs; then
-  violation "snapshot vocabularies must be PropEnum unions, not String"
+# 13. Vocabularies cross as generated unions, never raw String fields.
+if grep -rnE "enum (StatusValue|CategoryValue|OutcomeValue|KeyValue)|pub (kind|category|outcome): String|changed_keys: Vec<String>" ext/nsh-sample-native/src; then
+  violation "ext declares a hand-written vocabulary (generate it from the core enum)"
 fi
 
 # 13b. The status union has one declaration (generated StatusValue);
@@ -259,10 +261,10 @@ fi
 
 # 19. Pages/services never gate rendering on snapshot data
 #     presence (that collapses Error into signed-out/empty and
-#     hides failures). State policy belongs to DataSlot; the
-#     App.tsx shell's page selection by data presence is the one
-#     sanctioned mapping point, with Error presentation owned by
-#     the page it lands on (LoginPage retry affordance).
+#     hides failures). State policy belongs to DataSlot; the one
+#     sanctioned page mapping is SessionGate (ui/), which branches
+#     on the generated session status, with Error presentation
+#     owned by the page it lands on (LoginPage retry affordance).
 if grep -rnE '\.data != null|\.data == null' src/pages src/services; then
   violation "pages/services gate on data presence (state policy belongs in DataSlot/shell mapping)"
 fi
@@ -281,6 +283,54 @@ fi
 #     (style-variant values like "primary" are not copy).
 if grep -rnE '\? "[A-Z(]' src/pages/Diagnostics.tsx App.tsx; then
   violation "UI invents ternary copy (messages are core-owned)"
+fi
+
+# 22. Snapshot shapes live only in generated wire artifacts. A local
+#     interface/type named *Snapshot is a second truth by construction.
+if grep -rnE "(interface|type) [A-Za-z]+Snapshot\b" src App.tsx | grep -v "src/generated/"; then
+  violation "snapshot shape declared outside src/generated (the wire is generated)"
+fi
+if [ -e src/services/sections.ts ]; then
+  violation "hand-written section mirror exists (src/generated/sections.ts is the only one)"
+fi
+
+# 23. Generated artifacts are committed, marked, and checked by
+#     `cargo run -p truth-gen -- --check` (CI + pre-commit).
+for generated in \
+  ext/nsh-sample-native/src/generated.rs \
+  src/generated/wire.ts \
+  src/generated/sections.ts \
+  docs/generated/FACTS.md; do
+  if [ ! -f "$generated" ]; then
+    violation "generated truth artifact missing: $generated"
+  elif ! head -1 "$generated" | grep -q "@generated"; then
+    violation "generated truth artifact is not marked @generated: $generated"
+  fi
+done
+
+# 24. No casts in presentation: a snapshot/data shape cannot be
+#     fabricated with `as T` outside generated code or the one
+#     DataSlot assertion.
+if grep -rnE "\bas\s+(any|unknown|[A-Z][A-Za-z0-9_]*)\b" src/pages src/services src/ui App.tsx \
+  | grep -vE "import |//|/\*"; then
+  violation "presentation casts a value (snapshot/data shapes are core facts)"
+fi
+
+# 25. No static visible literals in presentation: every word the UI
+#     shows comes from the core copy section (useCopy). JSX text
+#     starting with a capital, literal placeholder=/label: values
+#     and ternary copy literals are a second copy source. Identifiers
+#     (testIDs, classes, lowercase tab ids) and punctuation are not copy.
+if grep -rnE '>[[:space:]]*[A-Z][a-z]' src/pages src/ui App.tsx --include="*.tsx" \
+  | grep -vE "=>|//|/\*"; then
+  violation "static JSX text literal in presentation (use useCopy from the copy section)"
+fi
+if grep -rnE '(placeholder|label):?[[:space:]]*="[A-Z]|label: "[A-Z]' src/pages src/ui App.tsx --include="*.tsx" --include="*.ts"; then
+  violation "presentation hard-codes a placeholder/label (copy lives in core UiCopy)"
+fi
+if grep -rnE '(\?|:)[[:space:]]*"[A-Z][a-z]' src/pages src/ui App.tsx --include="*.tsx" --include="*.ts" \
+  | grep -vE "testID|variant|http"; then
+  violation "presentation ternary copy literal (copy lives in core UiCopy)"
 fi
 
 if [ "$fail" -ne 0 ]; then
