@@ -11,6 +11,9 @@ import { useSession } from "../services/sections";
  * message verbatim; validation failures come back as the intent's
  * error, shown by the shared action runner. No status logic here:
  * the shell mounts this page iff the session snapshot has no data.
+ * A session load Error is presented here too — core's error text
+ * plus its Retry intent when the snapshot says a manual retry
+ * applies — never silently collapsed into the sign-in form.
  */
 export function LoginPage() {
   const session = useSession();
@@ -38,6 +41,15 @@ export function LoginPage() {
         </If>
         <If when={session().error != null}>
           <Text class="text-sm text-destructive">{session().error}</Text>
+        </If>
+        <If when={session().canRetry}>
+          <Button
+            testID="retry-session"
+            variant="secondary"
+            onPress={() => act(() => nativeApp.retrySession())}
+          >
+            Retry
+          </Button>
         </If>
       </View>
     </View>

@@ -51,11 +51,11 @@ impl DiagnosticFeed {
     }
 
     fn with_capacity(capacity: usize) -> Self {
+        // Born Unresolved, like every other query: the first
+        // recorded event publishes Ready. Seeding Ready(empty)
+        // would make "no events yet" indistinguishable from
+        // "feed not started" (and TS null branches dead).
         let events = ObservableQuery::new();
-        events.compute_next(Ok(Some(Vec::new())), None);
-        if let Some(notification) = events.activate_pending() {
-            events.dispatch(notification);
-        }
         DiagnosticFeed {
             state: Arc::new(Mutex::new(FeedState {
                 next_sequence: 0,
@@ -80,10 +80,9 @@ impl DiagnosticFeed {
         changed_keys: Vec<DataKey>,
         duration: Option<Duration>,
     ) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
-
+        // Recording is unconditional (bounded at capacity); the
+        // debug-build gate lives in ext presentation enablement,
+        // the one place that decides visibility.
         let notification = {
             let _publish = self
                 .publish_lock

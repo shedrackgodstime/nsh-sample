@@ -12,6 +12,8 @@ import type {
   LessonsSnapshot,
   ProfileData,
   ProfileSnapshot,
+  PushData,
+  PushSnapshot,
   SessionData,
   SessionSnapshot,
   StatusValue,
@@ -86,9 +88,26 @@ export function useBookmarks(): () => SectionView<BookmarkData[]> {
   return computed(() => toView<BookmarkData[]>(snap()));
 }
 
-export function useDiagnostics(): () => DiagnosticEventData[] | null {
+export function useDiagnostics(): () => SectionView<DiagnosticEventData[]> {
   const snap = signal<DiagnosticsSnapshot>(nativeApp.initialDiagnostics());
   const stop = nativeApp.onDiagnostics((s) => snap.set(s));
   cleanup(() => stop());
-  return computed(() => snap().events ?? null);
+  return computed(() => {
+    const s = snap();
+    return {
+      status: s.status,
+      refreshing: s.refreshing,
+      canRetry: s.canRetry,
+      error: s.error ?? null,
+      message: s.message ?? null,
+      data: s.events ?? null,
+    };
+  });
+}
+
+export function usePush(): () => SectionView<PushData> {
+  const snap = signal<PushSnapshot>(nativeApp.initialPush());
+  const stop = nativeApp.onPush((s) => snap.set(s));
+  cleanup(() => stop());
+  return computed(() => toView<PushData>(snap()));
 }

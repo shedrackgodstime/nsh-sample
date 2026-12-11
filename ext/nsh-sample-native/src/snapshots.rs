@@ -3,10 +3,9 @@
 //! snapshot verbatim, so TS can never see a state core didn't publish.
 
 use nsh_core::prelude::*;
-use sample_core::DataKey;
 use sample_core::app::{
-    Bookmark, Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, LessonView,
-    Profile, QueryState, Session, Status as CoreStatus,
+    Bookmark, Connectivity, DataKey, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome,
+    LessonView, Profile, PushNotification, PushState, QueryState, Session, Status as CoreStatus,
 };
 
 /// Lifecycle status as TS sees it (string union).
@@ -147,7 +146,40 @@ pub struct DiagnosticEventData {
 
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct DiagnosticsSnapshot {
+    pub status: StatusValue,
+    pub refreshing: bool,
+    pub can_retry: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
     pub events: Option<Vec<DiagnosticEventData>>,
+}
+
+/// A push notification as shown on a debug surface.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct PushNotificationData {
+    pub id: String,
+    pub thread_id: String,
+    pub payload: String,
+}
+
+/// Push facts as shown on screen: everything the host reported.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct PushData {
+    pub token: Option<String>,
+    pub registration_error: Option<String>,
+    pub last_press: Option<PushNotificationData>,
+    pub last_notification: Option<PushNotificationData>,
+}
+
+/// Complete push-section snapshot (standard section shape).
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct PushSnapshot {
+    pub status: StatusValue,
+    pub refreshing: bool,
+    pub can_retry: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    pub data: Option<PushData>,
 }
 
 fn diagnostic_event(event: &DiagnosticEvent) -> DiagnosticEventData {
@@ -183,10 +215,42 @@ pub(crate) fn diagnostics_snapshot(
     state: &QueryState<Vec<DiagnosticEvent>>,
 ) -> DiagnosticsSnapshot {
     DiagnosticsSnapshot {
+        status: status_value(state.status),
+        refreshing: state.refreshing,
+        can_retry: state.can_retry,
+        error: state.error.clone(),
+        message: state.message.clone(),
         events: state
             .data
             .as_ref()
             .map(|events| events.iter().map(diagnostic_event).collect()),
+    }
+}
+
+fn push_notification_data(notification: &PushNotification) -> PushNotificationData {
+    PushNotificationData {
+        id: notification.id.clone(),
+        thread_id: notification.thread_id.clone(),
+        payload: notification.payload.clone(),
+    }
+}
+
+pub(crate) fn push_snapshot(state: &QueryState<PushState>) -> PushSnapshot {
+    PushSnapshot {
+        status: status_value(state.status),
+        refreshing: state.refreshing,
+        can_retry: state.can_retry,
+        error: state.error.clone(),
+        message: state.message.clone(),
+        data: state.data.as_ref().map(|push| PushData {
+            token: push.token.clone(),
+            registration_error: push.registration_error.clone(),
+            last_press: push.last_press.as_ref().map(push_notification_data),
+            last_notification: push
+                .last_notification
+                .as_ref()
+                .map(push_notification_data),
+        }),
     }
 }
 

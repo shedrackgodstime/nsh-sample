@@ -4,7 +4,20 @@
 //! (validate, toggle direction) live here in core — callers send
 //! unconditional intents and render resulting snapshots.
 
-use crate::{AppCore, AppError, AppResult, LessonQuery, ProfileQuery};
+use crate::{AppCore, AppError, AppResult, LessonQuery};
+
+/// Write gate mirroring the read gate: signed-out means
+/// authoritatively no user data to mutate. Reads the maintained
+/// session snapshot (not the store), so a write whose reload
+/// read fails still commits — the failure surfaces on the query,
+/// exactly as the lifecycle proofs pin.
+fn require_signed_in<S: Store>(core: &AppCore<S>) -> AppResult<()> {
+    if core.session.snapshot().data.is_some() {
+        Ok(())
+    } else {
+        Err(AppError::NotSignedIn)
+    }
+}
 use sample_domain::{Bookmark, Profile, Session};
 use sample_storage::Store;
 
@@ -33,6 +46,7 @@ impl<S: Store> AppCore<S> {
     }
 
     pub fn save_profile(&self, profile: &Profile) -> AppResult<()> {
+        require_signed_in(self)?;
         // Validation is a business rule: core owns it, presentation
         // shows the returned message verbatim. Stored trimmed.
         let name = profile.name.trim();
@@ -47,23 +61,24 @@ impl<S: Store> AppCore<S> {
         })?)
     }
 
-    /// Rename the current profile (id preserved from stored state).
+    /// Rename the current profile. The id is never invented: it
+    /// comes from the stored session (creating the profile row on
+    /// first rename after placeholder sign-in), and signed-out
+    /// callers are refused like every other write.
     pub fn rename_profile(&self, name: &str) -> AppResult<()> {
-        let current = self
-            .obs
-            .execute(ProfileQuery)
-            .map_err(AppError::QueryFailed)?
-            .unwrap_or(Profile {
-                id: "u1".to_string(),
-                name: name.to_string(),
-            });
+        require_signed_in(self)?;
+        let session = self
+            .repo
+            .get_session()?
+            .ok_or(AppError::NotSignedIn)?;
         self.save_profile(&Profile {
-            id: current.id,
+            id: session.user_id,
             name: name.to_string(),
         })
     }
 
     pub fn bookmark_lesson(&self, lesson_id: &str) -> AppResult<()> {
+        require_signed_in(self)?;
         // One-off read through the same definition the UI observes:
         // execute() once for validation, no subscription created.
         let view = self
@@ -78,6 +93,7 @@ impl<S: Store> AppCore<S> {
     }
 
     pub fn remove_bookmark(&self, lesson_id: &str) -> AppResult<bool> {
+        require_signed_in(self)?;
         Ok(self.repo.remove_bookmark(lesson_id)?)
     }
 
@@ -86,6 +102,7 @@ impl<S: Store> AppCore<S> {
     /// ("toggle this lesson") and can never disagree with display.
     /// Returns the new bookmarked state.
     pub fn toggle_bookmark(&self, lesson_id: &str) -> AppResult<bool> {
+        require_signed_in(self)?;
         let view = self
             .obs
             .execute(LessonQuery {

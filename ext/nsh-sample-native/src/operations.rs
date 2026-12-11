@@ -5,8 +5,8 @@ use crate::NativeApp;
 use crate::platform;
 use crate::snapshots::{
     BookmarksSnapshot, ConnectivitySnapshot, DiagnosticsSnapshot, LessonsSnapshot, ProfileSnapshot,
-    SessionSnapshot, bookmarks_snapshot, connectivity_snapshot, diagnostics_snapshot,
-    lessons_snapshot, profile_snapshot, session_snapshot,
+    PushSnapshot, SessionSnapshot, bookmarks_snapshot, connectivity_snapshot,
+    diagnostics_snapshot, lessons_snapshot, profile_snapshot, push_snapshot, session_snapshot,
 };
 use nsh_core::prelude::*;
 use std::sync::Arc;
@@ -84,7 +84,26 @@ impl NativeApp {
         listener: Callback<ConnectivitySnapshot>,
     ) -> Stop {
         this.with(|app| {
-            platform::connectivity::start_reporting(app.app.clone(), &app.connectivity_started);
+            let facade = app.app.clone();
+            platform::connectivity::start_reporting(
+                app.app.clone(),
+                &app.connectivity_started,
+                move |pending| {
+                    for kind in pending {
+                        let facade = facade.clone();
+                        spawn(async move {
+                            let _ = match kind {
+                                sample_core::app::PendingRefresh::Profile => {
+                                    facade.refresh_profile().await
+                                }
+                                sample_core::app::PendingRefresh::Lessons => {
+                                    facade.refresh_lessons().await
+                                }
+                            };
+                        });
+                    }
+                },
+            );
             subscribe_section(app.app.connectivity(), connectivity_snapshot, listener)
         })
     }
@@ -92,6 +111,21 @@ impl NativeApp {
     /// Current session snapshot, synchronously; see `initial_profile`.
     pub fn initial_session(&self) -> SessionSnapshot {
         session_snapshot(&self.app.observe_session().snapshot())
+    }
+
+    /// Subscribes to push-state snapshots; see `on_profile`.
+    pub fn on_push(&mut self, listener: Callback<PushSnapshot>) -> Stop {
+        subscribe_section(self.app.observe_push(), push_snapshot, listener)
+    }
+
+    /// Current push snapshot, synchronously; see `initial_profile`.
+    pub fn initial_push(&self) -> PushSnapshot {
+        push_snapshot(&self.app.observe_push().snapshot())
+    }
+
+    /// Retries the session load (the session section's Retry intent).
+    pub fn retry_session(&mut self) {
+        self.app.retry_session();
     }
 
     /// Signs in with a display name (placeholder auth: validates

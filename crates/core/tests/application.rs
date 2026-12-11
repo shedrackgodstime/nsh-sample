@@ -1,9 +1,11 @@
 use sample_core::app::{
-    Lesson, Profile, RemoteData, RemoteFuture, Status, compose_app, compose_with,
+    Connectivity, Lesson, PendingRefresh, Profile, RemoteData, RemoteFuture, Status, compose_app,
+    compose_with,
 };
 use sample_core::{DataKey, DiagnosticCategory, DiagnosticOutcome};
 use sample_storage::MemoryStore;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -110,4 +112,124 @@ fn composition_loads_the_app_and_refresh_is_an_application_operation() {
             && event.operation == "refresh_profile"
             && event.outcome == DiagnosticOutcome::Succeeded
     }));
+}
+
+struct CountingRemote {
+    profile_calls: Arc<AtomicUsize>,
+}
+
+impl RemoteData for CountingRemote {
+    fn fetch_profile(&self) -> RemoteFuture<Profile> {
+        self.profile_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(Profile {
+                id: "u1".to_string(),
+                name: "Updated".to_string(),
+            })
+        })
+    }
+
+    fn fetch_lessons(&self) -> RemoteFuture<Vec<Lesson>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct FailingRemote;
+
+impl RemoteData for FailingRemote {
+    fn fetch_profile(&self) -> RemoteFuture<Profile> {
+        Box::pin(async { Err("net down".to_string()) })
+    }
+
+    fn fetch_lessons(&self) -> RemoteFuture<Vec<Lesson>> {
+        Box::pin(async { Err("net down".to_string()) })
+    }
+}
+
+fn seeded_app<R: RemoteData + 'static>(remote: R) -> sample_core::app::ApplicationWith<Arc<MemoryStore>> {
+    let store = Arc::new(MemoryStore::seeded(
+        Some(sample_core::app::Session {
+            user_id: "u1".to_string(),
+            display_name: "Stored".to_string(),
+        }),
+        Some(Profile {
+            id: "u1".to_string(),
+            name: "Stored".to_string(),
+        }),
+        Vec::new(),
+        Vec::new(),
+    ));
+    compose_with(store, Arc::new(remote))
+}
+
+#[test]
+fn offline_refresh_defers_through_the_facade_and_retries_on_reconnect() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = seeded_app(CountingRemote {
+        profile_calls: calls.clone(),
+    });
+
+    app.set_connectivity(Connectivity::offline());
+    block_on_ready(app.refresh_profile()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "fetch must not run offline");
+    let state = app.observe_profile().snapshot();
+    assert!(state.error.as_deref().unwrap().contains("offline"), "{state:?}");
+    assert!(!state.can_retry, "offline deferral offers no manual retry: {state:?}");
+    assert_eq!(state.data.unwrap().name, "Stored");
+
+    let pending = app.set_connectivity(Connectivity {
+        online: true,
+        expensive: false,
+        constrained: false,
+    });
+    assert_eq!(pending, vec![PendingRefresh::Profile]);
+
+    // The host re-issues parked refreshes (ext spawns this call).
+    block_on_ready(app.refresh_profile()).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(app.observe_profile().snapshot().data.unwrap().name, "Updated");
+}
+
+#[test]
+fn online_fetch_failure_is_retry_eligible_through_the_facade() {
+    // Start from a genuine Error state (reads failing at load):
+    // a refresh failure there must stay retry-eligible, unlike
+    // offline-gated failures which never offer manual retry.
+    let store = Arc::new(MemoryStore::seeded(
+        Some(sample_core::app::Session {
+            user_id: "u1".to_string(),
+            display_name: "Stored".to_string(),
+        }),
+        None,
+        Vec::new(),
+        Vec::new(),
+    ));
+    store.set_fail_reads(true);
+    let app = compose_with(store.clone(), Arc::new(FailingRemote));
+    let initial = app.observe_profile().snapshot();
+    assert_eq!(initial.status, Status::Error, "{initial:?}");
+    assert!(initial.can_retry, "{initial:?}");
+    store.set_fail_reads(false);
+
+    block_on_ready(app.refresh_profile()).unwrap();
+    let state = app.observe_profile().snapshot();
+    assert_eq!(state.status, Status::Error);
+    assert_eq!(state.error.as_deref(), Some("net down"));
+    assert!(state.can_retry, "genuine failure with no usable data offers retry: {state:?}");
+}
+
+#[test]
+fn rename_requires_a_session_and_never_invents_identity() {
+    let app = compose_app();
+    let err = app.save_profile("Bello").unwrap_err();
+    assert!(
+        err.to_string().contains("sign in"),
+        "signed-out write refused like reads: {err}"
+    );
+
+    app.sign_in("Amina").unwrap();
+    app.save_profile("Bello").unwrap();
+    let profile = app.observe_profile().snapshot().data.expect("profile created by rename");
+    assert_eq!(profile.id, "amina", "id derives from the session, never invented");
+    assert_eq!(profile.name, "Bello");
 }

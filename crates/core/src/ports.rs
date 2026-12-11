@@ -60,8 +60,12 @@ impl Connectivity {
     pub fn label(&self) -> String {
         if !self.online {
             "Offline".to_string()
+        } else if self.constrained && self.expensive {
+            "Online · metered · constrained".to_string()
         } else if self.constrained {
             "Online · constrained".to_string()
+        } else if self.expensive {
+            "Online · metered".to_string()
         } else {
             "Online".to_string()
         }

@@ -160,8 +160,9 @@ fn connectivity_label_is_semantic_only_and_push_events_recorded() {
     assert_eq!(Connectivity::new(true, false, false).label(), "Online");
     assert_eq!(
         Connectivity::new(true, true, true).label(),
-        "Online · constrained"
+        "Online · metered · constrained"
     );
+    assert_eq!(Connectivity::new(true, true, false).label(), "Online · metered");
 
     let core = loaded();
     core.on_push_registration_failed("service unavailable".to_string());
@@ -176,7 +177,7 @@ fn connectivity_label_is_semantic_only_and_push_events_recorded() {
         payload: "{\"msg\":\"hi\"}".to_string(),
     };
     core.on_push_press(press.clone());
-    assert_eq!(core.last_push_press(), Some(press));
+    assert_eq!(core.last_push_press(), Some(press.clone()));
 
     let note = sample_core::PushNotification {
         id: "n2".to_string(),
@@ -184,7 +185,14 @@ fn connectivity_label_is_semantic_only_and_push_events_recorded() {
         payload: "{}".to_string(),
     };
     core.on_push_notification(note.clone());
-    assert_eq!(core.last_push_notification(), Some(note));
+    assert_eq!(core.last_push_notification(), Some(note.clone()));
+
+    // The same facts are one observable snapshot, not invisible slots.
+    let push = core.observe_push().snapshot();
+    let data = push.data.expect("push state seeded");
+    assert_eq!(data.registration_error.as_deref(), Some("service unavailable"));
+    assert_eq!(data.last_press, Some(press));
+    assert_eq!(data.last_notification, Some(note));
 }
 
 #[test]

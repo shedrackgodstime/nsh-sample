@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 sample-domain = { path = "../domain" }
 sample-storage = { path = "../storage" }
+futures-timer = "3"
 tokio = { version = "1", features = ["sync"], optional = true }
 
 [features]

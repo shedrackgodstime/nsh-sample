@@ -185,6 +185,32 @@ if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/host
   violation "host.rs branches (composition only, no policy)"
 fi
 
+# 19. Pages/services never gate rendering on snapshot data
+#     presence (that collapses Error into signed-out/empty and
+#     hides failures). State policy belongs to DataSlot; the
+#     App.tsx shell's page selection by data presence is the one
+#     sanctioned mapping point, with Error presentation owned by
+#     the page it lands on (LoginPage retry affordance).
+if grep -rnE '\.data != null|\.data == null' src/pages src/services; then
+  violation "pages/services gate on data presence (state policy belongs in DataSlot/shell mapping)"
+fi
+
+# 20. Core vocabularies are compared as generated typed unions,
+#     never as re-declared string literals.
+# Page-local tab ids narrowing (tab === "...") is page vocabulary,
+# not category comparison; category fields must compare typed.
+if grep -rnE '=== "(query|repository|runtime)"' src \
+  | grep -vE 'tab ===|selected\(\) ==='; then
+  violation "core category vocabulary re-declared as TS literals (compare the generated union)"
+fi
+
+# 21. No ternary copy literals on the diagnostics surface or the
+#     shell: displayed sentences come from core snapshots
+#     (style-variant values like "primary" are not copy).
+if grep -rnE '\? "[A-Z(]' src/pages/Diagnostics.tsx App.tsx; then
+  violation "UI invents ternary copy (messages are core-owned)"
+fi
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi

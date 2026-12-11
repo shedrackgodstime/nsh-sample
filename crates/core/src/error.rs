@@ -35,6 +35,10 @@ pub enum AppError {
     CommitFailed(String),
     /// A one-off internal read (`execute`) failed.
     QueryFailed(String),
+    /// The operation requires a signed-in session (writes gate
+    /// exactly like reads: signed-out means authoritatively no
+    /// user data to mutate, whatever an earlier session left).
+    NotSignedIn,
     /// Input failed a core validation rule. Message is the rule,
     /// stated by core — presentation shows it verbatim.
     Validation(String),
@@ -47,6 +51,7 @@ impl fmt::Display for AppError {
             AppError::LessonNotFound(id) => {
                 write!(f, "lesson '{id}' is not in the local store")
             }
+            AppError::NotSignedIn => write!(f, "sign in to continue"),
             AppError::CommitFailed(msg)
             | AppError::QueryFailed(msg)
             | AppError::Validation(msg) => write!(f, "{msg}"),

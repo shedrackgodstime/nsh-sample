@@ -39,12 +39,24 @@ use sample_storage::Store;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Connectivity-fed state: latest reported fact plus refresh
-/// fetchers deferred while offline (retried on reconnect).
+/// Refresh fetchers deferred while offline (retried on
+/// reconnect). The connectivity fact itself lives only in the
+/// connectivity query — there is no second copy to drift.
 pub(crate) struct ConnState {
-    pub(crate) latest: Option<Connectivity>,
     pub(crate) pending_lessons: Option<Arc<dyn Fn() -> Result<Vec<Lesson>, String> + Send + Sync>>,
     pub(crate) pending_profile: Option<Arc<dyn Fn() -> Result<Profile, String> + Send + Sync>>,
+}
+
+/// Everything the host has ever reported about push, as one
+/// observable snapshot: the token, the last registration error,
+/// and the last press/notification. Inbound setters publish it;
+/// nobody needs a side channel to learn what the slots hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PushState {
+    pub token: Option<String>,
+    pub registration_error: Option<String>,
+    pub last_press: Option<PushNotification>,
+    pub last_notification: Option<PushNotification>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -64,10 +76,7 @@ pub struct AppCore<S: Store> {
     connectivity: ObservableQuery<Connectivity>,
     conn: Arc<Mutex<ConnState>>,
     push_registrar: Mutex<Option<Arc<dyn PushRegistrar>>>,
-    push_token: Mutex<Option<String>>,
-    push_error: Mutex<Option<String>>,
-    last_push_press: Mutex<Option<PushNotification>>,
-    last_push_notification: Mutex<Option<PushNotification>>,
+    push: ObservableQuery<PushState>,
 }
 
 impl<S: Store> AppCore<S> {
@@ -81,6 +90,11 @@ impl<S: Store> AppCore<S> {
         ));
         let obs = QueryManager::new(repo.clone(), bus);
 
+        let push = ObservableQuery::new();
+        push.compute_next(Ok(Some(PushState::default())), None);
+        if let Some(notification) = push.activate_pending() {
+            push.dispatch(notification);
+        }
         let session = obs.observe(SessionQuery);
         let profile = obs.observe(ProfileQuery);
         let lessons = obs.observe(LessonsQuery);
@@ -96,15 +110,11 @@ impl<S: Store> AppCore<S> {
             bookmarks,
             connectivity: ObservableQuery::new(),
             conn: Arc::new(Mutex::new(ConnState {
-                latest: None,
                 pending_lessons: None,
                 pending_profile: None,
             })),
             push_registrar: Mutex::new(None),
-            push_token: Mutex::new(None),
-            push_error: Mutex::new(None),
-            last_push_press: Mutex::new(None),
-            last_push_notification: Mutex::new(None),
+            push,
         }
     }
 
@@ -121,12 +131,7 @@ impl<S: Store> AppCore<S> {
     /// it to connectivity observers, and — on an offline→online
     /// transition — retries refreshes deferred while offline.
     pub fn set_connectivity(&self, next: Connectivity) {
-        let was_offline = {
-            let mut state = lock(&self.conn);
-            let was = state.latest.as_ref().map(|c| !c.online).unwrap_or(false);
-            state.latest = Some(next.clone());
-            was
-        };
+        let was_offline = self.known_offline();
         self.connectivity.compute_next(Ok(Some(next.clone())), None);
         if let Some(notification) = self.connectivity.activate_pending() {
             self.connectivity.dispatch(notification);
@@ -148,9 +153,9 @@ impl<S: Store> AppCore<S> {
     /// Whether the host has reported no network route. Unknown
     /// (not yet reported) counts as online: the request probes.
     pub fn known_offline(&self) -> bool {
-        lock(&self.conn)
-            .latest
-            .as_ref()
+        self.connectivity
+            .snapshot()
+            .data
             .map(|c| !c.online)
             .unwrap_or(false)
     }
@@ -169,43 +174,98 @@ impl<S: Store> AppCore<S> {
         }
     }
 
+    /// The push-state query: every push fact the host has ever
+    /// reported, as one observable snapshot (seeded Ready-empty).
+    pub fn observe_push(&self) -> ObservableQuery<PushState> {
+        self.push.clone()
+    }
+
+    fn publish_push(&self, update: impl FnOnce(&mut PushState)) {
+        let mut next = self.push.snapshot().data.unwrap_or_default();
+        update(&mut next);
+        self.push.compute_next(Ok(Some(next)), None);
+        if let Some(notification) = self.push.activate_pending() {
+            self.push.dispatch(notification);
+        }
+    }
+
     /// Inbound port: the host adapter delivers the push token.
     pub fn on_push_token(&self, token: String) {
-        *lock(&self.push_token) = Some(token);
+        self.publish_push(|state| state.token = Some(token));
+        self.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "push_token",
+            DiagnosticOutcome::Succeeded,
+            Vec::new(),
+            None,
+        );
     }
 
     pub fn push_token(&self) -> Option<String> {
-        lock(&self.push_token).clone()
+        self.push.snapshot().data.and_then(|state| state.token)
     }
 
     /// Inbound port: the host reports a registration failure
     /// (message verbatim from the platform service).
     pub fn on_push_registration_failed(&self, message: String) {
-        *lock(&self.push_error) = Some(message);
+        self.publish_push(|state| state.registration_error = Some(message));
+        self.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "push_registration_failed",
+            DiagnosticOutcome::Failed,
+            Vec::new(),
+            None,
+        );
     }
 
     pub fn push_registration_error(&self) -> Option<String> {
-        lock(&self.push_error).clone()
+        self.push
+            .snapshot()
+            .data
+            .and_then(|state| state.registration_error)
     }
 
     /// Inbound port: the user pressed a notification.
     pub fn on_push_press(&self, notification: PushNotification) {
-        *lock(&self.last_push_press) = Some(notification);
+        self.publish_push(|state| state.last_press = Some(notification));
+        self.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "push_press",
+            DiagnosticOutcome::Succeeded,
+            Vec::new(),
+            None,
+        );
     }
 
     pub fn last_push_press(&self) -> Option<PushNotification> {
-        lock(&self.last_push_press).clone()
+        self.push.snapshot().data.and_then(|state| state.last_press)
     }
 
     /// Inbound port: a notification arrived in front (or woke the
     /// app in the background — recorded identically; handling
     /// policy is a feature decision in core services).
     pub fn on_push_notification(&self, notification: PushNotification) {
-        *lock(&self.last_push_notification) = Some(notification);
+        self.publish_push(|state| state.last_notification = Some(notification));
+        self.record_diagnostic(
+            DiagnosticCategory::Runtime,
+            "push_notification",
+            DiagnosticOutcome::Succeeded,
+            Vec::new(),
+            None,
+        );
     }
 
     pub fn last_push_notification(&self) -> Option<PushNotification> {
-        lock(&self.last_push_notification).clone()
+        self.push
+            .snapshot()
+            .data
+            .and_then(|state| state.last_notification)
+    }
+
+    /// Reload the session query now (the retry intent behind the
+    /// session section's Retry affordance).
+    pub fn reload_session(&self) {
+        self.obs.load(&self.session);
     }
 
     /// Store-first initial load of every section.
@@ -307,14 +367,24 @@ impl<S: Store> Query<Repository<S>, DataKey> for ProfileQuery {
     }
 
     fn empty_message(&self) -> Option<String> {
-        Some("No profile saved yet".to_string())
+        // True whether signed out (gated) or simply no row stored:
+        // the message must never assert which.
+        Some("No profile available".to_string())
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Profile>, String> {
-        if !signed_in(repo)? {
-            return Ok(None);
-        }
         let started = Instant::now();
+        match signed_in(repo) {
+            Ok(false) => {
+                repo.record_query("profile", true, started.elapsed());
+                return Ok(None);
+            }
+            Ok(true) => {}
+            Err(e) => {
+                repo.record_query("profile", false, started.elapsed());
+                return Err(e);
+            }
+        }
         let result = repo.get_profile().map_err(|e| e.to_string());
         repo.record_query("profile", result.is_ok(), started.elapsed());
         result
@@ -331,10 +401,18 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonsQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<LessonView>>, String> {
-        if !signed_in(repo)? {
-            return Ok(None);
-        }
         let started = Instant::now();
+        match signed_in(repo) {
+            Ok(false) => {
+                repo.record_query("lessons", true, started.elapsed());
+                return Ok(None);
+            }
+            Ok(true) => {}
+            Err(e) => {
+                repo.record_query("lessons", false, started.elapsed());
+                return Err(e);
+            }
+        }
         let result = (|| {
             let lessons = repo.get_lessons().map_err(|e| e.to_string())?;
             let bookmarks = repo.get_bookmarks().map_err(|e| e.to_string())?;
@@ -367,10 +445,18 @@ impl<S: Store> Query<Repository<S>, DataKey> for BookmarksQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<Vec<Bookmark>>, String> {
-        if !signed_in(repo)? {
-            return Ok(None);
-        }
         let started = Instant::now();
+        match signed_in(repo) {
+            Ok(false) => {
+                repo.record_query("bookmarks", true, started.elapsed());
+                return Ok(None);
+            }
+            Ok(true) => {}
+            Err(e) => {
+                repo.record_query("bookmarks", false, started.elapsed());
+                return Err(e);
+            }
+        }
         let result = repo.get_bookmarks().map(Some).map_err(|e| e.to_string());
         repo.record_query("bookmarks", result.is_ok(), started.elapsed());
         result
@@ -395,10 +481,18 @@ impl<S: Store> Query<Repository<S>, DataKey> for LessonQuery {
     }
 
     fn execute(&self, repo: &Repository<S>) -> Result<Option<LessonView>, String> {
-        if !signed_in(repo)? {
-            return Ok(None);
-        }
         let started = Instant::now();
+        match signed_in(repo) {
+            Ok(false) => {
+                repo.record_query("lesson", true, started.elapsed());
+                return Ok(None);
+            }
+            Ok(true) => {}
+            Err(e) => {
+                repo.record_query("lesson", false, started.elapsed());
+                return Err(e);
+            }
+        }
         let result = (|| {
             let lesson = repo.get_lesson(&self.id).map_err(|e| e.to_string())?;
             Ok(match lesson {

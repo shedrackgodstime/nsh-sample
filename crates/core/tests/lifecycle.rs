@@ -105,7 +105,7 @@ fn initial_load_data_empty_and_list_semantics() {
     // to authoritatively Empty — never Loading, never Ready-empty.
     let empty = AppCore::new(Arc::new(MemoryStore::new()));
     empty.load_initial();
-    check(&empty.observe_profile().snapshot(), Status::Empty, false, false, false, None, Some("No profile saved yet"));
+    check(&empty.observe_profile().snapshot(), Status::Empty, false, false, false, None, Some("No profile available"));
     check(&empty.observe_lessons().snapshot(), Status::Empty, false, false, false, None, None);
     check(&empty.observe_bookmarks().snapshot(), Status::Empty, false, false, false, None, None);
 
@@ -158,9 +158,9 @@ fn begin_and_fail_refresh_from_each_state() {
     empty.load_initial();
     let p = empty.observe_profile();
     let token = p.begin_refresh();
-    check(&p.snapshot(), Status::Empty, true, false, false, None, Some("No profile saved yet"));
+    check(&p.snapshot(), Status::Empty, true, false, false, None, Some("No profile available"));
     p.fail_refresh(token, "net down".to_string());
-    check(&p.snapshot(), Status::Empty, false, false, false, Some("net down"), Some("No profile saved yet"));
+    check(&p.snapshot(), Status::Empty, false, false, false, Some("net down"), Some("No profile available"));
 
     // Error → Loading+refreshing (error cleared) → Error
     let store = seeded();
@@ -278,7 +278,7 @@ fn subscribe_replays_current_state_in_every_status() {
     let empty = AppCore::new(Arc::new(MemoryStore::new()));
     empty.load_initial();
     let (log, _s) = recorder(&empty.observe_profile());
-    check(&log.lock().unwrap()[0], Status::Empty, false, false, false, None, Some("No profile saved yet"));
+    check(&log.lock().unwrap()[0], Status::Empty, false, false, false, None, Some("No profile available"));
 
     // Error
     let store = seeded();

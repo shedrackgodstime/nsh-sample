@@ -3,12 +3,13 @@
 
 mod application;
 mod composition;
-pub mod demo;
+pub(crate) mod demo;
 
 pub use crate::{
-    AppError, AppResult, Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome,
-    ObservableQuery, PushNotification, PushRegistrar, QueryState, Status,
+    AppError, AppResult, Connectivity, DataKey, DiagnosticCategory, DiagnosticEvent,
+    DiagnosticOutcome, ObservableQuery, PushNotification, PushRegistrar, PushState, QueryState,
+    Status,
 };
-pub use application::{ApplicationWith, RemoteData, RemoteFuture};
+pub use application::{ApplicationWith, PendingRefresh, RemoteData, RemoteFuture};
 pub use composition::{ComposedApp, compose_app, compose_with};
 pub use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};

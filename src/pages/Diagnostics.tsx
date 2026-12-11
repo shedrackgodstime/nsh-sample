@@ -1,24 +1,29 @@
 import { computed, signal, Text, View } from "nsh";
 import { Button } from "../ui/button";
+import { DataSlot } from "../ui/data-slot";
 import {
   useBookmarks,
   useConnectivity,
   useDiagnostics,
   useLessons,
   useProfile,
+  usePush,
 } from "../services/sections";
 
 type DiagnosticsTab =
   | "overview"
-  | "queries"
+  | "query"
   | "repository"
   | "runtime"
   | "events"
   | "performance";
 
+// Tab ids for the three category tabs ARE the generated category
+// union values: filtering compares typed unions, never literals
+// re-declared in TS.
 const TABS: { id: DiagnosticsTab; label: string }[] = [
   { id: "overview", label: "Overview" },
-  { id: "queries", label: "Queries" },
+  { id: "query", label: "Queries" },
   { id: "repository", label: "Repository" },
   { id: "runtime", label: "Runtime" },
   { id: "events", label: "Events" },
@@ -27,27 +32,19 @@ const TABS: { id: DiagnosticsTab; label: string }[] = [
 
 export function Diagnostics(props: { onClose: () => void }) {
   const selected = signal<DiagnosticsTab>("overview");
-  const events = useDiagnostics();
+  const diagnostics = useDiagnostics();
   const profile = useProfile();
   const lessons = useLessons();
   const bookmarks = useBookmarks();
   const connectivity = useConnectivity();
+  const push = usePush();
 
   const visibleEvents = computed(() => {
-    const all = events();
-    if (all == null) return null;
+    const all = diagnostics().data ?? [];
     const tab = selected();
     const filtered =
-      tab === "repository" || tab === "runtime" || tab === "queries"
-        ? all.filter((event) => {
-            const category =
-              tab === "queries"
-                ? "query"
-                : tab === "repository"
-                  ? "repository"
-                  : "runtime";
-            return event.category === category;
-          })
+      tab === "query" || tab === "repository" || tab === "runtime"
+        ? all.filter((event) => event.category === tab)
         : tab === "performance"
           ? all.filter((event) => event.durationMs != null)
           : all;
@@ -95,68 +92,89 @@ export function Diagnostics(props: { onClose: () => void }) {
         </Each>
       </View>
 
-      <If when={selected() === "overview" || selected() === "queries"}>
+      <If when={selected() === "overview" || selected() === "query"}>
         <View class="gap-2 rounded-lg border border-border p-3">
           <Text class="font-semibold text-foreground">Current query state</Text>
           <Text class="text-sm text-muted-foreground">
             Profile: {profile().status}
-            {profile().error != null ? " (error present)" : ""}
           </Text>
+          <If when={profile().error != null}>
+            <Text class="text-sm text-destructive">{profile().error}</Text>
+          </If>
           <Text class="text-sm text-muted-foreground">
             Lessons: {lessons().status}
-            {lessons().error != null ? " (error present)" : ""}
           </Text>
+          <If when={lessons().error != null}>
+            <Text class="text-sm text-destructive">{lessons().error}</Text>
+          </If>
           <Text class="text-sm text-muted-foreground">
             Bookmarks: {bookmarks().status}
-            {bookmarks().error != null ? " (error present)" : ""}
           </Text>
+          <If when={bookmarks().error != null}>
+            <Text class="text-sm text-destructive">{bookmarks().error}</Text>
+          </If>
           <Text class="text-sm text-muted-foreground">
             Connectivity: {connectivity().data?.label ?? connectivity().status}
           </Text>
+          <If when={push().data?.token != null}>
+            <Text class="text-sm text-muted-foreground">
+              Push token registered
+            </Text>
+          </If>
+          <If when={push().data?.registrationError != null}>
+            <Text class="text-sm text-destructive">
+              {push().data?.registrationError}
+            </Text>
+          </If>
+          <If when={push().data?.lastPress != null}>
+            <Text class="text-sm text-muted-foreground">
+              Last press: {push().data?.lastPress?.id}
+            </Text>
+          </If>
+          <If when={push().data?.lastNotification != null}>
+            <Text class="text-sm text-muted-foreground">
+              Last notification: {push().data?.lastNotification?.id}
+            </Text>
+          </If>
         </View>
       </If>
 
       <If when={selected() === "overview"}>
-        <Text class="text-sm text-muted-foreground">
-          {events() == null
-            ? "Diagnostics feed initializing."
-            : `${events()!.length} recent event(s) retained.`}
-        </Text>
+        <If when={(diagnostics().data?.length ?? 0) > 0}>
+          <Text class="text-sm text-muted-foreground">
+            {diagnostics().data!.length} recent event(s) retained.
+          </Text>
+        </If>
       </If>
 
       <View class="min-h-0 flex-1 gap-2 overflow-y-auto">
-        <If when={visibleEvents() == null}>
-          <Text class="text-sm text-muted-foreground">
-            Diagnostics feed is initializing.
-          </Text>
-        </If>
-        <If when={visibleEvents() != null && visibleEvents()!.length === 0}>
-          <Text class="text-sm text-muted-foreground">
-            No events recorded for this view yet.
-          </Text>
-        </If>
-        <If when={visibleEvents() != null}>
-          <Each of={visibleEvents()!}>
-            {(event) => (
-              <View class="gap-1 rounded-lg border border-border p-3">
-                <Text class="text-sm font-medium text-foreground">
-                  #{event().sequence} · {event().category} / {event().operation}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {event().outcome} · +{event().elapsedMs} ms
-                  {event().durationMs == null
-                    ? ""
-                    : ` · ${event().durationMs} ms`}
-                </Text>
-                <If when={event().changedKeys.length > 0}>
-                  <Text class="text-xs text-muted-foreground">
-                    Changed: {event().changedKeys.join(", ")}
+        <DataSlot snapshot={diagnostics}>
+          <View class="gap-2">
+            <Each of={visibleEvents()}>
+              {(event) => (
+                <View class="gap-1 rounded-lg border border-border p-3">
+                  <Text class="text-sm font-medium text-foreground">
+                    #{event().sequence} · {event().category} /{" "}
+                    {event().operation}
                   </Text>
-                </If>
-              </View>
-            )}
-          </Each>
-        </If>
+                  <Text class="text-xs text-muted-foreground">
+                    {event().outcome} · +{event().elapsedMs} ms
+                  </Text>
+                  <If when={event().durationMs != null}>
+                    <Text class="text-xs text-muted-foreground">
+                      Duration: {event().durationMs} ms
+                    </Text>
+                  </If>
+                  <If when={event().changedKeys.length > 0}>
+                    <Text class="text-xs text-muted-foreground">
+                      Changed: {event().changedKeys.join(", ")}
+                    </Text>
+                  </If>
+                </View>
+              )}
+            </Each>
+          </View>
+        </DataSlot>
       </View>
     </View>
   );

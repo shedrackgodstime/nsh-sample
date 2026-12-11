@@ -6,7 +6,7 @@
 use crate::Application;
 use nsh_core::platform::Network;
 use nsh_core::prelude::*;
-use sample_core::app::Connectivity;
+use sample_core::app::{Connectivity, PendingRefresh};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -23,11 +23,19 @@ pub(crate) fn core_connectivity(network: Network) -> Connectivity {
 /// route changes and pushes the fact into core. Started once, on
 /// first connectivity subscription (the effect needs a reactive
 /// context, which a TS subscription call provides).
-pub(crate) fn start_reporting(app: Arc<Application>, started: &AtomicBool) {
-    if started.swap(true, Ordering::SeqCst) {
+pub(crate) fn start_reporting(
+    app: Arc<Application>,
+    started: &AtomicBool,
+    on_pending: impl Fn(Vec<PendingRefresh>) + 'static,
+) {
+    if started.load(Ordering::SeqCst) {
         return;
     }
     effect(move || {
-        app.set_connectivity(core_connectivity(network()));
+        let pending = app.set_connectivity(core_connectivity(network()));
+        on_pending(pending);
     });
+    // Flag only after the effect exists: a panic while creating it
+    // must not permanently disable reporting (retry next subscribe).
+    started.store(true, Ordering::SeqCst);
 }

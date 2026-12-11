@@ -46,7 +46,8 @@ function DefaultSkeleton() {
  *   the core message when present
  * - ready → children, plus refreshing indicator and inline error
  *   line from the snapshot — data never blanks
- * - empty → the core message, nothing invented
+ * - empty → the core message (plus the refreshing indicator while
+ *   a refresh runs — empty-with-refreshing must stay visible)
  * - error (no usable data) → core error text, and a small ghost
  *   Retry *only* when the snapshot says a manual retry applies
  *   (`canRetry`) — offline/auto-recovered failures never show one
@@ -84,9 +85,22 @@ export function DataSlot<T>(props: {
       </If>
 
       <If when={status() === "empty"}>
-        <View class={SHELL}>
-          <If when={view().message != null}>
+        <View class={`${SHELL} gap-2`}>
+          <If when={!view().refreshing && view().message != null}>
             <Text class="text-sm text-muted-foreground">{view().message}</Text>
+          </If>
+          <If when={view().refreshing}>
+            <View class="flex-row items-center gap-2">
+              <View class="size-2 rounded-full bg-primary" />
+              <If when={view().message != null}>
+                <Text class="text-sm text-muted-foreground">
+                  {view().message}
+                </Text>
+              </If>
+            </View>
+          </If>
+          <If when={view().error != null}>
+            <Text class="text-sm text-destructive">{view().error}</Text>
           </If>
         </View>
       </If>

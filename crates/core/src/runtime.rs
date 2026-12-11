@@ -16,6 +16,9 @@ use sample_storage::Store;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// The one offline message every refresh path reports.
+pub(crate) const OFFLINE_MESSAGE: &str = "offline: no network route";
+
 impl<S: Store> AppCore<S> {
     pub fn refresh_lessons(
         &self,
@@ -39,7 +42,7 @@ impl<S: Store> AppCore<S> {
             let token = self.lessons.begin_refresh();
             lock(&self.conn).pending_lessons = Some(fetch);
             self.lessons
-                .fail_refresh_no_retry(token, "offline: no network route".to_string());
+                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
             return Ok(());
         }
         // Manual token flow (not obs.refresh): fetch/commit speak in
@@ -87,7 +90,7 @@ impl<S: Store> AppCore<S> {
             let token = self.profile.begin_refresh();
             lock(&self.conn).pending_profile = Some(fetch);
             self.profile
-                .fail_refresh_no_retry(token, "offline: no network route".to_string());
+                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
             return Ok(());
         }
         let fetch2 = fetch.clone();
@@ -123,8 +126,8 @@ impl<S: Store> AppCore<S> {
         let token = self.lessons.begin_refresh();
         if self.known_offline() {
             self.lessons
-                .fail_refresh_no_retry(token, "offline: no network route".to_string());
-            Err("offline: no network route".to_string())
+                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
+            Err(OFFLINE_MESSAGE.to_string())
         } else {
             Ok(token)
         }
@@ -134,15 +137,19 @@ impl<S: Store> AppCore<S> {
         let token = self.profile.begin_refresh();
         if self.known_offline() {
             self.profile
-                .fail_refresh_no_retry(token, "offline: no network route".to_string());
-            Err("offline: no network route".to_string())
+                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
+            Err(OFFLINE_MESSAGE.to_string())
         } else {
             Ok(token)
         }
     }
 
+    /// Report a failed async fetch/commit. Retry-eligible by the
+    /// frozen rule (nothing usable exists): the same semantics the
+    /// sync path gets from `fail_refresh`. Offline-gated begins
+    /// above are the only no-retry failures (reconnect retries).
     pub fn fail_lessons_refresh(&self, token: u64, message: String) {
-        self.lessons.fail_refresh_no_retry(token, message);
+        self.lessons.fail_refresh(token, message);
     }
 
     pub fn commit_lessons(&self, lessons: Vec<Lesson>) -> AppResult<()> {
@@ -154,7 +161,7 @@ impl<S: Store> AppCore<S> {
     }
 
     pub fn fail_profile_refresh(&self, token: u64, message: String) {
-        self.profile.fail_refresh_no_retry(token, message);
+        self.profile.fail_refresh(token, message);
     }
 
     pub fn commit_profile(&self, profile: Profile) -> AppResult<()> {
