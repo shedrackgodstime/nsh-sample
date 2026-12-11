@@ -36,7 +36,12 @@ store and real remote. The NSH adapter depends only on the app API and translate
 it to JS and NSH platform capabilities.
 
 `scripts/check-boundaries.sh` enforces the layer boundaries, including a
-single-function, branch-free, 20-line limit for core composition.
+single-function, branch-free, 40-line limit for core composition.
+
+Rule 0 of that script is the prevention ratchet over `docs/PROBLEMS.md`:
+known defects are listed in `scripts/prevention-baseline.txt` and print as
+`KNOWN VIOLATION [P-xx]`; unlisted recurrence, stale baselines, and state
+inventory drift fail CI until the ledger tells the truth.
 
 The root Cargo workspace contains only pure Rust crates, so their tests do not
 require the NSH toolchain. The NSH extension is an independent nshm crate.
