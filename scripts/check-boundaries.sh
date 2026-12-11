@@ -64,7 +64,7 @@ if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots.
   candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots.rs"
 fi
 grep -q "if !cfg!(debug_assertions)" crates/core/src/diagnostics/mod.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/diagnostics/mod.rs"
-if grep -q "push_token" crates/core/src/lib.rs 2>/dev/null && ! grep -q "push_token" ext/nsh-sample-native/src/operations.rs 2>/dev/null; then
+if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -q "on_push" ext/nsh-sample-native/src/operations.rs 2>/dev/null; then
   candidate "push-invisible:crates/core/src/lib.rs"
 fi
 grep -qi "offline" crates/core/tests/application.rs 2>/dev/null || candidate "facade-offline-proof:crates/core/tests/application.rs"
@@ -237,7 +237,7 @@ if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
 fi
 
 # 16. Ext reaches core only through the application facade.
-if grep -rn "AppCore" ext/nsh-sample-native/src; then
+if grep -rnE "AppCore|sample_core::(DataKey|Repository|Store|QueryManager)" ext/nsh-sample-native/src; then
   violation "ext bypasses the application facade (use sample_core::app)"
 fi
 

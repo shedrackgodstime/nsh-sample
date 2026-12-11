@@ -139,14 +139,6 @@ export function Diagnostics(props: { onClose: () => void }) {
         </View>
       </If>
 
-      <If when={selected() === "overview"}>
-        <If when={(diagnostics().data?.length ?? 0) > 0}>
-          <Text class="text-sm text-muted-foreground">
-            {diagnostics().data!.length} recent event(s) retained.
-          </Text>
-        </If>
-      </If>
-
       <View class="min-h-0 flex-1 gap-2 overflow-y-auto">
         <DataSlot snapshot={diagnostics}>
           <View class="gap-2">
