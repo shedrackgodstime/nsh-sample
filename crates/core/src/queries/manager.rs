@@ -22,6 +22,14 @@ pub(super) struct Registered<K> {
 pub(super) struct ManagerInner<R, K> {
     pub(super) repo: Arc<R>,
     pub(super) queries: Mutex<Vec<Registered<K>>>,
+    // Serializes the prepare+activate phases of `run` across
+    // concurrent publishers. A loader reads the repository first and
+    // computes its next state second; without this lock a preempted
+    // loader could swap a stale read in after a newer commit already
+    // activated, making subscribers observe time go backwards.
+    // Notify stays outside the lock so listeners may still write
+    // other queries synchronously (see the delivery contract).
+    pub(super) run_lock: Mutex<()>,
     // Erased subscription guard: keeps the change source subscribed
     // for the manager's lifetime, whatever its concrete type.
     pub(super) _bus_sub: Mutex<Option<Box<dyn Any + Send>>>,
@@ -61,6 +69,7 @@ where
         let inner = Arc::new(ManagerInner {
             repo,
             queries: Mutex::new(Vec::new()),
+            run_lock: Mutex::new(()),
             _bus_sub: Mutex::new(None),
         });
         let weak: Weak<ManagerInner<R, K>> = Arc::downgrade(&inner);
@@ -95,13 +104,21 @@ where
     /// Prepare all, activate all, then notify — subscribers never
     /// observe a torn mix of new and stale sections.
     pub(super) fn run(&self, regs: &[(Prepare, Activate, Notify)]) {
-        for (prepare, _, _) in regs {
-            prepare();
-        }
         let mut pending = Vec::new();
-        for (_, activate, notify) in regs {
-            if let Some(notification) = activate() {
-                pending.push((notify.clone(), notification));
+        {
+            // Prepare reads the repository, activate swaps the result
+            // in. Holding `run_lock` across both makes the pair one
+            // serialized step: every prepare re-reads the repository
+            // only after the previous publisher has activated, so a
+            // stale read can never overwrite a newer state.
+            let _run = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
+            for (prepare, _, _) in regs {
+                prepare();
+            }
+            for (_, activate, notify) in regs {
+                if let Some(notification) = activate() {
+                    pending.push((notify.clone(), notification));
+                }
             }
         }
         for (notify, notification) in pending {
