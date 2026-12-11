@@ -62,9 +62,9 @@
 //!    commit path (one line). `QueryManager::new_with_source` /
 //!    `::new` are the two wirings.
 //!
-//! The sample `Repository`/`Store` in this workspace are this app's
-//! own implementations of that contract, used as test fixtures —
-//! a host project substitutes its pair instead of adopting them.
+//! This layer ships no repository of its own: a host project supplies
+//! its pair and keeps it. The sample app's pair is one implementation
+//! of that contract; this crate does not require it.
 //! See `tests/reuse.rs` for a complete consumer-side example against
 //! a dummy repository — the same code an app writes against its real
 //! repository.
