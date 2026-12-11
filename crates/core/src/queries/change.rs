@@ -63,9 +63,14 @@ pub struct Subscription<K> {
 
 impl<K> Drop for Subscription<K> {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.bus.inner.lock() {
-            inner.listeners.retain(|(id, _)| *id != self.id);
-        }
+        // Recover from a poisoned lock like the rest of the layer: a
+        // panicked publisher must not leak this listener forever.
+        let mut inner = self
+            .bus
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        inner.listeners.retain(|(id, _)| *id != self.id);
     }
 }
 
@@ -129,7 +134,61 @@ impl<K> ChangeBus<K> {
             (change, listeners)
         };
         for listener in listeners {
-            listener(&change);
+            // Isolate listeners from each other exactly like query
+            // dispatch: one panicking listener must not stop the
+            // others or unwind the writer that already committed.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(&change);
+            }));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_panicking_listener_does_not_stop_others_or_the_publisher() {
+        let bus = ChangeBus::<String>::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _bad = bus.subscribe(|_| panic!("listener failure"));
+        let _good = bus.subscribe({
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        bus.publish(vec!["key".to_string()]);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dropping_a_subscription_recovers_a_poisoned_bus_lock() {
+        let bus = ChangeBus::<String>::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sub = bus.subscribe({
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // A panic while the bus lock is held poisons it, as a panicking
+        // subscriber once could. Dropping must still remove the listener.
+        let inner = bus.inner.clone();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = inner.lock().unwrap();
+            panic!("poison the bus");
+        }));
+        assert!(poisoned.is_err());
+
+        drop(sub);
+        bus.publish(vec!["key".to_string()]);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 }

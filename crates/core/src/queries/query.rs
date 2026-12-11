@@ -6,6 +6,10 @@
 //!   in publication-sequence order; a superseded notification never
 //!   reaches listeners after a newer one (under concurrent writers
 //!   intermediate states may be coalesced away, watch-style).
+//! - Registration and its replay run inside the same delivery section
+//!   as publication, so a concurrent write can never deliver a newer
+//!   state before an older replay, and a local subscription cannot
+//!   miss an update between replay and registration.
 //! - The state is already swapped in when a listener runs, so
 //!   `snapshot()` inside a listener returns the notified state.
 //! - A panicking listener is isolated: remaining listeners still
@@ -13,6 +17,7 @@
 //! - Listeners may read snapshots and write *other* queries
 //!   synchronously, but must not synchronously write the same query
 //!   (its delivery lock is held while they run) — defer such writes.
+//!   Subscribing to the same query from its listener is allowed.
 
 use super::state::{QueryState, Status};
 use std::cell::RefCell;
@@ -83,6 +88,52 @@ static NEXT_QUERY_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     static LOCAL_LISTENERS: RefCell<HashMap<u64, Vec<(u64, Rc<dyn Fn(&dyn std::any::Any)>)>>> =
         RefCell::new(HashMap::new());
+    /// Query ids whose delivery section this thread currently holds. Kept
+    /// separate from the `delivery` mutex so same-thread re-entry is legal: a
+    /// listener may subscribe to the query it is observing. Cross-thread
+    /// delivery is still serialized by the mutex.
+    static DELIVERY_DEPTH: RefCell<HashMap<u64, usize>> = RefCell::new(HashMap::new());
+}
+
+// Test-only pause point between registering a listener and replaying to it,
+// so the regression test can force the publish-window interleaving exactly.
+#[cfg(test)]
+thread_local! {
+    static SUBSCRIBE_REPLAY_HOOK: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_subscribe_replay_hook() {
+    let hook = SUBSCRIBE_REPLAY_HOOK.with(|h| h.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Marks one held delivery section for a query; drop releases the depth.
+struct DeliverySection {
+    id: u64,
+}
+
+impl DeliverySection {
+    fn enter(id: u64) -> Self {
+        DELIVERY_DEPTH.with(|m| *m.borrow_mut().entry(id).or_default() += 1);
+        DeliverySection { id }
+    }
+}
+
+impl Drop for DeliverySection {
+    fn drop(&mut self) {
+        DELIVERY_DEPTH.with(|m| {
+            let mut map = m.borrow_mut();
+            if let Some(depth) = map.get_mut(&self.id) {
+                *depth -= 1;
+                if *depth == 0 {
+                    map.remove(&self.id);
+                }
+            }
+        });
+    }
 }
 
 struct ObsInner<T> {
@@ -227,28 +278,38 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
 
     /// Registers a listener and immediately replays the current
     /// snapshot to it. Dropping the handle unsubscribes.
+    ///
+    /// Registration and replay run inside the same delivery section as
+    /// publication, so a concurrent write can never deliver a newer
+    /// state before the replay of an older one. Calling this from a
+    /// listener of the same query is allowed (same-thread re-entry).
     pub fn subscribe(
         &self,
         listener: impl Fn(&QueryState<T>) + Send + Sync + 'static,
     ) -> Subscription<T> {
-        let (id, current, listener) = {
-            let mut inner = lock(&self.inner);
-            let id = inner.next_id;
-            inner.next_id += 1;
-            let listener: Listener<T> = Arc::new(listener);
-            inner.listeners.push((id, listener.clone()));
-            (id, inner.state.clone(), listener)
-        };
-        // Replay is isolated like any delivery: a panicking listener
-        // must not break subscribe() or other subscribers.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            listener(&current);
-        }));
-        Subscription {
-            inner: self.inner.clone(),
-            id,
-            local_query: None,
-        }
+        self.in_delivery(|| {
+            let (id, current, listener) = {
+                let mut inner = lock(&self.inner);
+                let id = inner.next_id;
+                inner.next_id += 1;
+                let listener: Listener<T> = Arc::new(listener);
+                inner.listeners.push((id, listener.clone()));
+                (id, inner.state.clone(), listener)
+            };
+            // Test-only: force the registration->replay window to stay open.
+            #[cfg(test)]
+            run_subscribe_replay_hook();
+            // Replay is isolated like any delivery: a panicking listener
+            // must not break subscribe() or other subscribers.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                listener(&current);
+            }));
+            Subscription {
+                inner: self.inner.clone(),
+                id,
+                local_query: None,
+            }
+        })
     }
 
     /// Engine-local subscription for non-`Sync` callbacks (e.g. an
@@ -260,33 +321,52 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         &self,
         listener: impl Fn(&QueryState<T>) + 'static,
     ) -> Subscription<T> {
-        let (id, current) = {
-            let mut inner = lock(&self.inner);
-            let id = inner.next_id;
-            inner.next_id += 1;
-            (id, inner.state.clone())
-        };
-        // Replay (isolated like any delivery), then register.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            listener(&current);
-        }));
-        let erased: Rc<dyn Fn(&dyn std::any::Any)> = Rc::new(move |any| {
-            let state = any
-                .downcast_ref::<QueryState<T>>()
-                .expect("local listener for wrong query type");
-            listener(state);
+        self.in_delivery(|| {
+            let (id, current) = {
+                let mut inner = lock(&self.inner);
+                let id = inner.next_id;
+                inner.next_id += 1;
+                (id, inner.state.clone())
+            };
+            // Register first, then replay: registering first means an
+            // update can never fall between replay and registration.
+            let erased: Rc<dyn Fn(&dyn std::any::Any)> = Rc::new(move |any| {
+                let state = any
+                    .downcast_ref::<QueryState<T>>()
+                    .expect("local listener for wrong query type");
+                listener(state);
+            });
+            LOCAL_LISTENERS.with(|m| {
+                m.borrow_mut()
+                    .entry(self.id)
+                    .or_default()
+                    .push((id, erased.clone()));
+            });
+            // Replay (isolated like any delivery).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                erased(&current as &dyn std::any::Any);
+            }));
+            Subscription {
+                inner: self.inner.clone(),
+                id,
+                local_query: Some(self.id),
+            }
+        })
+    }
+
+    /// Run `f` inside this query's delivery section. Cross-thread delivery is
+    /// serialized; a listener already inside delivery on this thread for the
+    /// same query re-enters without blocking.
+    fn in_delivery<R>(&self, f: impl FnOnce() -> R) -> R {
+        let reentrant = DELIVERY_DEPTH.with(|m| {
+            m.borrow().get(&self.id).copied().unwrap_or(0) > 0
         });
-        LOCAL_LISTENERS.with(|m| {
-            m.borrow_mut()
-                .entry(self.id)
-                .or_default()
-                .push((id, erased));
-        });
-        Subscription {
-            inner: self.inner.clone(),
-            id,
-            local_query: Some(self.id),
+        if reentrant {
+            return f();
         }
+        let _serialized = lock(&self.delivery);
+        let _section = DeliverySection::enter(self.id);
+        f()
     }
 
     /// Manager phase 1: compute the next state from a fresh load,
@@ -299,9 +379,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     ) {
         let mut inner = lock(&self.inner);
         inner.generation += 1;
-        let gen = inner.generation;
+        let r#gen = inner.generation;
         let next = next_from(&inner.state, result, empty_message);
-        inner.pending = Some((gen, next));
+        inner.pending = Some((r#gen, next));
     }
 
     /// Manager phase 2: swap the pending state in (unless superseded
@@ -310,8 +390,8 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     pub(crate) fn activate_pending(&self) -> Option<Notification<T>> {
         let next = {
             let mut inner = lock(&self.inner);
-            let (gen, next) = inner.pending.take()?;
-            if gen != inner.generation {
+            let (r#gen, next) = inner.pending.take()?;
+            if r#gen != inner.generation {
                 return None;
             }
             next
@@ -345,7 +425,8 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     /// (watch semantics). Panicking listeners are isolated.
     pub(crate) fn dispatch(&self, notification: Notification<T>) {
         let (seq, state, listeners) = notification;
-        let _delivery = lock(&self.delivery);
+        let _serialized = lock(&self.delivery);
+        let _section = DeliverySection::enter(self.id);
         {
             let mut inner = lock(&self.inner);
             if seq <= inner.dispatched_seq || seq != inner.latest_seq {
@@ -482,5 +563,106 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
 impl<T: Clone + PartialEq + Send + Sync + 'static> Default for ObservableQuery<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn ready(value: usize) -> QueryState<usize> {
+        QueryState {
+            data: Some(value),
+            status: Status::Ready,
+            refreshing: false,
+            error: None,
+            message: None,
+            can_retry: false,
+        }
+    }
+
+    /// Regression proof for the replay race. Replay used to run outside the
+    /// delivery section, so a publish landing between registration and replay
+    /// delivered a newer state first and then replayed an older one: the
+    /// subscriber observed time going backwards. Registration and replay now
+    /// share the delivery section with publication.
+    #[test]
+    fn subscribe_replay_stays_ordered_against_a_concurrent_publish() {
+        let query = ObservableQuery::<usize>::new();
+        query.swap_and_notify(ready(0));
+
+        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let (registered_tx, registered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+
+        let subscriber = {
+            let query = query.clone();
+            let seen = seen.clone();
+            thread::spawn(move || {
+                SUBSCRIBE_REPLAY_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Rc::new(move || {
+                        registered_tx.send(()).unwrap();
+                        resume_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("test never resumed the replay");
+                    }));
+                });
+                let sink = seen.clone();
+                let sub = query.subscribe(move |state| {
+                    sink.lock().unwrap().push(*state.data.as_ref().unwrap());
+                });
+                SUBSCRIBE_REPLAY_HOOK.with(|hook| *hook.borrow_mut() = None);
+                sub
+            })
+        };
+
+        registered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("subscriber never registered");
+
+        // Publish a newer state while the replay is pending. With replay
+        // inside the delivery section this blocks until the replay is done;
+        // without it, the publish completes and the replay that follows is
+        // stale.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (published_tx, published_rx) = mpsc::channel();
+        let publisher = {
+            let query = query.clone();
+            thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                query.swap_and_notify(ready(1));
+                published_tx.send(()).unwrap();
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("publisher never started");
+        let published_while_replaying = published_rx
+            .recv_timeout(Duration::from_millis(250))
+            .is_ok();
+
+        resume_tx.send(()).unwrap();
+        let sub = subscriber.join().unwrap();
+        if !published_while_replaying {
+            published_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("publisher never finished");
+        }
+        publisher.join().unwrap();
+
+        assert!(
+            !published_while_replaying,
+            "a publish completed while the subscribe replay was pending: \
+             replay is not serialized with delivery"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![0, 1],
+            "subscriber observed an older state after a newer one"
+        );
+        drop(sub);
     }
 }
