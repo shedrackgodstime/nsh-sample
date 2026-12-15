@@ -317,10 +317,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     /// `subscribe`, invoked after the shared listeners of the same
     /// notification. Must be subscribed and dropped on the same
     /// thread (the engine thread in NSH).
-    pub fn subscribe_local(
-        &self,
-        listener: impl Fn(&QueryState<T>) + 'static,
-    ) -> Subscription<T> {
+    pub fn subscribe_local(&self, listener: impl Fn(&QueryState<T>) + 'static) -> Subscription<T> {
         self.in_delivery(|| {
             let (id, current) = {
                 let mut inner = lock(&self.inner);
@@ -358,9 +355,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     /// serialized; a listener already inside delivery on this thread for the
     /// same query re-enters without blocking.
     fn in_delivery<R>(&self, f: impl FnOnce() -> R) -> R {
-        let reentrant = DELIVERY_DEPTH.with(|m| {
-            m.borrow().get(&self.id).copied().unwrap_or(0) > 0
-        });
+        let reentrant = DELIVERY_DEPTH.with(|m| m.borrow().get(&self.id).copied().unwrap_or(0) > 0);
         if reentrant {
             return f();
         }
@@ -477,8 +472,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     /// every published change. Clone receivers freely.
     #[cfg(feature = "tokio-watch")]
     pub fn watch_receiver(&self) -> tokio::sync::watch::Receiver<QueryState<T>> {
-        lock(&self.inner).watch
-            .subscribe()
+        lock(&self.inner).watch.subscribe()
     }
 
     /// Begin a background refresh: keep current data visible, mark
@@ -529,12 +523,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         self.fail_refresh_inner(token, message, Some(false));
     }
 
-    fn fail_refresh_inner(
-        &self,
-        token: u64,
-        message: String,
-        can_retry: Option<bool>,
-    ) {
+    fn fail_refresh_inner(&self, token: u64, message: String, can_retry: Option<bool>) {
         let next = {
             let inner = lock(&self.inner);
             if token != inner.generation {
@@ -551,9 +540,8 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 } else {
                     None
                 },
-                can_retry: can_retry.unwrap_or(
-                    prev.data.is_none() && status_after_error(prev) == Status::Error,
-                ),
+                can_retry: can_retry
+                    .unwrap_or(prev.data.is_none() && status_after_error(prev) == Status::Error),
             }
         };
         self.swap_and_notify(next);

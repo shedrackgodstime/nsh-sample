@@ -141,16 +141,15 @@ where
         };
         match fetched {
             Ok(value) => {
-                let committed =
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        commit(&self.inner.repo, &value)
-                    })) {
-                        Ok(r) => r,
-                        Err(p) => Err(format!(
-                            "commit panicked: {}",
-                            super::query::panic_message(&p)
-                        )),
-                    };
+                let committed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    commit(&self.inner.repo, &value)
+                })) {
+                    Ok(r) => r,
+                    Err(p) => Err(format!(
+                        "commit panicked: {}",
+                        super::query::panic_message(&p)
+                    )),
+                };
                 match committed {
                     Ok(()) => {
                         // The commit normally published and reloaded this

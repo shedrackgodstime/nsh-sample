@@ -65,11 +65,7 @@ impl<K> Drop for Subscription<K> {
     fn drop(&mut self) {
         // Recover from a poisoned lock like the rest of the layer: a
         // panicked publisher must not leak this listener forever.
-        let mut inner = self
-            .bus
-            .inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.bus.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.listeners.retain(|(id, _)| *id != self.id);
     }
 }
