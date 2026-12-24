@@ -50,5 +50,5 @@
 mod spine;
 mod store;
 
-pub use spine::{BootstrapOutcome, Composition, RemoteSnapshot, ScopeHandle};
+pub use spine::{BootstrapOutcome, Composition, RemoteSnapshot, ScopeHandle, TransitionError};
 pub use store::{ComposedTx, CompositionStore, Receipt, ScopeHead};

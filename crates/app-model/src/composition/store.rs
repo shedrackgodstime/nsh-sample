@@ -16,10 +16,20 @@ use crate::delivery::{RecordScope, StoredRecord};
 /// unscoped marker. Generations only ever move forward; clearing
 /// advances the generation and marks the head unscoped so no old
 /// token can become current again.
+///
+/// `owner_epoch` (repair R2-B2) fences live `Composition` instances:
+/// each construction claims the next epoch; guards also match the
+/// claimed epoch, so a superseded instance's handles are stale even
+/// when namespace+generation still match. Claimed epochs start at
+/// 1; the spine never issues epoch `0` handles. (`0` remains only
+/// as a don't-care input to `guard_scope` for adapters driven
+/// outside the spine.) Epoch support is **required** — there is no
+/// unfenced spine mode (final precision repair, M3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeHead {
     pub namespace: Option<String>,
     pub generation: u64,
+    pub owner_epoch: u64,
 }
 
 /// A receipt: the idempotency answer, bound to the exact request.
@@ -37,21 +47,57 @@ pub struct Receipt {
 }
 
 /// One atomic transaction over the composition domain.
+///
+/// Guard outcomes are typed (audit B-3): `GuardOutcome::Stale` is a
+/// first-class result, never conflated with storage failure.
+pub use crate::delivery::GuardOutcome;
+
 pub trait ComposedTx {
     /// Current durable scope head (read inside the transaction).
     fn scope_head(&self) -> ScopeHead;
 
+    /// Claim the next owner epoch (repair R2-B2): atomically
+    /// increments the head's `owner_epoch` and returns it (≥ 1).
+    /// Each `Composition` construction claims once; the latest
+    /// claim fences earlier instances. **Required** — no default:
+    /// an adapter without epoch support cannot construct a spine
+    /// at all (final precision repair, M3; previously this silently
+    /// degraded to unfenced epoch 0).
+    fn claim_owner_epoch(&mut self) -> Result<u64, ()>;
+
     /// The §5.3 atomic guard: a conditional write on the head row.
+    /// `expected` is `(namespace, generation, owner_epoch)`; epoch
+    /// `0` in the expected value means "don't care" (unfenced).
     /// Returns `true` iff the head still equals `expected` at the
     /// moment the write lock is taken (the write must take the
     /// row's write lock, ordering against concurrent switches).
     /// For background lanes (`expected == None`) this is a no-op
     /// that always succeeds.
-    fn guard_scope(&mut self, expected: Option<&(String, u64)>) -> Result<bool, ()>;
+    fn guard_scope(&mut self, expected: Option<&(String, u64, u64)>) -> Result<bool, ()>;
 
-    /// Advance the durable generation (switch/clear). Returns the
+    /// Typed guard variant (audit B-3). Default delegates to
+    /// `guard_scope`; adapters with a native tri-state should
+    /// override so stale-scope never surfaces as storage error.
+    fn guard_scope_typed(
+        &mut self,
+        expected: Option<&(String, u64, u64)>,
+    ) -> Result<GuardOutcome, ()> {
+        Ok(if self.guard_scope(expected)? {
+            GuardOutcome::Current
+        } else {
+            GuardOutcome::Stale
+        })
+    }
+
+    /// Advance the durable generation (switch/clear) and set the
+    /// head's owner epoch to `owner_epoch` when non-zero (the
+    /// switching instance thereby claims ownership). Returns the
     /// new generation. `namespace: None` marks the head unscoped.
-    fn advance_scope(&mut self, namespace: Option<String>) -> Result<u64, ()>;
+    fn advance_scope(
+        &mut self,
+        namespace: Option<String>,
+        owner_epoch: u64,
+    ) -> Result<u64, ()>;
 
     /// Receipt lookup by scoped operation id.
     fn receipt(&self, operation_id: &str) -> Option<Receipt>;

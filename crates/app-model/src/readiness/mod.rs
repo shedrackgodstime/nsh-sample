@@ -36,11 +36,21 @@
 use crate::command::ScopeAuthority;
 
 /// Opaque identity of one issued scope generation.
+///
+/// A token is bound to the coordinator that issued it (`issuer`):
+/// an equal `(namespace, generation)` minted by a *different*
+/// coordinator is a different token and is never current here
+/// (repair R2-M5). Fields are private — construction is only via
+/// `ReadinessCoordinator::begin_scope` (standalone) or the
+/// crate-internal `rehydrate_scope` (composition spine).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeToken {
     namespace: String,
     generation: u64,
+    issuer: u64,
 }
+
+static NEXT_ISSUER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl ScopeToken {
     pub fn namespace(&self) -> &str {
@@ -157,6 +167,7 @@ impl ReadinessSnapshot {
 pub struct ReadinessCoordinator {
     snapshot: ReadinessSnapshot,
     next_generation: u64,
+    issuer: u64,
 }
 
 impl Default for ReadinessCoordinator {
@@ -170,6 +181,7 @@ impl ReadinessCoordinator {
         Self {
             snapshot: ReadinessSnapshot::unscoped(),
             next_generation: 1,
+            issuer: NEXT_ISSUER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -193,6 +205,7 @@ impl ReadinessCoordinator {
         let token = ScopeToken {
             namespace,
             generation,
+            issuer: self.issuer,
         };
         self.snapshot = ReadinessSnapshot {
             phase: ReadinessPhase::Starting,
@@ -209,7 +222,13 @@ impl ReadinessCoordinator {
     /// durable records. Additive capability for module 5 — the
     /// frozen volatile sequencer above is unchanged for standalone
     /// hosts. Returns `None` for an empty namespace.
-    pub fn rehydrate_scope(
+    ///
+    /// Visibility: `pub(crate)` (repair R2-M5). Public reachability
+    /// let any host-derived coordinator mint tokens equal to spine
+    /// handles, forging readiness authority outside the spine.
+    /// Composition (same crate) is the only caller; standalone
+    /// hosts use `begin_scope` above.
+    pub(crate) fn rehydrate_scope(
         &mut self,
         namespace: impl Into<String>,
         durable_generation: u64,
@@ -222,6 +241,7 @@ impl ReadinessCoordinator {
         let token = ScopeToken {
             namespace,
             generation: durable_generation,
+            issuer: self.issuer,
         };
         self.snapshot = ReadinessSnapshot {
             phase: ReadinessPhase::Starting,

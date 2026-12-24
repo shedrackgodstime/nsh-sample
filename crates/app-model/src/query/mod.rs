@@ -446,6 +446,21 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     /// composition-contract §11: additive method, no frozen
     /// semantics changed.
     pub(crate) fn reset_to_initial_scoped(&self, stamp_generation: u64) {
+        if let Some(notification) = self.reset_to_initial_deferred(stamp_generation) {
+            self.mirror_watch(&notification.1);
+            self.dispatch(notification);
+        }
+    }
+
+    /// Reset without dispatching or mirroring: returns the
+    /// notification to mirror/dispatch later (composition §6.5
+    /// atomic invalidation: all queries are swapped first, then
+    /// mirrored, then dispatched — no observer of any kind can see
+    /// a partially switched set).
+    pub(crate) fn reset_to_initial_deferred(
+        &self,
+        stamp_generation: u64,
+    ) -> Option<Notification<T>> {
         let initial = QueryState::initial();
         let notification = {
             let mut inner = lock(&self.inner);
@@ -463,10 +478,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 Some((seq, inner.state.clone(), listeners))
             }
         };
-        if let Some(notification) = notification {
-            self.mirror_watch(&notification.1);
-            self.dispatch(notification);
-        }
+        notification
     }
 
     /// Legacy unscoped reset (generation 0 stamp). Retained for the
@@ -838,7 +850,47 @@ struct Registered<K> {
     activate: Activate,
     activate_scoped: Arc<dyn Fn(u64, u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
     reset_scoped: Arc<dyn Fn(u64) + Send + Sync>,
+    reset_deferred: Arc<dyn Fn(u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
+    mirror_deferred: Arc<dyn Fn(&dyn Any) + Send + Sync>,
+    dispatch_deferred: Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>,
+    snapshot_scoped: Arc<dyn Fn() -> (bool, u64) + Send + Sync>,
     notify: Notify,
+}
+
+/// A begun scoped reset (repair R2-B1): all swaps already applied;
+/// mirror and dispatch are separate steps so the caller controls
+/// exactly when locks are released relative to listener dispatch.
+pub(crate) struct ScopedReset {
+    pending: Vec<(
+        Arc<dyn Fn(&dyn Any) + Send + Sync>,
+        Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>,
+        Box<dyn Any + Send>,
+    )>,
+}
+
+impl ScopedReset {
+    /// Mirror every swapped state to watch receivers. After this,
+    /// snapshots and watch values agree for every query.
+    pub fn mirror_all(&self) {
+        for (mirror, _, notification) in &self.pending {
+            mirror(notification.as_ref());
+        }
+    }
+
+    /// Dispatch every listener notification. Listeners observe the
+    /// fully switched set: every query already reads `Unresolved`
+    /// under the new stamp via `snapshot()`.
+    pub fn dispatch_all(self) {
+        for (_, dispatch, notification) in self.pending {
+            dispatch(notification);
+        }
+    }
+
+    /// Mirror then dispatch (standalone convenience).
+    pub fn finish(self) {
+        self.mirror_all();
+        self.dispatch_all();
+    }
 }
 
 struct ManagerInner<S, K> {
@@ -906,6 +958,10 @@ where
         Activate,
         Arc<dyn Fn(u64, u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
         Arc<dyn Fn(u64) + Send + Sync>,
+        Arc<dyn Fn(u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
+        Arc<dyn Fn(&dyn Any) + Send + Sync>,
+        Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>,
+        Arc<dyn Fn() -> (bool, u64) + Send + Sync>,
         Notify,
     )> {
         let queries = lock(&self.inner.queries);
@@ -921,6 +977,10 @@ where
                     r.activate.clone(),
                     r.activate_scoped.clone(),
                     r.reset_scoped.clone(),
+                    r.reset_deferred.clone(),
+                    r.mirror_deferred.clone(),
+                    r.dispatch_deferred.clone(),
+                    r.snapshot_scoped.clone(),
                     r.notify.clone(),
                 )
             })
@@ -1013,6 +1073,43 @@ where
             let handle = handle.clone();
             Arc::new(move |stamp: u64| handle.reset_to_initial_scoped(stamp))
         };
+        let reset_deferred = {
+            let handle = handle.clone();
+            Arc::new(move |stamp: u64| {
+                handle
+                    .reset_to_initial_deferred(stamp)
+                    .map(|n| Box::new(n) as Box<dyn Any + Send>)
+            })
+        };
+        let mirror_deferred = {
+            let handle = handle.clone();
+            Arc::new(move |boxed: &dyn Any| {
+                if let Some(notification) = boxed.downcast_ref::<Notification<Q::Output>>() {
+                    handle.mirror_watch(&notification.1);
+                }
+            })
+        };
+        let dispatch_deferred = {
+            let handle = handle.clone();
+            Arc::new(move |boxed: Box<dyn Any + Send>| {
+                let notification = *boxed
+                    .downcast::<Notification<Q::Output>>()
+                    .expect("manager notification type mismatch");
+                handle.dispatch(notification);
+            })
+        };
+        let snapshot_scoped = {
+            let handle = handle.clone();
+            Arc::new(move || {
+                let (state, generation) = handle.snapshot_scoped();
+                // Outcome = data present. A completed Empty load
+                // reports false (mapper decides KnownEmpty vs
+                // Unknown policy); counting Empty as present would
+                // misreport absent data as KnownPresent.
+                let has_data = state.data.is_some();
+                (has_data, generation)
+            })
+        };
         let notify: Notify = {
             let handle = handle.clone();
             Arc::new(move |boxed: Box<dyn Any + Send>| {
@@ -1030,6 +1127,10 @@ where
             activate,
             activate_scoped,
             reset_scoped,
+            reset_deferred,
+            mirror_deferred,
+            dispatch_deferred,
+            snapshot_scoped,
             notify,
         });
         handle
@@ -1058,17 +1159,68 @@ where
     }
 
     /// Scoped reset batch (composition §6.5): reset every registered
-    /// query to `Unresolved`, stamped with `stamp_generation`.
-    /// Runs each reset outside the manager run lock, in registration
-    /// order, so listener dispatch cannot deadlock against prepare.
+    /// query to `Unresolved`, stamped with `stamp_generation`, as one
+    /// batch (swap all → mirror all → dispatch all). Atomicity is
+    /// scoped to dispatch observers: listeners run only after all
+    /// swaps/mirrors; independent `snapshot()` pollers racing the
+    /// batch may observe per-query intermediate states (M1).
     pub fn reset_all_scoped(&self, stamp_generation: u64) {
-        let resets: Vec<Arc<dyn Fn(u64) + Send + Sync>> = {
+        self.begin_scoped_reset(stamp_generation).finish();
+    }
+
+    /// Begin an atomic scoped reset (repair R2-B1): swaps EVERY
+    /// registered query to `Unresolved`/stamp immediately, collecting
+    /// notifications without mirroring or dispatching. The returned
+    /// batch must then be `mirror_all()`ed and `dispatch_all()`ed —
+    /// the composition spine inserts its gate release between the
+    /// two, so no dispatch listener runs while the transition lock
+    /// is held or the set is partially switched. (Non-dispatch
+    /// `snapshot()` pollers may still observe intermediate swaps;
+    /// see `reset_all_scoped`.)
+    pub(crate) fn begin_scoped_reset(&self, stamp_generation: u64) -> ScopedReset {
+        let regs: Vec<(
+            Arc<dyn Fn(u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
+            Arc<dyn Fn(&dyn Any) + Send + Sync>,
+            Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>,
+        )> = {
             let queries = lock(&self.inner.queries);
-            queries.iter().map(|r| r.reset_scoped.clone()).collect()
+            queries
+                .iter()
+                .map(|r| {
+                    (
+                        r.reset_deferred.clone(),
+                        r.mirror_deferred.clone(),
+                        r.dispatch_deferred.clone(),
+                    )
+                })
+                .collect()
         };
-        for reset in resets {
-            reset(stamp_generation);
+        let mut pending = Vec::new();
+        for (reset, mirror, dispatch) in &regs {
+            if let Some(n) = reset(stamp_generation) {
+                pending.push((mirror.clone(), dispatch.clone(), n));
+            }
         }
+        ScopedReset { pending }
+    }
+
+    /// Snapshot outcomes stamped with `generation` (repair R2-M2):
+    /// `(has_usable_data, stamp)` per registered query, read from
+    /// live snapshots. Queries stamped with another generation
+    /// report `has_usable_data = false` (their state is not current
+    /// scope truth).
+    pub fn scoped_outcomes(&self, generation: u64) -> Vec<(bool, u64)> {
+        let snaps: Vec<Arc<dyn Fn() -> (bool, u64) + Send + Sync>> = {
+            let queries = lock(&self.inner.queries);
+            queries.iter().map(|r| r.snapshot_scoped.clone()).collect()
+        };
+        snaps
+            .iter()
+            .map(|s| {
+                let (has, stamp) = s();
+                (has && stamp == generation, stamp)
+            })
+            .collect()
     }
 
     /// Scoped initial load (composition contract §6.5): prepare all,
@@ -1085,10 +1237,10 @@ where
         let mut pending = Vec::new();
         {
             let _run = lock(&self.inner.run_lock);
-            for (prepare, _, _, _, _) in &regs {
+            for (prepare, _, _, _, _, _, _, _, _) in &regs {
                 prepare();
             }
-            for (_, _, activate_scoped, _, notify) in &regs {
+            for (_, _, activate_scoped, _, _, _, _, _, notify) in &regs {
                 if let Some(notification) = activate_scoped(expected_generation, stamp_generation)
                 {
                     pending.push((notify.clone(), notification));
@@ -1099,6 +1251,51 @@ where
             notify(notification);
         }
     }
+
+    /// Scoped load epoch (repair R2-M2): prepare all and activate
+    /// scoped **under the run lock**, deriving availability outcomes
+    /// from the activation results themselves in the same critical
+    /// section — no manager reload, listener dispatch, or reload
+    /// triggered by a listener can interleave between activation
+    /// and outcome derivation. Dispatch happens afterwards, outside
+    /// the lock; outcomes describe the activated epoch even if a
+    /// listener immediately triggers a newer reload. Returns
+    /// `(has_usable, stamp)` per query in registration order; a
+    /// suppressed (stale-scope) query reports `has_usable = false`.
+    pub fn load_initial_scoped_epoch(
+        &self,
+        expected_generation: u64,
+        stamp_generation: u64,
+    ) -> Vec<(bool, u64)> {
+        let regs = self.matching_full(None);
+        let mut pending = Vec::new();
+        let mut outcomes = Vec::with_capacity(regs.len());
+        {
+            let _run = lock(&self.inner.run_lock);
+            for (prepare, _, _, _, _, _, _, _, _) in &regs {
+                prepare();
+            }
+            for reg in &regs {
+                let activate_scoped = &reg.2;
+                let snapshot_scoped = &reg.7;
+                let notify = &reg.8;
+                let notification = activate_scoped(expected_generation, stamp_generation);
+                // Still under the run lock: this snapshot is exactly
+                // the activated state (or the suppressed prior state,
+                // whose stamp then mismatches and reports false).
+                let (has, stamp) = snapshot_scoped();
+                outcomes.push((has && stamp == stamp_generation, stamp));
+                if let Some(notification) = notification {
+                    pending.push((notify.clone(), notification));
+                }
+            }
+        }
+        for (notify, notification) in pending {
+            notify(notification);
+        }
+        outcomes
+    }
+
 
     /// Scoped reload of one query (composition §6.5): like
     /// `load_initial_scoped` for a single registered query.

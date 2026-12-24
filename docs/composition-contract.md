@@ -1,16 +1,23 @@
 # Module 5 — Composition / Bootstrap Contract
 
-**Status: implemented (rev. 3.1, audit-repaired) —
+**Status: implemented (rev. 3.1, audit-repaired rounds 1–3) —
 `crates/app-model/src/composition/` + `tests/composition_sqlite.rs`
-(18 probes, durable SQLite adapter). Audit dispositions in
-`docs/module5-audit-superseded.md` (repairs section). Deviations
-from the frozen four, each demonstrated necessary and minimal:
-Delivery gains in-transaction `guard_scope` (default no-op for
-standalone adapters) + post-initiation attempt entry; Query gains
-scoped runs with atomic stamp/suppress, scoped reset
-(`pub(crate)`), and snapshot-consistent batch support; Readiness
-gains `rehydrate_scope`. Frozen lifecycles otherwise unchanged;
-all pre-existing suites pass unmodified.**
+(29 probes, durable SQLite adapter). Audit dispositions in
+`docs/module5-audit-superseded.md`, `docs/module5-repair2-dispositions.md`,
+and `docs/module5-repair3-dispositions.md`; independent audits in
+`docs/module5-audit.md`, `docs/module5-post-repair-audit.md`, and
+`docs/module5-repair2-audit.md` (all preserved as evidence).
+Deviations from the frozen four, each demonstrated necessary and
+minimal: Delivery gains in-transaction typed `guard_scope`
+(default no-op for standalone adapters) + post-initiation attempt
+entry + owner-epoch claim conjunct; Query gains scoped runs with
+atomic stamp/suppress, three-phase scoped reset batch
+(swap→mirror→dispatch), and run-lock load epochs deriving
+outcomes; Readiness gains `rehydrate_scope` (`pub(crate)`) and
+issuer-bound tokens. Frozen lifecycles otherwise unchanged; all
+pre-existing suites pass unmodified. Round-3 clarifications are
+marked inline (owner epoch §4.2/§8, atomic invalidation §6.5,
+spine-derived epoch outcomes §6.3/§6.4).**
 
 Rev. 3 changes, in response to review: §5.6 defines the
 send-initiation linearization point (successful guard commit *is*
@@ -114,7 +121,7 @@ Module 5 answers the joining question:
 | This module owns | Explicitly does **not** own | Host provides |
 |---|---|---|
 | Durable scope generation allocation and switch/clear serialization | What a namespace *means* (account, tenant, workspace…) | Scope-store transaction port (§4) |
-| Bootstrap sequence: baseline load → availability derivation → reconcile → atomic apply → publish → readiness events (§6) | Snapshot contents, transport, availability *mapping policy* (host-declared input, §6.3) | Local query registration, remote snapshot fetch, availability mapper |
+| Bootstrap sequence: baseline load → availability derivation → reconcile → atomic apply → publish → readiness events (§6) | Snapshot contents, transport, availability *mapping policy* (host-declared mapper over spine-derived outcomes, §6.3) | Local query registration, remote snapshot fetch, availability mapper |
 | Command execution framing: in-transaction scope recheck, idempotency, canonical delivery-record creation (§5) | Domain mutation logic, capability rules | Atomic transaction port over the same store domain |
 | Publish-after-commit step and restart recovery publication (§7) | Query snapshot semantics, DataSlot/presentation | Change keys per command (declared by command) |
 | Composition of the four modules into one facade with one serialization discipline (§8) | Transport, scheduling/wakeups, retention/purge policy values, diagnostics storage | Scheduler, clock, store durability |
@@ -147,6 +154,23 @@ protection silently stops meaning anything.
   It never invents a generation of its own.
 - Background lanes have no namespace head and are unaffected by
   namespace advance (as today).
+- **Owner epoch (round-3 clarification, R2-B2):** the head also
+  carries a durable `owner_epoch`. Each `Composition` construction
+  claims the next epoch in one transaction; every §5.3 guard (command,
+  claim, initiation, bootstrap apply) additionally matches the
+  epoch captured in the handle/instance. Constructing a new instance
+  therefore fences every earlier live instance over the same store:
+  its handles become stale (typed `stale_scope`/`ScopeStale`/
+  dropped bootstrap) even while namespace+generation still match,
+  while the new owner adopts the same generation without advancing
+  it (records stay claimable). A genuine switch/clear transaction
+  also sets the head epoch to the switching instance. Epoch
+  support is **required**: `claim_owner_epoch` has no default and
+  construction fails loudly if the claim cannot commit — there is
+  no unfenced spine mode (final precision repair, M3). Claimed
+  epochs start at 1; epoch `0` survives only as a don't-care input
+  to `guard_scope` when driven outside the spine. Consequences
+  and the multi-instance model are in §8.
 
 ### 4.3 Switch barrier
 
@@ -154,8 +178,10 @@ Switching or clearing scope, before any new-scope data is exposed:
 
 1. advance durable generation (transaction);
 2. invalidate volatile readiness (new token / `Unscoped`);
-3. reset/reload query snapshots under the new scope — old-scope
-   snapshots must not be observable as new-scope truth;
+3. invalidate query snapshots under the new scope as ONE atomic
+   batch (§6.5 rule 2: swap all → mirror all → dispatch all) —
+   old-scope snapshots must not be observable as new-scope truth,
+   and no listener may observe a partially switched query set;
 4. delivery records of the old scope stay retained and paused
    (Delivery disposition rules unchanged).
 
@@ -378,9 +404,19 @@ point-in-time check:
    delivery transaction that additionally **revalidates the
    durable head** (conditional write on the head, or serializable
    conflict on it) in the same transaction that stamps the claim.
-   A switch committed before the claim transaction either blocks
-   it or makes it match zero; a claim never begins for a stale
-   scope.
+   There is exactly ONE transaction here — guard first, claim
+   stamp second, one commit (round-3 doc correction R2-M1); any
+   separate pre-guard transaction is non-conforming. The guard's
+   typed outcome distinguishes stale scope (incl. fenced owner
+   epoch, §4.2) from storage failure. The Delivery adapter used
+   under the spine MUST override the typed guard with the epoch
+   conjunct: the trait default fails closed (`Err`) when an epoch
+   is presented, so a `guard_scope`-only adapter can never
+   silently claim unfenced under the spine — it fails as
+   `DeliveryError::Store` instead (M3). Standalone coordinators
+   present no epoch and keep the default delegation.
+   the claim transaction either blocks it or makes it match zero;
+   a claim never begins for a stale scope.
 2. **Send initiation — with an explicit linearization point.**
    Between claim and physical send, the worker re-acquires the
    same guard: a conditional write on the head row in a short
@@ -446,10 +482,13 @@ one fixed order, for the current scope:
 
 ```text
 1. begin_scope (durable generation, §4)                token T
-2. load_initial as ONE consistent local read (§6.4): every
-   registered query loads from the same local store snapshot
-3. derive baseline availability via the host-declared mapper (§6.3)
-   -> readiness.baseline_loaded(T, availability)
+2. load_initial as ONE scoped load epoch (§6.4): every registered
+   query prepares and activates under the manager run lock, and
+   outcomes are derived from those activated snapshots in the same
+   critical section (store-snapshot capability remains the host
+   source's §6.4 obligation)
+3. derive baseline availability via the host-declared mapper over
+   the epoch outcomes (§6.3) -> readiness.baseline_loaded(T, availability)
 4. readiness.reconcile_started(T)
 5. fetch ONE coherent remote snapshot, tagged with
    (scope echo, server revision, schema version)
@@ -510,6 +549,22 @@ it requires the host to declare **one** availability mapper and
 executes it at exactly two points (baseline, after apply). No
 feature code derives availability ad hoc.
 
+**Clarification (rev. 3.1 audit round 2):** the mapper's input is
+**query snapshot outcomes** for the current scope (post-load /
+post-apply), never store-row presence. Availability describes
+what queries can truthfully present; store internals are not
+availability. §6.6's inheritance rule follows automatically:
+suppressed publications contribute no outcomes to derive from.
+
+**Clarification (round 3, R2-M2):** the spine derives those
+outcomes itself — there is no host outcomes closure. The mapper
+receives `(name, has_data)` per registered query from the load
+epoch (§6.1 step 2/§6.4): names are the declared `sections`
+names positionally when counts match, else `query#<index>` in
+registration order. `has_data` is data-presence in the activated
+snapshot at the epoch's stamp (a completed Empty load reports
+`false`; KnownEmpty-vs-Unknown policy remains the mapper's).
+
 ### 6.4 Baseline consistency: one local read snapshot
 
 `load_initial` (step 2) must read every registered query from **one
@@ -529,6 +584,16 @@ Requirement, stated as a store capability the host declares:
   mechanism family (any §5.3 mechanism applied to the baseline
   read suffices);
 - availability is derived only from that snapshot's outcomes.
+
+The spine guarantees the manager-level half of this (round 3):
+prepare → activate → outcome derivation happen under the Query
+manager's run lock as one epoch, so a listener-triggered reload
+during dispatch cannot change the derived baseline. The
+store-level half (all loaders reading one store snapshot) remains
+the host source/store capability declared above — per-query
+fresh-connection sources do not satisfy §6.4 by themselves and
+must not claim baseline coherence (probe 14 covers the store
+batch mechanism; the epoch probe proves derivation coherence).
 
 Stores that offer neither (per-key reads with interleavable
 writers) may still use Query standalone, but bootstrap over them
@@ -563,17 +628,51 @@ Rules (normative):
    silently at the publication boundary. Dropped ≠ lost: the
    underlying commit, if any, is durable and will be read by the
    new scope's own load; only the *visibility act* is suppressed.
-2. **Invalidation precedes exposure.** A scope switch, before any
+2. **Invalidation precedes exposure — atomically across queries
+   (round-3 protocol, R2-B1).** A scope switch, before any
    new-scope snapshot becomes observable:
    - advances the durable head (§4.3);
-   - invalidates every scoped query snapshot to `Unresolved`
-     (the Query initial state) under the new token, with the
-     invalidation itself carrying the new token;
+   - re-seeds readiness under the new token;
+   - invalidates **every** scoped query snapshot to `Unresolved`
+     (the Query initial state) under the new token as one batch:
+     all swaps first, then all watch mirrors, then listener
+     dispatch — no listener (shared, local, or watch) runs while
+     the set is partially switched, and the spine's reentrant gate
+     is released before dispatch so gated reads from listener
+     callbacks (including on other threads they may join) cannot
+     deadlock the transition (a `transitioning` flag held across
+     dispatch still rejects nested/concurrent transitions with
+     typed `TransitionInProgress` and never advances the
+     generation). **Exception — same-query synchronous republish
+     (final precision repair, M2):** a listener must not
+     synchronously reload/republish its *own* query from inside
+     its callback. Query dispatch holds that query's delivery lock
+     across callbacks (frozen Query serialization of dispatch
+     against subscribe/replay), so same-query re-entry deadlocks
+     the dispatching thread mid-transition. This restriction is
+     necessary under the frozen Query design; the safe alternative
+     is to defer the republish until after callback delivery
+     (queue it, or publish other queries only). See §12.
    - only then may new-scope loads publish.
    Listeners therefore observe: old-scope states … → invalidation
-   to `Unresolved` (new token) → new-scope states. There is no
-   instant at which an old-scope snapshot is presented under the
-   new scope.
+   to `Unresolved` (new token, all queries) → new-scope states.
+
+   **Observer scope of this guarantee (final precision repair,
+   M1):** atomicity is guaranteed to observers reached *through
+   transition dispatch* — shared/local listeners invoked by the
+   invalidation, and watch values at the moment their notification
+   is dispatched (all mirrors complete before any dispatch).
+   Independently polling `snapshot()` handles or watch `borrow()`
+   values from another thread does **not** acquire the spine gate
+   and may observe per-query intermediate states while the
+   swap/mirror phases run; cross-query snapshot polling during
+   `begin_scope` is therefore not atomic and must not be treated
+   as a consistent multi-query read. No old-scope snapshot is
+   ever *dispatched* under the new scope.
+   Concurrent transitions on other threads likewise reject typed
+   rather than interleaving generations; gated reads during
+   dispatch evaluate against the already-advanced head and the
+   fully swapped stamps.
 3. **Publication is serialized with switch by the same mechanism
    family as §5.3.** Concretely, one of:
    - the publication check is itself the §5.3 conditional write
@@ -635,6 +734,28 @@ ordering needs to be assumed between modules' internal locks.
 Across processes, safety comes only from the host store's atomic
 conditional transitions — in-memory adapters prove logic, never
 multi-process atomicity (same honesty rule as Delivery).
+
+**Multi-instance semantics (round 3, R2-B2).** More than one live
+`Composition` over the same store is *safe but fenced*, via the
+durable owner epoch (§4.2): construction claims the next epoch, so
+the newest instance owns the scope and every earlier instance's
+handles are stale — its executes reject `stale_scope`, claims and
+initiations return typed `ScopeStale` (transport never invoked),
+bootstrap drops before fetching, `rehydrated_handle()` returns
+`None`, and publication is refused, all with zero writes from the
+fenced instance. The owning instance adopts the persisted
+generation without advancing it (pre-restart records claimable),
+stamps its own query manager on adoption, and a switch/clear from
+any instance re-claims the epoch for the switcher in the same
+transaction. Two instances therefore never interleave writes under
+one authority, and a zombie pre-restart instance is fenced by the
+restarted owner's epoch. Running two live instances concurrently
+is still unsupported host usage beyond this safety: volatile views
+(readiness phase, query snapshots) are per-instance, and the
+fenced instance's views are stale until it transitions again —
+hosts must treat construction of a replacement instance as
+superseding the old one. A store adapter cannot opt out of
+fencing: construction claims the epoch or fails (M3).
 
 ## 9. Outcome routing (no global error sink, one routing rule-set)
 
@@ -735,6 +856,29 @@ implements the declared mechanism:
     commit stands (durable, receipt + record intact), publication
     is suppressed; N+1's queries never display the gen-N write as
     current-scope truth.
+17. **Atomic multi-query invalidation (§6.5 round-3 protocol):**
+    a listener on the first invalidated query reads every affected
+    query during notification → all read `Unresolved` under the new
+    token (never a mixed set); nested transition from the listener
+    rejects typed; gated reads proceed without deadlock.
+18. **Cross-instance fencing (§4.2/§8):** independent instances
+    over one store (separate connections/managers), sequentially
+    and concurrently constructed → newest epoch owns; fenced
+    instance's execute/claim/bootstrap/attempt/adoption refuse
+    typed with zero writes and no transport invocation; owner
+    adopts the same generation; clear+re-begin across instances
+    advances monotonically. The concurrent-construction probe
+    retains both instances and exercises execute+claim through
+    each: exactly one commits/claims, the other refuses typed.
+19. **Bootstrap epoch coherence (§6.3/§6.4):** store flipped and
+    republished from a listener during baseline dispatch →
+    baseline outcomes still describe the activated epoch exactly.
+20. **Token issuer binding (§6.5/R2-M5):** a foreign coordinator's
+    equal (namespace, generation) token differs from the genuine
+    token, and presenting one coordinator's token to another
+    coordinator is rejected (no event accepted, state unchanged)
+    despite equal namespace+generation; clear invalidates even
+    own-issuer former tokens.
 
 ## 11. Migration from today's four modules
 
@@ -777,7 +921,20 @@ not change in this migration. Only their joining changes.
   below by the client↔server contract; receipts and delivery
   records purge independently, §5.4);
 - synchronization/conflict semantics for replicated domain data;
-- presentation, copy, and diagnostics storage.
+- presentation, copy, and diagnostics storage;
+- listener behaviour (M2): a listener must not synchronously
+  reload/republish its own query from inside its callback —
+  including during transition-reset dispatch — because Query
+  dispatch holds that query's delivery lock across callbacks and
+  same-query re-entry deadlocks the dispatching thread (wedging
+  the transition in progress). Safe alternatives: defer the
+  republish until after callback delivery, or publish *other*
+  queries synchronously. Reading snapshots, gated spine reads,
+  and nested-transition attempts (typed rejection) from listeners
+  are safe;
+- cross-query snapshot polling during a transition is not atomic
+  (M1): presentation must key off notifications, not poll
+  `snapshot()`/watch values across queries mid-`begin_scope`.
 
 ## 13. Freeze rule
 

@@ -1,24 +1,14 @@
 //! The composition spine (docs/composition-contract.md rev. 3.1,
-//! audit-repaired). Sealed joining of the four frozen boundaries.
-//!
-//! Repairs applied (docs/module5-audit.md):
-//! - Gate is reentrant (owner-tracked): bootstrap/listener re-entry
-//!   into gated calls cannot deadlock (A1). Publication ordering
-//!   itself comes from query scope stamps (§6.5), not from holding
-//!   the gate across dispatch.
-//! - Bootstrap re-derives availability **after** apply from fresh
-//!   snapshot reads; success path is proven (A2).
-//! - Claims are guarded inside the Delivery claim transaction
-//!   (B1); attempts use the post-initiation entry point with no
-//!   post-guard scope recheck (B2).
-//! - Baselines read via one `snapshot_sections` call (§6.4, B3).
-//! - Restart rehydrates readiness under the persisted durable
-//!   generation without advancing it (B5).
-//! - Empty fingerprints rejected; reset is spine-only (§5.4, B4).
+//! audit-repaired round 3). Sealed joining of the four frozen
+//! boundaries. Transitions swap all queries before any listener
+//! dispatch and release the gate before dispatching (the
+//! transitioning flag still rejects nested/concurrent transitions);
+//! a durable owner epoch fences superseded instances. See
+//! docs/module5-repair2-audit.md + module5-repair3-dispositions.md.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use super::store::{ComposedTx, CompositionStore, Receipt, ScopeHead};
+use super::store::{ComposedTx, CompositionStore, GuardOutcome, Receipt, ScopeHead};
 use crate::command::{
     Command, CommandFailure, CommandOutcome, Mutation, MutationError, Rejection, RejectionKind,
 };
@@ -33,83 +23,157 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reentrant gate: same-thread re-entry increments depth instead of
-/// deadlocking. Cross-thread exclusion is unchanged.
-struct ReentrantGate {
+/// Blocking reentrant gate (audit B-1): same-thread re-entry bumps
+/// depth; other threads block on a Condvar (no spin). Panic-safe:
+/// the guard's Drop always runs, restoring waiters.
+struct Gate {
     state: Mutex<(Option<std::thread::ThreadId>, u32)>,
+    released: Condvar,
 }
 
-impl ReentrantGate {
+impl Gate {
     fn new() -> Self {
-        ReentrantGate {
+        Gate {
             state: Mutex::new((None, 0)),
+            released: Condvar::new(),
         }
     }
     fn lock(&self) -> GateGuard<'_> {
         let me = std::thread::current().id();
         let mut g = lock(&self.state);
-        match g.0 {
-            Some(owner) if owner == me => {
-                g.1 += 1;
-            }
-            Some(_) => {
-                // Held by another thread: wait on a fresh lock cycle.
-                // (Mutex has no condvar here; spin briefly then retry —
-                // gate hold times are short and bounded.)
-                drop(g);
-                loop {
-                    std::thread::yield_now();
-                    let mut g2 = lock(&self.state);
-                    if g2.0.is_none() {
-                        *g2 = (Some(me), 1);
-                        return GateGuard { gate: self };
-                    }
-                    if g2.0 == Some(me) {
-                        g2.1 += 1;
-                        return GateGuard { gate: self };
-                    }
+        loop {
+            match g.0 {
+                Some(owner) if owner == me => {
+                    g.1 += 1;
+                    return GateGuard { gate: self };
+                }
+                Some(_) => {
+                    g = self
+                        .released
+                        .wait(g)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                None => {
+                    *g = (Some(me), 1);
+                    return GateGuard { gate: self };
                 }
             }
+        }
+    }
+    /// Try-lock for transition entry: `None` if another thread (or a
+    /// nested call on this thread — depth > 0) holds it. Used to
+    /// reject nested transitions instead of corrupting them (B-1).
+    fn try_transition(&self) -> Option<GateGuard<'_>> {
+        let me = std::thread::current().id();
+        let mut g = lock(&self.state);
+        match g.0 {
             None => {
                 *g = (Some(me), 1);
+                Some(GateGuard { gate: self })
             }
+            _ => None,
         }
-        GateGuard { gate: self }
     }
 }
 
 struct GateGuard<'a> {
-    gate: &'a ReentrantGate,
+    gate: &'a Gate,
 }
 
 impl Drop for GateGuard<'_> {
     fn drop(&mut self) {
         let mut g = lock(&self.gate.state);
-        if let Some((_, depth)) = g.0.zip(Some(g.1)) {
-            let _ = depth;
-        }
         g.1 = g.1.saturating_sub(1);
         if g.1 == 0 {
             g.0 = None;
+            self.gate.released.notify_all();
         }
     }
 }
 
-/// Spine-issued scope identity. `durable_generation` is the ONLY
-/// generation used for guards, records, stamps, and publication.
-/// It is also the readiness token's generation (rehydrated), so the
-/// two counters can never diverge within the spine.
+/// Transition ownership (repair R2-B1): the `transitioning` flag is
+/// held for the whole transition — durable advance, readiness
+/// re-seed, swap-all, mirror-all, AND listener dispatch — while the
+/// reentrant gate is released before dispatch. Nested/concurrent
+/// `begin_scope`/`clear_scope` therefore reject with
+/// `TransitionInProgress` even from listeners during dispatch,
+/// whereas gated reads on other threads proceed (the durable head
+/// and query stamps already describe the completed transition, so
+/// they evaluate correctly and cannot deadlock the transition).
+/// Exception (host obligation, contract §6.5/M2): a listener must
+/// not synchronously republish/reload its *own* query — Query
+/// dispatch holds that query's delivery lock across callbacks.
+struct TransitionGuard<'a, S, Q, K>
+where
+    S: CompositionStore + DeliveryStore + Send + Sync,
+    Q: Send + Sync + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
+{
+    comp: &'a Composition<S, Q, K>,
+    gate: Option<GateGuard<'a>>,
+}
+
+impl<S, Q, K> TransitionGuard<'_, S, Q, K>
+where
+    S: CompositionStore + DeliveryStore + Send + Sync,
+    Q: Send + Sync + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
+{
+    fn release_gate(&mut self) {
+        self.gate.take();
+    }
+}
+
+impl<S, Q, K> Drop for TransitionGuard<'_, S, Q, K>
+where
+    S: CompositionStore + DeliveryStore + Send + Sync,
+    Q: Send + Sync + 'static,
+    K: Clone + PartialEq + Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        *lock(&self.comp.transitioning) = false;
+    }
+}
+
+/// Spine-issued scope identity. **Opaque** (audit M-3): fields are
+/// private; only the spine constructs handles. `durable_generation`
+/// is the sole generation used for guards, records, stamps, and
+/// publication, and equals the readiness token's generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeHandle {
-    pub namespace: String,
-    pub durable_generation: u64,
-    pub readiness_token: ScopeToken,
+    namespace: String,
+    durable_generation: u64,
+    /// Durable owner epoch of the issuing instance (repair R2-B2);
+    /// always ≥ 1 for spine-issued handles (M3: no unfenced mode).
+    owner_epoch: u64,
+    readiness_token: ScopeToken,
 }
 
 impl ScopeHandle {
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+    pub fn durable_generation(&self) -> u64 {
+        self.durable_generation
+    }
+    pub fn owner_epoch(&self) -> u64 {
+        self.owner_epoch
+    }
     pub fn record_scope(&self) -> RecordScope {
         RecordScope::namespace(self.namespace.clone(), self.durable_generation)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransitionError {
+    /// A scope transition is already in progress (nested call from a
+    /// listener during dispatch, or a concurrent transition). The
+    /// durable generation was NOT advanced.
+    TransitionInProgress,
+    /// Empty namespace.
+    EmptyNamespace,
+    /// Store failure during the transition transaction.
+    Store,
 }
 
 /// One coherent remote bootstrap snapshot (§6.2).
@@ -143,8 +207,16 @@ where
     queries: Arc<QueryManager<Q, K>>,
     bus: ChangeBus<K>,
     readiness: Mutex<ReadinessCoordinator>,
-    gate: ReentrantGate,
+    gate: Gate,
     delivery_policy: DeliveryPolicy,
+    /// Durable owner epoch claimed at construction (R2-B2), always
+    /// ≥ 1: construction fails loudly if the claim cannot commit.
+    owner_epoch: u64,
+    /// Generation this instance's query manager was last stamped
+    /// with by a transition/adoption reset (`0` = never).
+    stamped_generation: Mutex<u64>,
+    /// True for the whole duration of a transition incl. dispatch.
+    transitioning: Mutex<bool>,
 }
 
 impl<S, Q, K> Composition<S, Q, K>
@@ -153,15 +225,25 @@ where
     Q: Send + Sync + 'static,
     K: Clone + PartialEq + Send + Sync + 'static,
 {
-    /// Construct + rehydrate (§7): if a durable head exists, seed
-    /// volatile readiness under its exact generation (`Starting`)
-    /// **without advancing it**. No new generation is issued here.
+    /// Construct + rehydrate (§7): claims the next durable owner
+    /// epoch (fencing any earlier live instance over this store —
+    /// repair R2-B2), then seeds volatile readiness from the durable
+    /// head **without advancing the generation**. Repeated
+    /// construction is the restart flow: the new instance adopts the
+    /// persisted generation (records stay claimable) and the old
+    /// instance's handles become stale by epoch.
     pub fn new(
         store: Arc<S>,
         queries: Arc<QueryManager<Q, K>>,
         bus: ChangeBus<K>,
         delivery_policy: DeliveryPolicy,
     ) -> Self {
+        // Epoch claim is required and loud (final precision repair,
+        // M3): construction never silently degrades to unfenced
+        // epoch 0. A store that cannot transact here cannot host a
+        // spine — fail at construction, not at first command.
+        let owner_epoch = CompositionStore::transact(&*store, |tx| tx.claim_owner_epoch())
+            .expect("composition owner-epoch claim failed: store must durably implement claim_owner_epoch");
         let mut readiness = ReadinessCoordinator::new();
         if let Ok(head) = store.scope_head() {
             if let (Some(ns), generation) = (&head.namespace, head.generation) {
@@ -175,9 +257,56 @@ where
             queries,
             bus,
             readiness: Mutex::new(readiness),
-            gate: ReentrantGate::new(),
+            gate: Gate::new(),
             delivery_policy,
+            owner_epoch,
+            stamped_generation: Mutex::new(0),
+            transitioning: Mutex::new(false),
         }
+    }
+
+    /// The owner epoch this instance claimed at construction (≥ 1).
+    pub fn owner_epoch(&self) -> u64 {
+        self.owner_epoch
+    }
+
+    fn epoch_current(&self, head_epoch: u64) -> bool {
+        self.owner_epoch == 0 || head_epoch == self.owner_epoch
+    }
+
+    /// Begin a transition if none is in progress (incl. its
+    /// listener-dispatch phase). `None` → caller rejects typed.
+    fn try_begin_transition(&self) -> Option<TransitionGuard<'_, S, Q, K>> {
+        if *lock(&self.transitioning) {
+            return None;
+        }
+        let gate = self.gate.try_transition()?;
+        if *lock(&self.transitioning) {
+            return None;
+        }
+        *lock(&self.transitioning) = true;
+        Some(TransitionGuard {
+            comp: self,
+            gate: Some(gate),
+        })
+    }
+
+    /// §6.5 atomic invalidation (repair R2-B1): swap every query and
+    /// mirror every watch value while the gate is held; record the
+    /// stamp; release the gate; only then dispatch listeners. Any
+    /// *dispatch* listener therefore observes the fully switched
+    /// set, nested transitions reject via the transitioning flag,
+    /// and no listener runs under the gate. Scope limit (M1):
+    /// independent `snapshot()`/watch pollers not reached through
+    /// dispatch may observe per-query intermediate states during
+    /// swap/mirror; listeners must not synchronously republish
+    /// their own query (M2, delivery lock held across callbacks).
+    fn apply_scoped_reset(&self, transition: &mut TransitionGuard<'_, S, Q, K>, generation: u64) {
+        let batch = self.queries.begin_scoped_reset(generation);
+        batch.mirror_all();
+        *lock(&self.stamped_generation) = generation;
+        transition.release_gate();
+        batch.dispatch_all();
     }
 
     pub fn readiness_snapshot(&self) -> crate::readiness::ReadinessSnapshot {
@@ -188,55 +317,157 @@ where
         self.store.scope_head()
     }
 
-    /// Rehydrated handle for the persisted head, if any (§7).
-    /// Does not advance the generation.
+    /// Idempotent adoption of the persisted head (B-2, R2-B2):
+    /// returns a handle at the persisted generation, re-seeding
+    /// volatile readiness **only if** not already seeded at that
+    /// exact token, and stamping this instance's query manager with
+    /// the adopted generation whenever it is not already stamped
+    /// (a fresh manager after restart would otherwise suppress
+    /// every scoped load forever). Never advances the generation,
+    /// never erases lifecycle progress for the same token.
+    ///
+    /// Returns `None` when the head is empty/cleared, when another
+    /// instance owns the durable epoch (this instance is fenced),
+    /// or while a transition is in progress on this instance (the
+    /// already-adopted fast path below still answers during
+    /// dispatch, since swaps complete before dispatch begins).
     pub fn rehydrated_handle(&self) -> Option<ScopeHandle> {
         let head = self.store.scope_head().ok()?;
         let ns = head.namespace.clone()?;
-        if head.generation == 0 {
+        if head.generation == 0 || !self.epoch_current(head.owner_epoch) {
             return None;
         }
-        let token = lock(&self.readiness)
-            .rehydrate_scope(ns.clone(), head.generation)?;
+        let generation = head.generation;
+        // Already adopted + stamped: idempotent, no dispatch round.
+        {
+            let seeded = {
+                let r = lock(&self.readiness);
+                r.current_scope()
+                    .is_some_and(|t| t.namespace() == ns && t.generation() == generation)
+            };
+            if seeded && *lock(&self.stamped_generation) == generation {
+                let token = lock(&self.readiness).current_scope()?.clone();
+                return Some(ScopeHandle {
+                    namespace: ns,
+                    durable_generation: generation,
+                    owner_epoch: self.owner_epoch,
+                    readiness_token: token,
+                });
+            }
+        }
+        let mut transition = self.try_begin_transition()?;
+        // Re-read under the transition: a racing switch on another
+        // instance fences us (epoch) or moves the generation.
+        let head2 = self.store.scope_head().ok()?;
+        if head2.namespace.as_deref() != Some(ns.as_str())
+            || head2.generation != generation
+            || !self.epoch_current(head2.owner_epoch)
+        {
+            return None;
+        }
+        let token = {
+            let mut r = lock(&self.readiness);
+            match r.current_scope() {
+                Some(existing)
+                    if existing.namespace() == ns && existing.generation() == generation =>
+                {
+                    existing.clone()
+                }
+                _ => r.rehydrate_scope(ns.clone(), generation)?,
+            }
+        };
+        self.apply_scoped_reset(&mut transition, generation);
         Some(ScopeHandle {
             namespace: ns,
-            durable_generation: head.generation,
+            durable_generation: generation,
+            owner_epoch: self.owner_epoch,
             readiness_token: token,
         })
     }
 
-    /// §4.2/§4.3 + §6.5: advance durable generation, begin volatile
-    /// readiness **at that same generation** (rehydrate path — one
-    /// counter, no drift), stamp-reset scoped snapshots, all inside
-    /// the gate before new-scope exposure.
-    pub fn begin_scope(&self, namespace: &str) -> Option<ScopeHandle> {
+    /// §4.2/§4.3 + §6.5 transition. Nested/concurrent transitions
+    /// are rejected with `TransitionInProgress` (B-1) — the durable
+    /// generation is never advanced by a rejected call, and no
+    /// returned handle is silently stolen.
+    ///
+    /// Same-namespace begin after restart (B-2): if the durable
+    /// head already is `{namespace, gen}` under this instance's
+    /// owner epoch and readiness is seeded for it, this is an
+    /// **adoption**, not a switch: returns the existing generation's
+    /// handle without advancing (and without a redundant reset
+    /// round if this manager is already stamped). Any other case —
+    /// different namespace, cleared head, this instance fenced by
+    /// a newer epoch, or unseeded readiness — is a genuine switch:
+    /// advances exactly once and claims the epoch for this
+    /// instance in the same transaction. Delivery records of an
+    /// adopted scope therefore stay claimable.
+    pub fn begin_scope(&self, namespace: &str) -> Result<ScopeHandle, TransitionError> {
         if namespace.trim().is_empty() {
-            return None;
+            return Err(TransitionError::EmptyNamespace);
         }
-        let _gate = self.gate.lock();
+        let mut transition = self
+            .try_begin_transition()
+            .ok_or(TransitionError::TransitionInProgress)?;
+        // Adoption fast path: head already this namespace, this
+        // instance owns the epoch, readiness seeded (restart flow).
+        if let Ok(head) = self.store.scope_head() {
+            if head.namespace.as_deref() == Some(namespace)
+                && head.generation > 0
+                && self.epoch_current(head.owner_epoch)
+            {
+                let seeded = {
+                    let r = lock(&self.readiness);
+                    r.current_scope()
+                        .map(|t| t.namespace() == namespace && t.generation() == head.generation)
+                        .unwrap_or(false)
+                };
+                if seeded {
+                    if *lock(&self.stamped_generation) != head.generation {
+                        self.apply_scoped_reset(&mut transition, head.generation);
+                    }
+                    let token = lock(&self.readiness)
+                        .current_scope()
+                        .expect("seeded above")
+                        .clone();
+                    return Ok(ScopeHandle {
+                        namespace: namespace.to_string(),
+                        durable_generation: head.generation,
+                        owner_epoch: self.owner_epoch,
+                        readiness_token: token,
+                    });
+                }
+            }
+        }
         let generation = CompositionStore::transact(&*self.store, |tx| {
-            tx.advance_scope(Some(namespace.to_string()))
+            tx.advance_scope(Some(namespace.to_string()), self.owner_epoch)
         })
-        .ok()?;
+        .map_err(|_| TransitionError::Store)?;
         let readiness_token =
-            lock(&self.readiness).rehydrate_scope(namespace.to_string(), generation)?;
-        self.queries.reset_all_scoped(generation);
-        Some(ScopeHandle {
+            lock(&self.readiness).rehydrate_scope(namespace.to_string(), generation)
+                .ok_or(TransitionError::Store)?;
+        self.apply_scoped_reset(&mut transition, generation);
+        Ok(ScopeHandle {
             namespace: namespace.to_string(),
             durable_generation: generation,
+            owner_epoch: self.owner_epoch,
             readiness_token,
         })
     }
 
-    /// §4 clear: generation advances, head unscoped, reset stamped
-    /// with the new generation (old-scope publications then fail
-    /// the stamp check even before the head check).
-    pub fn clear_scope(&self) {
-        let _gate = self.gate.lock();
-        let generation = CompositionStore::transact(&*self.store, |tx| tx.advance_scope(None))
-            .unwrap_or(0);
+    /// §4 clear. Same nested-rejection rule as `begin_scope`;
+    /// claims the owner epoch for this instance in the advance
+    /// transaction.
+    pub fn clear_scope(&self) -> Result<(), TransitionError> {
+        let mut transition = self
+            .try_begin_transition()
+            .ok_or(TransitionError::TransitionInProgress)?;
+        let generation = CompositionStore::transact(&*self.store, |tx| {
+            tx.advance_scope(None, self.owner_epoch)
+        })
+        .map_err(|_| TransitionError::Store)?;
         lock(&self.readiness).clear_scope();
-        self.queries.reset_all_scoped(generation);
+        self.apply_scoped_reset(&mut transition, generation);
+        Ok(())
     }
 
     fn head_is(&self, namespace: &str, generation: u64) -> bool {
@@ -246,20 +477,32 @@ where
         }
     }
 
-    /// §6.5 gate for a handle (durable head equality).
-    pub fn publication_allowed(&self, handle: &ScopeHandle) -> bool {
-        let _gate = self.gate.lock();
-        self.head_is(&handle.namespace, handle.durable_generation)
+    /// Handle currency: namespace+generation equal to the durable
+    /// head AND (unfenced or epoch equal) — a fenced instance's
+    /// handle is stale even at the current generation (R2-B2).
+    fn head_is_handle(&self, handle: &ScopeHandle) -> bool {
+        match self.store.scope_head() {
+            Ok(h) => {
+                h.namespace.as_deref() == Some(handle.namespace.as_str())
+                    && h.generation == handle.durable_generation
+                    && (handle.owner_epoch == 0 || h.owner_epoch == handle.owner_epoch)
+            }
+            Err(()) => false,
+        }
     }
 
-    /// Publish iff still current (§6.5). The gate is dropped before
-    /// bus dispatch so listeners re-entering spine methods cannot
-    /// deadlock (A1); scope suppression for query *state* is atomic
-    /// at swap time via stamps, not lock-held across dispatch.
+    /// §6.5 gate for a handle (durable head + epoch equality).
+    pub fn publication_allowed(&self, handle: &ScopeHandle) -> bool {
+        let _gate = self.gate.lock();
+        self.head_is_handle(handle)
+    }
+
+    /// Publish iff still current (§6.5). Gate dropped before bus
+    /// dispatch (A1); state suppression is atomic via stamps.
     pub fn publish_scoped(&self, handle: &ScopeHandle, keys: Vec<K>) -> bool {
         let allowed = {
             let _gate = self.gate.lock();
-            self.head_is(&handle.namespace, handle.durable_generation)
+            self.head_is_handle(handle)
         };
         if !allowed {
             return false;
@@ -283,7 +526,6 @@ where
         C: Command<Tx = <S as CompositionStore>::Tx, Key = K>,
     {
         let id = command.id();
-        // §5.4: empty fingerprint rejected (collides distinct requests).
         if canonical_request.trim().is_empty() {
             return CommandOutcome::Rejected(Rejection {
                 command: id,
@@ -291,7 +533,6 @@ where
                 code: "empty_request_fingerprint",
             });
         }
-        // §5.1 structural validation (pre-transaction).
         if let Err(rejection) = command.validate(input) {
             return CommandOutcome::Rejected(rejection);
         }
@@ -304,7 +545,11 @@ where
             handle.namespace, handle.durable_generation, operation_id
         );
         let fingerprint = canonical_request.to_string();
-        let scope_pair = (handle.namespace.clone(), handle.durable_generation);
+        let scope_pair = (
+            handle.namespace.clone(),
+            handle.durable_generation,
+            handle.owner_epoch,
+        );
 
         enum TxOutcome {
             Applied { enqueued: bool },
@@ -315,8 +560,9 @@ where
 
         let mut captured_rejection: Option<Rejection> = None;
         let tx_result = CompositionStore::transact(&*self.store, |tx| {
-            if !tx.guard_scope(Some(&scope_pair))? {
-                return Ok(TxOutcome::StaleScope);
+            match tx.guard_scope_typed(Some(&scope_pair))? {
+                GuardOutcome::Current => {}
+                GuardOutcome::Stale => return Ok(TxOutcome::StaleScope),
             }
             if let Some(receipt) = tx.receipt(&scoped_id) {
                 let same = receipt.command == id.0
@@ -417,11 +663,14 @@ where
         }
     }
 
-    /// §5.6.1 guarded claim. Ordering: spine guard transaction →
-    /// Delivery claim transaction (its own in-tx `guard_scope` via
-    /// the DeliveryTx override; §5.6.1). A switch committed between
-    /// the two is caught by the in-claim guard; a switch after
-    /// claim is caught by the initiation guard (§5.6.2).
+    /// §5.6.1 guarded claim — ONE transaction (repair R2-M1): the
+    /// durable guard (namespace+generation+owner epoch) executes
+    /// inside the claim transaction via the DeliveryTx typed hook
+    /// as its first step and stamps the claim in the same commit.
+    /// There is no separate pre-guard transaction; the epoch entry
+    /// check below is only a fast path (the in-transaction guard is
+    /// authoritative), and stale scope or a fenced epoch surfaces
+    /// as typed `ScopeStale`, never `Store`.
     pub fn claim_next_guarded(
         &self,
         handle: &ScopeHandle,
@@ -429,23 +678,30 @@ where
         now_ms: i64,
         lease_expires_at_ms: i64,
     ) -> Result<Option<Claim>, crate::delivery::DeliveryError> {
-        {
-            let _gate = self.gate.lock();
-            let pair = (handle.namespace.clone(), handle.durable_generation);
-            let ok = CompositionStore::transact(&*self.store, |tx| tx.guard_scope(Some(&pair)))
-                .map_err(|_| crate::delivery::DeliveryError::Store)?;
-            if !ok {
-                return Err(crate::delivery::DeliveryError::ScopeStale);
+        // Fast-path epoch fence (in-tx guard remains authoritative).
+        if handle.owner_epoch > 0 {
+            match self.store.scope_head() {
+                Ok(h) if h.owner_epoch == handle.owner_epoch => {}
+                _ => return Err(crate::delivery::DeliveryError::ScopeStale),
             }
         }
         let authority = AllowCurrentHead { inner: self };
         let coord = DeliveryCoordinator::new(&*self.store, self.delivery_policy)
             .with_scope_authority(&authority);
+        let coord = if handle.owner_epoch > 0 {
+            coord.with_owner_epoch(handle.owner_epoch)
+        } else {
+            coord
+        };
         coord.claim_next(&handle.record_scope(), worker_id, now_ms, lease_expires_at_ms)
     }
 
     /// §5.6.2 attempt: initiation guard = linearization point, then
-    /// the post-initiation entry (no scope recheck afterwards).
+    /// the post-initiation entry (no scope recheck afterwards). The
+    /// guard is the typed channel: `Stale` → `ScopeStale` outcome
+    /// (transport never invoked), `Err` → `DeliveryError::Store`.
+    /// The epoch in the guard is this instance's claimed epoch, so
+    /// a fenced instance cannot initiate sends.
     pub fn attempt_guarded<F>(
         &self,
         claim: &Claim,
@@ -457,28 +713,30 @@ where
     {
         match &claim.scope {
             RecordScope::Namespace { namespace, generation } => {
-                let _gate = self.gate.lock();
-                let pair = (namespace.clone(), *generation);
-                let ok = CompositionStore::transact(&*self.store, |tx| {
-                    tx.guard_scope(Some(&pair))
+                let pair = (namespace.clone(), *generation, self.owner_epoch);
+                let outcome = CompositionStore::transact(&*self.store, |tx| {
+                    tx.guard_scope_typed(Some(&pair))
                 })
                 .map_err(|_| crate::delivery::DeliveryError::Store)?;
-                if !ok {
+                if outcome == GuardOutcome::Stale {
                     return Ok(AttemptOutcome::ScopeStale);
                 }
             }
             RecordScope::Background { .. } => {}
         }
-        // Linearization point passed: attempt is in-flight by
-        // definition. No scope recheck from here on (§5.6.2).
         let authority = AllowCurrentHead { inner: self };
         let coord = DeliveryCoordinator::new(&*self.store, self.delivery_policy)
             .with_scope_authority(&authority);
         coord.attempt_after_initiation(claim, now_ms, transport)
     }
 
-    /// §6 bootstrap. Gate is NOT held across load/publish dispatch
-    /// (A1); suppression is by scope stamp + durable-head checks.
+    /// §6 bootstrap (repair R2-M2): availability is derived by the
+    /// spine itself from the SAME scoped load epoch that loads the
+    /// baseline queries — outcomes are read from the activated
+    /// snapshots inside the manager's run lock, never from a host
+    /// closure that could observe a different instant. Outcome
+    /// names are the `sections` names positionally when counts
+    /// match, else `query#<index>` in registration order.
     pub fn bootstrap(
         &self,
         handle: &ScopeHandle,
@@ -487,14 +745,22 @@ where
         fetch_remote: impl FnOnce() -> Option<RemoteSnapshot>,
         publish: impl FnOnce(&RemoteSnapshot),
     ) -> BootstrapOutcome {
-        // Step 2 (§6.4): scoped initial load + ONE snapshot read.
-        self.queries
-            .load_initial_scoped(handle.durable_generation, handle.durable_generation);
-        let snap = self.store.snapshot_sections(sections);
-        let outcomes: Vec<(String, bool)> = snap
-            .iter()
-            .map(|(name, rows)| (name.clone(), !rows.is_empty()))
-            .collect();
+        // Fenced instance (newer owner epoch exists): drop before
+        // any load/fetch (§5.3 epoch conjunct, fast path — the
+        // apply guard below remains authoritative for races).
+        if handle.owner_epoch > 0 {
+            match self.store.scope_head() {
+                Ok(h) if h.owner_epoch == handle.owner_epoch => {}
+                _ => return BootstrapOutcome::DroppedStale,
+            }
+        }
+        // Step 2/3 (§6.4): ONE scoped load epoch; baseline
+        // availability derives from its activated snapshots.
+        let epoch_outcomes = self.queries.load_initial_scoped_epoch(
+            handle.durable_generation,
+            handle.durable_generation,
+        );
+        let outcomes = named_outcomes(&epoch_outcomes, sections, handle.durable_generation);
         let baseline = mapper(&outcomes);
         if !lock(&self.readiness).baseline_loaded(&handle.readiness_token, baseline) {
             return BootstrapOutcome::DroppedStale;
@@ -510,16 +776,22 @@ where
             };
         };
         if snapshot.namespace != handle.namespace {
+            lock(&self.readiness).reconcile_failed(&handle.readiness_token);
             return BootstrapOutcome::DroppedMismatch;
         }
         if snapshot.generation != handle.durable_generation {
             lock(&self.readiness).reconcile_failed(&handle.readiness_token);
             return BootstrapOutcome::DroppedStale;
         }
-        let pair = (handle.namespace.clone(), handle.durable_generation);
+        let pair = (
+            handle.namespace.clone(),
+            handle.durable_generation,
+            handle.owner_epoch,
+        );
         let applied = CompositionStore::transact(&*self.store, |tx| {
-            if !tx.guard_scope(Some(&pair))? {
-                return Ok(false);
+            match tx.guard_scope_typed(Some(&pair))? {
+                GuardOutcome::Current => {}
+                GuardOutcome::Stale => return Ok(false),
             }
             for (section, rows) in &snapshot.sections {
                 tx.apply_section(section, rows)?;
@@ -537,21 +809,16 @@ where
                 return BootstrapOutcome::Failed;
             }
         }
-        // Publish-once, gated by durable head (no gate held).
-        if self.head_is(&handle.namespace, handle.durable_generation) {
+        if self.head_is_handle(handle) {
             publish(&snapshot);
-            // Scoped reload so queries observe applied state under
-            // the current stamp (suppressed automatically if a
-            // switch intervened).
-            self.queries
-                .load_initial_scoped(handle.durable_generation, handle.durable_generation);
         }
-        // Step 8 (A2): re-derive from POST-APPLY snapshot reads.
-        let post = self.store.snapshot_sections(sections);
-        let post_outcomes: Vec<(String, bool)> = post
-            .iter()
-            .map(|(name, rows)| (name.clone(), !rows.is_empty()))
-            .collect();
+        // Step 8 (A2 + R2-M2): re-derive from post-apply outcomes of
+        // a fresh scoped load epoch (same derivation, new epoch).
+        let post_epoch = self.queries.load_initial_scoped_epoch(
+            handle.durable_generation,
+            handle.durable_generation,
+        );
+        let post_outcomes = named_outcomes(&post_epoch, sections, handle.durable_generation);
         let auth = mapper(&post_outcomes);
         if lock(&self.readiness).reconcile_succeeded(&handle.readiness_token, auth) {
             BootstrapOutcome::Ready
@@ -559,6 +826,28 @@ where
             BootstrapOutcome::DroppedStale
         }
     }
+}
+
+/// Name epoch outcomes for the host mapper: section names
+/// positionally when counts match, else `query#<index>`.
+/// `has` is true only for queries stamped at `generation`.
+fn named_outcomes(
+    epoch: &[(bool, u64)],
+    sections: &[&str],
+    generation: u64,
+) -> Vec<(String, bool)> {
+    epoch
+        .iter()
+        .enumerate()
+        .map(|(i, (has, stamp))| {
+            let name = if epoch.len() == sections.len() {
+                sections[i].to_string()
+            } else {
+                format!("query#{i}")
+            };
+            (name, *has && *stamp == generation)
+        })
+        .collect()
 }
 
 /// ScopeAuthority adapter: currency = durable head equality.

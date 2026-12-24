@@ -87,6 +87,16 @@ pub struct Claim {
     pub expires_at_ms: i64,
 }
 
+/// Outcome of a transactional scope guard (audit B-3): stale scope
+/// is a distinct, typed result — never conflated with storage failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardOutcome {
+    /// Head still equals the captured scope at write time.
+    Current,
+    /// A scope switch committed first; guard matched nothing.
+    Stale,
+}
+
 /// Transaction view supplied by a host storage adapter. Records are
 /// snapshots inside one adapter transaction; the coordinator performs
 /// conditional logic against this snapshot and the adapter must commit
@@ -110,6 +120,39 @@ pub trait DeliveryTx {
     /// prove Delivery lifecycle logic only.
     fn guard_scope(&mut self, _scope: &RecordScope) -> Result<bool, ()> {
         Ok(true)
+    }
+
+    /// Typed guard variant (audits B-3, R2-B2): the claim path uses
+    /// THIS channel so a stale claim is never reported as
+    /// `DeliveryError::Store` — `Stale` means the conditional write
+    /// matched nothing (scope switched, or the claiming instance
+    /// was fenced by a newer owner epoch); `Err(())` is a genuine
+    /// storage failure. `owner_epoch: Some(e)` (composition spine)
+    /// additionally requires the head's owner epoch to equal `e`;
+    /// `None` (standalone) matches on scope only.
+    ///
+    /// Capability distinction (final precision repair, M3): the
+    /// default implementation **fails closed** when an epoch is
+    /// presented — `Err(())`, which the claim path surfaces as
+    /// `DeliveryError::Store` without claiming — instead of
+    /// silently ignoring the epoch. Spine adapters MUST override
+    /// this method with a real epoch-aware conditional guard;
+    /// `guard_scope`-only adapters remain valid for standalone
+    /// (epoch `None`) use, where the epoch distinction does not
+    /// exist, and can never silently claim under the spine.
+    fn guard_scope_typed(
+        &mut self,
+        scope: &RecordScope,
+        owner_epoch: Option<u64>,
+    ) -> Result<GuardOutcome, ()> {
+        if owner_epoch.is_some() {
+            return Err(());
+        }
+        Ok(if self.guard_scope(scope)? {
+            GuardOutcome::Current
+        } else {
+            GuardOutcome::Stale
+        })
     }
 }
 
@@ -251,6 +294,7 @@ pub struct DeliveryCoordinator<'a, S: DeliveryStore> {
     store: &'a S,
     policy: DeliveryPolicy,
     scope_authority: &'a dyn ScopeAuthority,
+    owner_epoch: Option<u64>,
 }
 
 impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
@@ -259,11 +303,21 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
             store,
             policy,
             scope_authority: &crate::command::AllowAllScopeAuthority,
+            owner_epoch: None,
         }
     }
 
     pub fn with_scope_authority(mut self, scope_authority: &'a dyn ScopeAuthority) -> Self {
         self.scope_authority = scope_authority;
+        self
+    }
+
+    /// Fence claims by composition owner epoch (repair R2-B2): the
+    /// in-transaction claim guard additionally requires the durable
+    /// head's owner epoch to equal `epoch`. Set by the spine from
+    /// the claiming handle; standalone coordinators leave it `None`.
+    pub fn with_owner_epoch(mut self, epoch: u64) -> Self {
+        self.owner_epoch = Some(epoch);
         self
     }
 
@@ -326,7 +380,8 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
     }
 
     /// Atomically claim the earliest eligible record for `scope`.
-    /// Attempt budget counts claims, bounding crash-loops.
+    /// The scope guard and the claim stamp commit in ONE transaction
+    /// (§5.6.1); attempt budget counts claims, bounding crash-loops.
     pub fn claim_next(
         &self,
         scope: &RecordScope,
@@ -338,13 +393,23 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
             return Err(DeliveryError::ScopeStale);
         }
 
-        let result = self.store.transact(|tx| {
-            // §5.6.1: the claim transition itself is ordered against
-            // scope advance inside this transaction. A point-in-time
-            // authority check above is only a fast path.
-            if !tx.guard_scope(scope)? {
-                return Err(());
-            }
+        // §5.6.1 single-transaction claim (repair R2-M1 doc fix): the
+        // typed guard conditional write executes INSIDE this claim
+        // transaction as its first step — there is no separate
+        // pre-guard transaction. Stale scope (or a fenced owner
+        // epoch) surfaces as ScopeStale, never as Store.
+        enum ClaimTx {
+            Claimed(Option<Claim>),
+            StaleScope,
+        }
+        let result: Result<ClaimTx, DeliveryError> = (|| {
+            self.store
+                .transact(|tx| -> Result<ClaimTx, ()> {
+                    match tx.guard_scope_typed(scope, self.owner_epoch) {
+                        Ok(GuardOutcome::Current) => {}
+                        Ok(GuardOutcome::Stale) => return Ok(ClaimTx::StaleScope),
+                        Err(()) => return Err(()),
+                    }
             let before = tx.records();
             let mut records = before.clone();
 
@@ -417,16 +482,22 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                         expires_at_ms: lease_expires_at_ms,
                     };
                     sync_records(tx, &before, &records)?;
-                    return Ok(Some(claim));
+                    return Ok(ClaimTx::Claimed(Some(claim)));
                 }
 
                 if changed {
                     sync_records(tx, &before, &records)?;
                 }
-                return Ok(None);
+                return Ok(ClaimTx::Claimed(None));
             }
-        });
-        result.map_err(|_| DeliveryError::Store)
+            })
+            .map_err(|_| DeliveryError::Store)
+        })();
+        match result {
+            Ok(ClaimTx::Claimed(c)) => Ok(c),
+            Ok(ClaimTx::StaleScope) => Err(DeliveryError::ScopeStale),
+            Err(e) => Err(e),
+        }
     }
 
     /// Run one claimed attempt. The transport callback is invoked
