@@ -131,6 +131,13 @@ Hard rules:
   must exceed the client's maximum retry+reconcile window;
   completion evidence arriving after purge is ignored without
   resurrecting the record (already a Delivery invariant).
+- The client's **command-receipt retention** (composition contract
+  §5.4) is a separate, independent horizon on the client side: it
+  must cover at least the maximum plausible re-submission window
+  for that operation class, and should be aligned with — never
+  shorter than — the window in which the server's dedupe record
+  for the same scoped id is still authoritative. Purging delivery
+  records never shortens receipt retention, and vice versa.
 
 ## 8. Conformance (how drift fails loudly)
 

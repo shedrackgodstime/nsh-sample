@@ -1,6 +1,20 @@
 # Module 5 — Composition / Bootstrap Contract
 
-**Status: design freeze candidate. Not implemented yet.**
+**Status: design freeze candidate (rev. 2 — critical issues resolved
+in-document; still not implemented).**
+
+Rev. 2 changes, in response to review: §5.1 splits structural vs
+transactional validation; §5.3 replaces "recheck inside the
+transaction" with an atomicity requirement (conditional-write
+guard / serializable / strict-2PL — a read is not sufficient under
+MVCC) with the failing interleaving spelled out; §5.4 separates
+command-receipt retention from delivery-record retention;
+§5.6 gives Delivery claim/initiation/outcome the same atomic
+ordering against scope switches; §6.2 confines snapshot coherence
+to what the server contract can actually guarantee; §6.4 requires
+one consistent local read snapshot for the baseline; §10 probes
+extended to 14 (MVCC scope race, idempotency-after-purge,
+claim/send races, baseline consistency).
 
 This document defines the fifth boundary that joins the four
 provisionally frozen `app-model` boundaries — `query`, `command`,
@@ -132,22 +146,44 @@ durable head again.
 
 ## 5. Atomic command execution (the sealed write path)
 
-### 5.1 Sequence
+### 5.1 Two kinds of validation
+
+Validation is split by *where its truth lives*. Confusing the two
+is how TOCTOU bugs are born: a check performed against state that
+can change before commit proves nothing about commit time.
+
+| Kind | Examples | Where checked |
+|---|---|---|
+| **Structural** (stateless) | payload well-formed, enum ranges, text non-empty/length-bounded | Before the transaction (fast reject) |
+| **Transactional** (state-dependent) | referenced resource exists, caller owns it, operation still permitted, inputs still valid against current state, scope current | Inside the transaction, against transactional reads — authoritative |
+
+A structural check before the transaction is an optimisation; the
+transactional check is the only authoritative one. A command that
+validates state-dependently outside the transaction and trusts it
+inside is non-conforming by construction (§5.5).
+
+### 5.2 Sequence
 
 ```text
-1. validate input (command-local, before any transaction)
+1. structural validation (stateless, before any transaction)
 2. begin store transaction over the host's atomic domain
-3. RECHECK scope inside the transaction:
-   durable head == (namespace, generation) from the command context,
-   else reject stale_scope and roll back      <-- closes the TOCTOU race
+3. SCOPE GUARD — atomic conditional write on the durable scope head:
+   UPDATE head SET generation = generation      -- no-op write, same value
+   WHERE namespace = ? AND generation = ?
+   zero rows matched -> reject stale_scope, roll back
+   (see §5.3: this write takes the head row's write lock, so a
+   concurrent switch either commits entirely before this guard —
+   guard sees the new generation and rejects — or entirely after,
+   committing behind a still-current scope. Never interleaved.)
 4. idempotency check inside the transaction
-   (applied receipt or existing canonical delivery record)
-5. mutate domain state via the transaction port
+   (command receipt, §5.4 — never the delivery record)
+5. transactional validation + mutate domain state via the port
 6. if the command declares a remote effect, insert THE canonical
    delivery record (operation_id, command, payload, created_at_ms,
    structured scope, ordering lane) in the same transaction
-7. else record the applied receipt in the same transaction
-8. COMMIT (all of domain + receipt/record, or none)
+7. ALWAYS record the command receipt (operation_id, outcome-class)
+   in the same transaction — with or without a delivery record
+8. COMMIT (all of domain + receipt + record, or none)
 9. publish the command's declared change keys   <-- only now, only on success
 10. return typed CommandOutcome
 ```
@@ -155,9 +191,115 @@ durable head again.
 A fast-path read outside the transaction (step 4 pre-check) is
 permitted as an optimisation only; the in-transaction check in
 step 4 is authoritative. The scope pre-check may likewise exist,
-but step 3 is the only authoritative one.
+but the step-3 guard is the only authoritative one.
 
-### 5.2 The canonical record
+### 5.3 Why a recheck is not enough — the atomicity requirement
+
+**A read inside a transaction does not order against a concurrent
+writer.** Under MVCC/read-committed isolation, this interleaving
+commits cleanly today:
+
+```text
+T_cmd   reads head = gen 12
+T_sw    writes head = gen 13, commits
+T_cmd   (still seeing gen 12) writes domain rows, commits   ✗ WRONG
+```
+
+Both transactions "succeeded" and the write landed in a scope that
+no longer exists. The guard in step 3 closes this by making the
+check a **write**, not a read: the conditional no-op UPDATE must
+acquire the head row's write lock. Whichever transaction takes that
+lock first wins; the other blocks until the first commits, then
+either matches (switch goes after) or matches zero rows (switch
+went first). The store-level mechanisms that satisfy the guard —
+any one is sufficient, the host declares which:
+
+- **Atomic conditional write** on the head row (as above): the
+  canonical mechanism; works under read-committed.
+- **Serializable isolation** with predicate/row conflict detection
+  covering the head read: the loser's commit aborts.
+- **Strict two-phase locking** where the guard read takes a write
+  lock equivalent to the conditional update.
+
+The same requirement applies symmetrically to delivery claims
+(§5.6): claim, outcome-recording, and send-initiation must each be
+ordered against scope advance by one of these mechanisms — a
+point-in-time authority check before claiming is **not** sufficient,
+for exactly the reason above.
+
+Stores that cannot provide any of these (snapshot-swap in-memory
+stores included) prove logic only. They must not be cited as proof
+of scope safety — the same honesty rule Delivery already states.
+
+### 5.4 Two retentions, never conflated
+
+| Record | Responsibility | Lifetime |
+|---|---|---|
+| **Command receipt** | "this operation already applied" — the idempotency answer | Retained per the operation's dedupe horizon, independent of everything below; purging it re-opens duplicate execution |
+| **Delivery record** | "this intent is still owed to the remote" | Purged at its retention horizon after completion; purge says nothing about idempotency |
+
+Consequences:
+
+- Step 4 checks the **receipt**, never the delivery record. The
+  receipt is written at step 7 for *every* committed command —
+  with-delivery and local-only alike (today's executor writes a
+  receipt only when no delivery is enqueued; that asymmetry is
+  removed: after purge, the receipt is the only thing standing
+  between a retried command and double execution).
+- Receipt retention must cover at least the client'sMaximum
+  plausible re-submission window for that operation class, and
+  should be aligned with the server dedupe horizon in the
+  client↔server contract. Purging receipts is a declared host
+  policy with a stated horizon — never an accident of delivery
+  completion.
+- `AlreadyApplied` therefore survives delivery completion + purge
+  + restart. The conformance probes (§11) include this case
+  explicitly.
+
+### 5.5 Forbidden outside this path
+
+- mutating scoped domain state outside the transaction port;
+- publishing change keys before commit, or on rollback;
+- enqueueing delivery outside the command transaction;
+- deriving scope by parsing operation-id text;
+- regenerating operation identity on retry (Delivery already
+  forbids this; here it is also forbidden at creation sites);
+- trusting pre-transaction state checks as authoritative
+  (§5.1 — transactional validation is the only authoritative kind);
+- looking up idempotency in the delivery record (§5.4).
+
+### 5.6 Delivery scope safety (same strength as Command)
+
+Delivery has three moments where scope advance must be ordered
+against it. Each uses the §5.3 mechanisms — never a bare
+point-in-time check:
+
+1. **Claim.** The claim transition is a conditional write in the
+   delivery transaction that additionally **revalidates the
+   durable head** (conditional write on the head, or serializable
+   conflict on it) in the same transaction that stamps the claim.
+   A switch committed before the claim transaction either blocks
+   it or makes it match zero; a claim never begins for a stale
+   scope.
+2. **Send initiation.** Between claim and physical send, the
+   worker re-acquires the same guard: a conditional write on the
+   head row in a short transaction (or an equivalent fencing
+   token read under the §5.3 mechanism) immediately before
+   invoking transport. A switch that landed after claim but
+   before initiation aborts the send (`ScopeStale`); the claim is
+   released without consuming the attempt as a transport outcome.
+3. **Outcome recording.** Already fenced by claim token (Delivery
+   invariant CLAIM-2). Additionally, completion evidence arriving
+   for a record whose scope analysis shows it was initiated after
+   a switch is impossible by (2) — anything recorded is for a send
+   genuinely initiated under its captured scope, recorded against
+   that scope only, and can never mutate the new scope's records.
+
+Sends already physically in flight when a switch lands cannot be
+recalled (unchanged); their outcomes are recorded against their
+own captured scope and nothing else.
+
+### 5.7 The canonical record
 
 One record type serves Command and Delivery. Its identity fields
 are written once, at step 6, and never regenerated:
@@ -177,15 +319,6 @@ record directly. The current two-shape mapping
 only by a test adapter with thread-local context) is replaced by
 this single creation point.
 
-### 5.3 Forbidden outside this path
-
-- mutating scoped domain state outside the transaction port;
-- publishing change keys before commit, or on rollback;
-- enqueueing delivery outside the command transaction;
-- deriving scope by parsing operation-id text;
-- regenerating operation identity on retry (Delivery already
-  forbids this; here it is also forbidden at creation sites).
-
 ## 6. Bootstrap / reconciliation owner
 
 Readiness today *records* events. This module *performs* them, in
@@ -194,22 +327,24 @@ one fixed order, for the current scope:
 ### 6.1 Sequence
 
 ```text
-1. begin_scope (durable generation, §4)                toughness: token T
-2. load_initial: every registered query loads from the local store
+1. begin_scope (durable generation, §4)                token T
+2. load_initial as ONE consistent local read (§6.4): every
+   registered query loads from the same local store snapshot
 3. derive baseline availability via the host-declared mapper (§6.3)
    -> readiness.baseline_loaded(T, availability)
 4. readiness.reconcile_started(T)
 5. fetch ONE coherent remote snapshot, tagged with
-   (scope echo, server revision, schema version)      [wire contract §9]
+   (scope echo, server revision, schema version)
+   [client↔server truth contract: authority + revision rules]
 6. apply-or-drop decision:
    - snapshot scope != T.namespace            -> drop (account mismatch)
    - snapshot generation/revision stale for T -> drop (stale)
    - else open ONE store transaction:
-       recheck durable head == T              (§4 recheck, as §5.3)
+       scope guard (§5.3 conditional write on the durable head == T)
        apply ALL snapshot sections atomically (all or none)
        COMMIT
 7. publish the changed keys once, after commit
-8. derive authoritative availability via the mapper; 
+8. derive authoritative availability via the mapper;
    readiness.reconcile_succeeded(T, availability)
 ```
 
@@ -229,9 +364,25 @@ Retry scheduling of reconciliation belongs to the host scheduler
 ### 6.2 What “one coherent snapshot” means
 
 All sections in one bootstrap response come from one server
-revision (see the client↔server truth contract, §9 there). The
-spine never merges half of one revision with half of another:
-apply is all-or-nothing.
+revision. **The client cannot manufacture this guarantee** — it is
+a server obligation (single-revision read or equivalent
+snapshot-isolation read on the server), declared in the
+client↔server truth contract (authority matrix + revision rules).
+What the client *can* and must guarantee:
+
+- it never merges half of one revision with half of another
+  (apply is all-or-nothing, step 6);
+- it drops snapshots whose scope/revision tag does not match the
+  current token (step 6 pre-check), and re-verifies scope
+  atomically inside the apply transaction (§5.3 guard);
+- a snapshot that crossed a scope switch in flight is dropped
+  twice over: tag mismatch if the namespace changed, guard
+  failure if only the generation changed.
+
+If the server cannot yet honour single-revision reads for an
+endpoint, that endpoint is not a bootstrap source — partial
+per-section refresh remains possible later, but bootstrap claims
+coherence only over revision-tagged snapshots.
 
 ### 6.3 Availability mapping stays host policy — executed once, here
 
@@ -240,6 +391,31 @@ Whether, e.g., “some sections `Error`, others `Ready`” aggregates to
 it requires the host to declare **one** availability mapper and
 executes it at exactly two points (baseline, after apply). No
 feature code derives availability ad hoc.
+
+### 6.4 Baseline consistency: one local read snapshot
+
+`load_initial` (step 2) must read every registered query from **one
+consistent local store snapshot**, not from whatever each loader
+happens to see at its own moment. While other actors (commands,
+delivery follow-ups) may be writing, a query-at-a-time read can
+observe a torn baseline: section A pre-commit, section B
+post-commit — and the availability derived from it describes a
+store state that never existed.
+
+Requirement, stated as a store capability the host declares:
+
+- the local read phase runs inside **one read transaction /
+  snapshot** over the composition domain, with all loaders
+  executing against that snapshot; or, equivalently, writers are
+  fenced for the duration of the read phase by the same §5.3
+  mechanism family (any §5.3 mechanism applied to the baseline
+  read suffices);
+- availability is derived only from that snapshot's outcomes.
+
+Stores that offer neither (per-key reads with interleavable
+writers) may still use Query standalone, but bootstrap over them
+must not claim baseline coherence — §11 lists this as a probe
+outcome distinction, not a silent degradation.
 
 ## 7. Restart recovery
 
@@ -267,8 +443,8 @@ Crash windows and their outcomes:
 
 The spine defines one **composition domain**: one store, one
 serialization discipline. Within it, scope switch vs command commit
-is safe by construction (in-transaction recheck, §5.3), so no global
-lock ordering needs to be assumed between modules' internal locks.
+is safe by construction (the §5.3 atomic guard), so no global lock
+ordering needs to be assumed between modules' internal locks.
 Across processes, safety comes only from the host store's atomic
 conditional transitions — in-memory adapters prove logic, never
 multi-process atomicity (same honesty rule as Delivery).
@@ -292,22 +468,29 @@ routing invariants between them:
 ## 10. Conformance probes (freeze evidence)
 
 The spine is frozen only when all of these pass against **two**
-adapters (in-memory logic adapter + one durable store adapter),
-mirroring the existing modules' evidence bar:
+adapters (in-memory logic adapter + one durable store adapter with
+a declared §5.3 mechanism), mirroring the existing modules'
+evidence bar. Logic-only adapters must be labelled as such; probes
+1, 6, 12, and 13 are only meaningful against an adapter that
+actually implements the declared mechanism:
 
-1. **Scope race:** switch begins between command pre-check and
-   commit → command rejects `stale_scope`, zero writes visible.
+1. **Scope race (MVCC form):** command transaction reads head at
+   gen N; switch commits gen N+1 concurrently → command's guard
+   matches zero rows (or its commit aborts) and **zero** domain
+   writes become visible. The read-only-recheck interleaving of
+   §5.3 must fail this probe.
 2. **Restart monotonicity:** kill and restart; new generations never
    reuse a generation carried by a durable delivery record.
 3. **Crash after commit, before publish:** restart; query rebuild
    shows the committed data; delivery record present exactly once.
 4. **Rollback publishes nothing:** injected commit failure →
-   no domain change, no delivery record, no query notification.
+   no domain change, no delivery record, no receipt, no query
+   notification.
 5. **Duplicate command:** same operation id executed twice →
    one domain effect, one delivery record, second outcome
    `AlreadyApplied`.
 6. **Stale bootstrap:** response for a superseded generation is
-   dropped pre-apply and (raced) in-transaction.
+   dropped pre-apply and (raced) by the in-transaction guard.
 7. **Torn bootstrap:** apply transaction fails midway → local
    store byte-identical to before, zero publications.
 8. **Account mismatch:** snapshot for another namespace/scope is
@@ -320,22 +503,38 @@ mirroring the existing modules' evidence bar:
 11. **Canonical record:** identity/payload/scope/lane captured at
     command time are byte-identical on every delivery attempt,
     across restarts.
+12. **Idempotency survives purge:** execute → deliver → purge
+    delivery record → re-execute same operation id → still
+    `AlreadyApplied`, no second domain effect (§5.4).
+13. **Claim/send scope races:** switch committed (a) between claim
+    transaction start and commit → claim matches zero / aborts;
+    (b) after claim, before send initiation → initiation guard
+    aborts with `ScopeStale`, no transport call observed (§5.6).
+14. **Baseline consistency:** concurrent writer commits while
+    `load_initial` runs → derived baseline describes exactly one
+    store snapshot (all sections pre- or all post-commit), never
+    a torn mix (§6.4). Stores without the §6.4 capability must
+    fail this probe loudly, not pass it silently.
 
 ## 11. Migration from today's four modules
 
-1. Introduce the durable scope head port; rehydrate readiness from
-   it (§4). Readiness' public lifecycle is unchanged.
+1. Introduce the durable scope head port with a declared §5.3
+   mechanism; rehydrate readiness from it (§4). Readiness' public
+   lifecycle is unchanged.
 2. Unify the record: Command's enqueue creates Delivery's intent
-   directly (§5.2); delete the mapping adapter pattern and its
+   directly (§5.7); delete the mapping adapter pattern and its
    thread-local context. The three scope shapes collapse to one
    structured scope created at the spine and consumed by both.
-3. Move the scope check inside the command transaction (§5.3);
-   keep the pre-check as an optimisation only.
-4. Move publish-after-commit into the spine (§5.1 step 9);
+3. Replace the pre-transaction scope check with the §5.3 atomic
+   guard; split validation into structural (§5.1) vs transactional;
+   write the command receipt unconditionally (§5.4).
+4. Add the §5.6 claim/initiation guards to Delivery composition.
+5. Move publish-after-commit into the spine (§5.2 step 9);
    repositories stop publishing on ad-hoc paths for scoped data.
-5. Implement the bootstrap sequence (§6) over the existing
-   Query/Readiness APIs; availability mapper becomes a declared
-   host input executed by the spine.
+6. Implement the bootstrap sequence (§6) over the existing
+   Query/Readiness APIs, including the §6.4 single-snapshot local
+   read; availability mapper becomes a declared host input
+   executed by the spine.
 
 Internal lifecycles of Query, Command, Readiness, and Delivery do
 not change in this migration. Only their joining changes.
@@ -345,14 +544,17 @@ not change in this migration. Only their joining changes.
 - what a namespace means and who may begin one;
 - bootstrap snapshot contents and availability mapping policy;
 - transport, scheduler/wakeups, connectivity facts;
-- retry budgets/backoff values, retention and purge horizons
-  (bounded by the client↔server contract);
+- retry budgets/backoff values, delivery-record purge horizons,
+  and command-receipt retention horizons (the latter two bounded
+  below by the client↔server contract; receipts and delivery
+  records purge independently, §5.4);
 - synchronization/conflict semantics for replicated domain data;
 - presentation, copy, and diagnostics storage.
 
 ## 13. Freeze rule
 
-Freeze when every probe in §10 passes on both adapters and the
-forbidden list (§5.3) has no remaining legal path in the public
-API. Reopen only for a demonstrated defect, per the existing
-freeze rule — not for speculative completeness.
+Freeze when every probe in §10 passes on both adapters (with
+logic-only adapters explicitly labelled, never cited for probes
+1, 6, 12–14) and the forbidden list (§5.5) has no remaining legal
+path in the public API. Reopen only for a demonstrated defect, per
+the existing freeze rule — not for speculative completeness.
