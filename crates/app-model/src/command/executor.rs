@@ -13,7 +13,11 @@ pub struct Mutation<'a, Tx> {
 }
 
 impl<'a, Tx> Mutation<'a, Tx> {
-    fn new(tx: &'a mut Tx, operation_id: &'a str, command: CommandId, now_ms: i64) -> Self {
+    // pub(crate) for the composition spine (module 5), which runs
+    // the rev. 3.1 sealed sequence over this same Mutation type.
+    // Visibility only — no lifecycle semantics change. Deviation
+    // documented in docs/composition-contract.md §11.
+    pub(crate) fn new(tx: &'a mut Tx, operation_id: &'a str, command: CommandId, now_ms: i64) -> Self {
         Self {
             tx,
             operation_id,
@@ -48,7 +52,9 @@ impl<'a, Tx> Mutation<'a, Tx> {
         Ok(())
     }
 
-    fn take_delivery(&mut self) -> Option<OutboxRecord> {
+    // pub(crate) for the composition spine (module 5) only.
+    // Visibility only — see `new` above.
+    pub(crate) fn take_delivery(&mut self) -> Option<OutboxRecord> {
         self.delivery.take()
     }
 }

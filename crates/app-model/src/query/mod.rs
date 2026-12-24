@@ -423,6 +423,38 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         lock(&self.inner).state.clone()
     }
 
+    /// Scope-invalidation reset (composition contract §6.5): return
+    /// this query to the initial `Unresolved` state and notify
+    /// listeners. Bumps the load generation so any in-flight prepare
+    /// from the old scope is superseded, and clears the pending slot
+    /// for the same reason. This is the initial state every query
+    /// already starts in — no lifecycle semantics change; it exists
+    /// so a scope switch can invalidate-before-exposure (§6.5 rule 2)
+    /// without hosts reaching into Query internals. Deviation from
+    /// the frozen four documented in composition-contract §11.
+    pub fn reset_to_initial(&self) {
+        let initial = QueryState::initial();
+        let notification = {
+            let mut inner = lock(&self.inner);
+            inner.generation += 1;
+            inner.pending = None;
+            if inner.state == initial {
+                None
+            } else {
+                inner.state = initial.clone();
+                inner.seq_counter += 1;
+                inner.latest_seq = inner.seq_counter;
+                let seq = inner.seq_counter;
+                let listeners = inner.listeners.iter().map(|(_, l)| l.clone()).collect();
+                Some((seq, inner.state.clone(), listeners))
+            }
+        };
+        if let Some(notification) = notification {
+            self.mirror_watch(&notification.1);
+            self.dispatch(notification);
+        }
+    }
+
     /// Register a listener and immediately replay the current snapshot.
     /// Registration+replay share the delivery section with publication,
     /// so a concurrent publish can never overtake the replay. A listener

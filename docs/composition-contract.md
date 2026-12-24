@@ -1,7 +1,11 @@
 # Module 5 — Composition / Bootstrap Contract
 
-**Status: design freeze candidate (rev. 3.1 — duplicate-result
-fidelity made receipt-self-contained; still not implemented).**
+**Status: implemented (rev. 3.1) — `crates/app-model/src/composition/`
++ `tests/composition_sqlite.rs` (18 probes, durable SQLite adapter).
+Deviations from the frozen four, visibility-only and documented in
+§11: `Mutation::new`/`take_delivery` are `pub(crate)` for the spine;
+`ObservableQuery::reset_to_initial` is public for the §6.5
+invalidation barrier. No lifecycle semantics changed.**
 
 Rev. 3 changes, in response to review: §5.6 defines the
 send-initiation linearization point (successful guard commit *is*
