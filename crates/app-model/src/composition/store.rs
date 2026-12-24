@@ -98,9 +98,23 @@ pub trait CompositionStore {
     /// Read the durable scope head outside a transaction (rehydration).
     fn scope_head(&self) -> Result<ScopeHead, ()>;
 
-    /// Read one section's rows from one consistent snapshot
-    /// (§6.4): the returned rows all come from a single store
-    /// snapshot. Adapters without snapshot reads must fence
-    /// writers for the read instead — and say so.
-    fn snapshot_section(&self, section: &str) -> Vec<(String, String)>;
+    /// Read ALL named sections from **one** consistent store
+    /// snapshot (§6.4): every returned row comes from the same
+    /// snapshot, even while writers commit concurrently. This is a
+    /// single call by design — per-section reads cannot provide
+    /// cross-section consistency (audit B3). Adapters without
+    /// snapshot reads must fence writers for the whole call and
+    /// say so; the reference SQLite adapter uses one deferred read
+    /// transaction for the entire batch.
+    fn snapshot_sections(&self, sections: &[&str]) -> Vec<(String, Vec<(String, String)>)>;
+
+    /// Back-compat single-section read (one section from one
+    /// snapshot). Prefer `snapshot_sections` for baselines.
+    fn snapshot_section(&self, section: &str) -> Vec<(String, String)> {
+        self.snapshot_sections(&[section])
+            .into_iter()
+            .next()
+            .map(|(_, rows)| rows)
+            .unwrap_or_default()
+    }
 }

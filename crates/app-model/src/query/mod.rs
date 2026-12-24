@@ -288,6 +288,10 @@ struct ObsInner<T> {
     dispatched_seq: u64,
     next_id: u64,
     listeners: Vec<(u64, Listener<T>)>,
+    /// Composition scope generation stamped on the current state
+    /// (0 = unscoped/legacy). Stamped atomically with the swap in
+    /// `swap_in_scoped`; read by `snapshot_scoped`.
+    scope_generation: u64,
     #[cfg(feature = "tokio-watch")]
     watch: tokio::sync::watch::Sender<QueryState<T>>,
 }
@@ -408,6 +412,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 dispatched_seq: 0,
                 next_id: 0,
                 listeners: Vec::new(),
+                scope_generation: 0,
                 #[cfg(feature = "tokio-watch")]
                 watch: tokio::sync::watch::Sender::new(QueryState::initial()),
             })),
@@ -424,20 +429,29 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     }
 
     /// Scope-invalidation reset (composition contract §6.5): return
-    /// this query to the initial `Unresolved` state and notify
-    /// listeners. Bumps the load generation so any in-flight prepare
-    /// from the old scope is superseded, and clears the pending slot
-    /// for the same reason. This is the initial state every query
-    /// already starts in — no lifecycle semantics change; it exists
-    /// so a scope switch can invalidate-before-exposure (§6.5 rule 2)
-    /// without hosts reaching into Query internals. Deviation from
-    /// the frozen four documented in composition-contract §11.
-    pub fn reset_to_initial(&self) {
+    /// this query to the initial `Unresolved` state, stamped with
+    /// `stamp_generation` (the new scope), and notify listeners.
+    /// Bumps the load generation and clears the pending slot, so any
+    /// in-flight prepare from the old scope is superseded and will
+    /// be rejected by `swap_in_scoped`. This is the initial state
+    /// every query already starts in — no lifecycle semantics
+    /// change; it exists so a scope switch can
+    /// invalidate-before-exposure (§6.5 rule 2) without hosts
+    /// reaching into Query internals.
+    ///
+    /// Visibility: `pub(crate)` — reset is a composition-spine
+    /// operation only. Public reachability would let any caller
+    /// erase scoped truth outside the switch barrier (audit B4).
+    /// Deviation from the frozen four documented in
+    /// composition-contract §11: additive method, no frozen
+    /// semantics changed.
+    pub(crate) fn reset_to_initial_scoped(&self, stamp_generation: u64) {
         let initial = QueryState::initial();
         let notification = {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
             inner.pending = None;
+            inner.scope_generation = stamp_generation;
             if inner.state == initial {
                 None
             } else {
@@ -453,6 +467,60 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
             self.mirror_watch(&notification.1);
             self.dispatch(notification);
         }
+    }
+
+    /// Legacy unscoped reset (generation 0 stamp). Retained for the
+    /// frozen standalone lifecycle; composition hosts must use
+    /// `reset_to_initial_scoped` with the durable generation.
+    pub(crate) fn reset_to_initial(&self) {
+        self.reset_to_initial_scoped(0);
+    }
+
+    /// Current snapshot together with the composition scope
+    /// generation it was published under (0 = unscoped/legacy prep
+    /// before any scoped run). Read atomically with the state.
+    pub(crate) fn snapshot_scoped(&self) -> (QueryState<T>, u64) {
+        let inner = lock(&self.inner);
+        (inner.state.clone(), inner.scope_generation)
+    }
+
+    /// Scoped swap (composition §6.5): install `next` only if the
+    /// query's current scope generation still equals `expected`;
+    /// stamp the new state with `stamp`. Returns the notification
+    /// to dispatch, or `None` if suppressed (stale scope) or
+    /// unchanged. The check, stamp, and swap happen under one lock
+    /// acquisition — there is no check-then-swap window.
+    pub(crate) fn swap_in_scoped(
+        &self,
+        next: QueryState<T>,
+        expected: u64,
+        stamp: u64,
+    ) -> Option<Notification<T>> {
+        let notification = {
+            let mut inner = lock(&self.inner);
+            if inner.scope_generation != expected {
+                return None;
+            }
+            if next == inner.state && inner.scope_generation == stamp {
+                return None;
+            }
+            inner.seq_counter += 1;
+            inner.latest_seq = inner.seq_counter;
+            let seq = inner.seq_counter;
+            inner.state = next;
+            inner.scope_generation = stamp;
+            let listeners = inner.listeners.iter().map(|(_, l)| l.clone()).collect();
+            (seq, inner.state.clone(), listeners)
+        };
+        self.mirror_watch(&notification.1);
+        Some(notification)
+    }
+
+    /// Stamp the query's scope generation without changing state
+    /// (used when a scoped run begins: subsequent unscoped swaps
+    /// from stale prepares are then rejected by `swap_in_scoped`).
+    pub(crate) fn set_scope_generation(&self, generation: u64) {
+        lock(&self.inner).scope_generation = generation;
     }
 
     /// Register a listener and immediately replay the current snapshot.
@@ -572,6 +640,31 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
             next
         };
         self.swap_in(next)
+    }
+
+    /// Scoped activation (composition §6.5): like `activate_pending`,
+    /// but the swap is stamped with `stamp_generation` and happens
+    /// only if the query's current scope generation still equals
+    /// `expected_generation` — check, stamp, and swap under one lock
+    /// acquisition. A superseded scope's pending state is dropped
+    /// (taken, not left behind).
+    pub(crate) fn activate_pending_scoped(
+        &self,
+        expected_generation: u64,
+        stamp_generation: u64,
+    ) -> Option<Notification<T>> {
+        let next = {
+            let mut inner = lock(&self.inner);
+            let (generation_token, next) = inner.pending.take()?;
+            if generation_token != inner.generation {
+                return None;
+            }
+            if inner.scope_generation != expected_generation {
+                return None;
+            }
+            next
+        };
+        self.swap_in_scoped(next, expected_generation, stamp_generation)
     }
 
     fn swap_in(&self, next: QueryState<T>) -> Option<Notification<T>> {
@@ -743,6 +836,8 @@ struct Registered<K> {
     keys: Vec<K>,
     prepare: Prepare,
     activate: Activate,
+    activate_scoped: Arc<dyn Fn(u64, u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
+    reset_scoped: Arc<dyn Fn(u64) + Send + Sync>,
     notify: Notify,
 }
 
@@ -800,6 +895,35 @@ where
                 Some(keys) => r.keys.iter().any(|k| keys.contains(k)),
             })
             .map(|r| (r.prepare.clone(), r.activate.clone(), r.notify.clone()))
+            .collect()
+    }
+
+    fn matching_full(
+        &self,
+        keys: Option<&[K]>,
+    ) -> Vec<(
+        Prepare,
+        Activate,
+        Arc<dyn Fn(u64, u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
+        Arc<dyn Fn(u64) + Send + Sync>,
+        Notify,
+    )> {
+        let queries = lock(&self.inner.queries);
+        queries
+            .iter()
+            .filter(|r| match keys {
+                None => true,
+                Some(keys) => r.keys.iter().any(|k| keys.contains(k)),
+            })
+            .map(|r| {
+                (
+                    r.prepare.clone(),
+                    r.activate.clone(),
+                    r.activate_scoped.clone(),
+                    r.reset_scoped.clone(),
+                    r.notify.clone(),
+                )
+            })
             .collect()
     }
 
@@ -877,6 +1001,18 @@ where
                     .map(|n| Box::new(n) as Box<dyn Any + Send>)
             }) as Activate
         };
+        let activate_scoped = {
+            let handle = handle.clone();
+            Arc::new(move |expected: u64, stamp: u64| {
+                handle
+                    .activate_pending_scoped(expected, stamp)
+                    .map(|n| Box::new(n) as Box<dyn Any + Send>)
+            })
+        };
+        let reset_scoped = {
+            let handle = handle.clone();
+            Arc::new(move |stamp: u64| handle.reset_to_initial_scoped(stamp))
+        };
         let notify: Notify = {
             let handle = handle.clone();
             Arc::new(move |boxed: Box<dyn Any + Send>| {
@@ -892,6 +1028,8 @@ where
             keys: definition.dependencies(),
             prepare,
             activate,
+            activate_scoped,
+            reset_scoped,
             notify,
         });
         handle
@@ -917,6 +1055,83 @@ where
     pub fn load_initial(&self) {
         let regs = self.matching(None);
         self.run(&regs);
+    }
+
+    /// Scoped reset batch (composition §6.5): reset every registered
+    /// query to `Unresolved`, stamped with `stamp_generation`.
+    /// Runs each reset outside the manager run lock, in registration
+    /// order, so listener dispatch cannot deadlock against prepare.
+    pub fn reset_all_scoped(&self, stamp_generation: u64) {
+        let resets: Vec<Arc<dyn Fn(u64) + Send + Sync>> = {
+            let queries = lock(&self.inner.queries);
+            queries.iter().map(|r| r.reset_scoped.clone()).collect()
+        };
+        for reset in resets {
+            reset(stamp_generation);
+        }
+    }
+
+    /// Scoped initial load (composition contract §6.5): prepare all,
+    /// then activate each pending state **only if** the query's
+    /// current scope generation still equals `expected_generation`
+    /// (check+stamp+swap atomically per query), stamping publication
+    /// with `stamp_generation`. A load that began under a superseded
+    /// scope is suppressed query-by-query at activation — never
+    /// swapped, never dispatched, never mirrored. Notification runs
+    /// outside the run lock (frozen semantics preserved: listeners
+    /// may load/publish other queries without deadlock).
+    pub fn load_initial_scoped(&self, expected_generation: u64, stamp_generation: u64) {
+        let regs = self.matching_full(None);
+        let mut pending = Vec::new();
+        {
+            let _run = lock(&self.inner.run_lock);
+            for (prepare, _, _, _, _) in &regs {
+                prepare();
+            }
+            for (_, _, activate_scoped, _, notify) in &regs {
+                if let Some(notification) = activate_scoped(expected_generation, stamp_generation)
+                {
+                    pending.push((notify.clone(), notification));
+                }
+            }
+        }
+        for (notify, notification) in pending {
+            notify(notification);
+        }
+    }
+
+    /// Scoped reload of one query (composition §6.5): like
+    /// `load_initial_scoped` for a single registered query.
+    pub fn load_scoped<T>(&self, query: &ObservableQuery<T>, generation: u64)
+    where
+        T: Clone + PartialEq + Send + Sync + 'static,
+    {
+        let reg = {
+            let queries = lock(&self.inner.queries);
+            queries
+                .iter()
+                .find(|r| r.id == query.id())
+                .map(|r| {
+                    (
+                        r.prepare.clone(),
+                        r.activate_scoped.clone(),
+                        r.notify.clone(),
+                    )
+                })
+        };
+        if let Some((prepare, activate_scoped, notify)) = reg {
+            let mut pending = Vec::new();
+            {
+                let _run = lock(&self.inner.run_lock);
+                prepare();
+                if let Some(notification) = activate_scoped(generation, generation) {
+                    pending.push((notify.clone(), notification));
+                }
+            }
+            for (notify, notification) in pending {
+                notify(notification);
+            }
+        }
     }
 
     /// One-off execution of a query definition. Never subscribes,

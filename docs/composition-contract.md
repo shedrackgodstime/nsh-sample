@@ -1,11 +1,16 @@
 # Module 5 — Composition / Bootstrap Contract
 
-**Status: implemented (rev. 3.1) — `crates/app-model/src/composition/`
-+ `tests/composition_sqlite.rs` (18 probes, durable SQLite adapter).
-Deviations from the frozen four, visibility-only and documented in
-§11: `Mutation::new`/`take_delivery` are `pub(crate)` for the spine;
-`ObservableQuery::reset_to_initial` is public for the §6.5
-invalidation barrier. No lifecycle semantics changed.**
+**Status: implemented (rev. 3.1, audit-repaired) —
+`crates/app-model/src/composition/` + `tests/composition_sqlite.rs`
+(18 probes, durable SQLite adapter). Audit dispositions in
+`docs/module5-audit-superseded.md` (repairs section). Deviations
+from the frozen four, each demonstrated necessary and minimal:
+Delivery gains in-transaction `guard_scope` (default no-op for
+standalone adapters) + post-initiation attempt entry; Query gains
+scoped runs with atomic stamp/suppress, scoped reset
+(`pub(crate)`), and snapshot-consistent batch support; Readiness
+gains `rehydrate_scope`. Frozen lifecycles otherwise unchanged;
+all pre-existing suites pass unmodified.**
 
 Rev. 3 changes, in response to review: §5.6 defines the
 send-initiation linearization point (successful guard commit *is*

@@ -1,3 +1,5 @@
+> **SUPERSEDED by repairs — see [`module5-audit-superseded.md`](module5-audit-superseded.md) for dispositions. Original findings below, unedited.**
+
 # Module 5 Implementation Audit (rev. 3.1 vs `1af12ab`)
 
 **Status: AUDIT — freeze withheld. Implementation present and

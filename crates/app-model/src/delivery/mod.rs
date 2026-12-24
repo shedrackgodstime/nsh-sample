@@ -96,6 +96,21 @@ pub trait DeliveryTx {
     fn insert(&mut self, record: StoredRecord) -> Result<(), ()>;
     fn replace(&mut self, record: StoredRecord) -> Result<(), ()>;
     fn remove(&mut self, operation_id: &str, scope: &RecordScope) -> Result<(), ()>;
+
+    /// Composition scope guard (composition contract §5.6.1): an
+    /// atomic conditional write on the durable scope head, executed
+    /// inside the claim transaction. Returns `true` iff the head
+    /// still equals `scope`'s captured generation at write time.
+    ///
+    /// The default returns `true` (no protection) solely to keep
+    /// pre-composition standalone adapters compiling. Any adapter
+    /// used under the composition spine MUST override this with a
+    /// real conditional write (contract §5.3 mechanism family);
+    /// the spine's reference adapter does. Default-true adapters
+    /// prove Delivery lifecycle logic only.
+    fn guard_scope(&mut self, _scope: &RecordScope) -> Result<bool, ()> {
+        Ok(true)
+    }
 }
 
 /// Host storage port. `transact` must be atomic: either every staged
@@ -324,6 +339,12 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         }
 
         let result = self.store.transact(|tx| {
+            // §5.6.1: the claim transition itself is ordered against
+            // scope advance inside this transaction. A point-in-time
+            // authority check above is only a fast path.
+            if !tx.guard_scope(scope)? {
+                return Err(());
+            }
             let before = tx.records();
             let mut records = before.clone();
 
@@ -411,6 +432,10 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
     /// Run one claimed attempt. The transport callback is invoked
     /// outside any storage transaction; host-supplied now_ms is used
     /// for all expiry/due decisions in this prototype.
+    /// Standalone semantics: scope is checked at entry (the only
+    /// ordering available without the composition spine). Spine
+    /// hosts must use `attempt_after_initiation` after their
+    /// initiation guard instead (contract §5.6.2).
     pub fn attempt<F>(
         &self,
         claim: &Claim,
@@ -420,13 +445,52 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
     where
         F: FnOnce(&DeliveryIntent) -> TransportOutcome,
     {
-        if matches!(claim.scope, RecordScope::Namespace { .. })
+        self.attempt_inner(claim, now_ms, transport, true)
+    }
+
+    /// Initiation-guarded attempt (composition contract §5.6.2):
+    /// identical fencing to `attempt`, except there is **no**
+    /// point-in-time scope recheck after the caller's initiation
+    /// guard has committed. The guard commit is the linearization
+    /// point; once it succeeds, the send is in-flight by definition
+    /// and a later scope switch cannot retroactively abort it.
+    ///
+    /// `attempt` (above) keeps its standalone semantics for hosts
+    /// without the composition spine: there, the pre-send scope
+    /// check is the only ordering available. Composition hosts must
+    /// use this entry point (via the spine's `attempt_guarded`)
+    /// so the two orderings never mix silently.
+    pub fn attempt_after_initiation<F>(
+        &self,
+        claim: &Claim,
+        now_ms: i64,
+        transport: F,
+    ) -> Result<AttemptOutcome, DeliveryError>
+    where
+        F: FnOnce(&DeliveryIntent) -> TransportOutcome,
+    {
+        self.attempt_inner(claim, now_ms, transport, false)
+    }
+
+    fn attempt_inner<F>(
+        &self,
+        claim: &Claim,
+        now_ms: i64,
+        transport: F,
+        check_scope_now: bool,
+    ) -> Result<AttemptOutcome, DeliveryError>
+    where
+        F: FnOnce(&DeliveryIntent) -> TransportOutcome,
+    {
+        if check_scope_now
+            && matches!(claim.scope, RecordScope::Namespace { .. })
             && !self.scope_is_current(&claim.scope)
         {
             return Ok(AttemptOutcome::ScopeStale);
         }
 
-        // Pre-send fencing/scope-window check.
+        // Pre-send fencing check (claim token + lease only — scope
+        // currency is the caller's guard, per §5.6.2).
         let precheck = self.inspect(&claim.operation_id, &claim.scope)?;
         let Some(record) = precheck else {
             return Ok(AttemptOutcome::UnknownOperation);

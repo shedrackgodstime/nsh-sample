@@ -115,4 +115,7 @@ all 18 conformance probes against the durable SQLite adapter
 guard, WAL/FULL) — including reopen-restart and cross-connection
 races. The in-memory/Mutex adapters in the earlier composition
 tests prove lifecycle logic only and must not be cited for probes
-1, 6, 12–16.
+1, 6, 12–16. Audit dispositions: `docs/module5-audit-superseded.md`
+(repo root). Known partials: ungated frozen Query paths remain for
+standalone use (composition hosts must use spine entries);
+snapshot consistency requires a snapshot-capable store (§6.4).

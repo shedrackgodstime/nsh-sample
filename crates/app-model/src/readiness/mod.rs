@@ -202,6 +202,35 @@ impl ReadinessCoordinator {
         Some(token)
     }
 
+    /// Rehydrate under a **durable** generation (composition §4.2/§7):
+    /// adopt `(namespace, durable_generation)` as current without
+    /// issuing a volatile generation, and advance the volatile
+    /// counter past it so no future volatile token can collide with
+    /// durable records. Additive capability for module 5 — the
+    /// frozen volatile sequencer above is unchanged for standalone
+    /// hosts. Returns `None` for an empty namespace.
+    pub fn rehydrate_scope(
+        &mut self,
+        namespace: impl Into<String>,
+        durable_generation: u64,
+    ) -> Option<ScopeToken> {
+        let namespace = namespace.into();
+        if namespace.trim().is_empty() || durable_generation == 0 {
+            return None;
+        }
+        self.next_generation = self.next_generation.max(durable_generation + 1);
+        let token = ScopeToken {
+            namespace,
+            generation: durable_generation,
+        };
+        self.snapshot = ReadinessSnapshot {
+            phase: ReadinessPhase::Starting,
+            scope: Some(token.clone()),
+            availability: DataAvailability::Unknown,
+        };
+        Some(token)
+    }
+
     /// Invalidate the current scope. Stale-token events are ignored afterwards.
     pub fn clear_scope(&mut self) {
         self.snapshot = ReadinessSnapshot::unscoped();

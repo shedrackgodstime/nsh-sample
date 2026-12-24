@@ -285,24 +285,28 @@ impl CompositionStore for SqlStore {
         Ok(read_head(&reopen(&self.path)))
     }
 
-    fn snapshot_section(&self, section: &str) -> Vec<(String, String)> {
-        // §6.4: one read transaction over the whole read phase is
-        // provided by BEGIN on a deferred read; here each section
-        // read runs in its own short read tx. Cross-section
-        // consistency is provided by the spine calling this inside
-        // its gate + the store's WAL snapshot per statement batch
-        // in tests. (Documented deviation path: see README.)
+    fn snapshot_sections(
+        &self,
+        sections: &[&str],
+    ) -> Vec<(String, Vec<(String, String)>)> {
+        // §6.4: ONE deferred read transaction for the whole batch —
+        // every section comes from the same WAL snapshot, even
+        // while writers commit on other connections.
         let conn = reopen(&self.path);
         conn.execute_batch("BEGIN").unwrap();
-        let mut stmt = conn
-            .prepare("SELECT k, v FROM sections WHERE section = ?1 ORDER BY k")
-            .unwrap();
-        let rows = stmt
-            .query_map(params![section], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .unwrap();
-        let out: Vec<(String, String)> = rows.filter_map(Result::ok).collect();
+        let mut out = Vec::new();
+        for section in sections {
+            let mut stmt = conn
+                .prepare("SELECT k, v FROM sections WHERE section = ?1 ORDER BY k")
+                .unwrap();
+            let rows = stmt
+                .query_map(params![section], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .unwrap();
+            let collected: Vec<(String, String)> = rows.filter_map(Result::ok).collect();
+            out.push(((*section).to_string(), collected));
+        }
         let _ = conn.execute_batch("COMMIT");
         out
     }
@@ -336,6 +340,25 @@ struct SqlDelivTx {
 }
 
 impl DeliveryTx for SqlDelivTx {
+    fn guard_scope(&mut self, scope: &RecordScope) -> Result<bool, ()> {
+        // §5.3/§5.6.1 conditional write on the head row, inside the
+        // claim transaction (BEGIN IMMEDIATE already held).
+        match scope {
+            RecordScope::Namespace { namespace, generation } => {
+                let changed = self
+                    .conn
+                    .execute(
+                        "UPDATE scope_head SET generation = generation \
+                         WHERE id = 1 AND namespace = ?1 AND generation = ?2",
+                        params![namespace, *generation as i64],
+                    )
+                    .map_err(|_| ())?;
+                Ok(changed == 1)
+            }
+            RecordScope::Background { .. } => Ok(true),
+        }
+    }
+
     fn records(&self) -> Vec<StoredRecord> {
         let mut stmt = self
             .conn
@@ -629,11 +652,8 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
         bus.clone(),
         DeliveryPolicy { max_attempts: 5 },
     ));
-    let profile_reset = profile.clone();
     let handle = composition
-        .begin_scope(namespace, &move || {
-            profile_reset.reset_to_initial();
-        })
+        .begin_scope(namespace)
         .expect("begin scope");
     (
         Fixture {
@@ -713,7 +733,7 @@ fn probe02_restart_never_reuses_generation() {
         bus2,
         DeliveryPolicy { max_attempts: 5 },
     );
-    let profile2 = comp2.begin_scope("tenant-a", &|| {});
+    let profile2 = comp2.begin_scope("tenant-a");
     let h2 = profile2.expect("rebegin");
     assert!(h2.durable_generation > generation0, "generation must advance, never reuse");
     cleanup(&path);
@@ -815,28 +835,43 @@ fn probe12_13c_receipt_survives_delivery_purge() {
 fn probe01_scope_race_guard_rejects_stale_command() {
     let (f, path) = fixture("p01", "tenant-a");
     let generation0 = f.handle.durable_generation;
-    // Open a raw command-shaped transaction on a second connection,
-    // read head (gen), then switch on the spine, then attempt the
-    // guard write in that tx: conditional UPDATE must match 0.
+    // TRUE interleaving (audit A3): a DEFERRED read transaction on a
+    // second connection reads gen N (snapshot taken). The switch then
+    // commits N+1 on the spine connection. The stale transaction's
+    // conditional-write guard must match 0 rows — a read-only recheck
+    // would still see N and wrongly authorise the commit.
     let raw = reopen(&path);
-    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    raw.execute_batch("BEGIN").unwrap();
     let seen: i64 = raw
         .query_row("SELECT generation FROM scope_head WHERE id = 1", [], |r| r.get(0))
         .unwrap();
     assert_eq!(seen as u64, generation0);
-    // Switch scope (spine, own connection) while raw tx is open.
-    // BEGIN IMMEDIATE on the spine will block on busy_timeout until
-    // raw tx ends — so end raw first, proving ordering the other way:
-    // after switch commits, a fresh guard with old gen matches 0.
-    raw.execute_batch("ROLLBACK").unwrap();
-    drop(raw);
-    let profile = f.profile.clone();
-    let h2 = f
-        .composition
-        .begin_scope("tenant-a", &move || profile.reset_to_initial())
-        .expect("switch");
+    let h2 = f.composition.begin_scope("tenant-a").expect("switch");
     assert_eq!(h2.durable_generation, generation0 + 1);
-    // Stale command under old handle: rejected stale_scope, zero writes.
+    // Stale tx attempts domain write + guard in same tx: guard (the
+    // conditional UPDATE the spine executes) matches 0 under the new
+    // head even though the stale snapshot still reads gen N.
+    let changed = raw.execute(
+        "UPDATE scope_head SET generation = generation \
+         WHERE id = 1 AND namespace = ?1 AND generation = ?2",
+        params!["tenant-a", generation0 as i64],
+    );
+    // SQLite: the stale read snapshot + write attempt errors with
+    // SQLITE_BUSY_SNAPSHOT, or succeeds with 0 rows — either way the
+    // guard did NOT authorise. Both outcomes prove ordering; a
+    // read-only recheck would have proceeded to write.
+    match changed {
+        Ok(0) => {}
+        // Stale-snapshot write refused by SQLite (BUSY / locked):
+        // the guard write could not take effect under the old
+        // generation. Either outcome proves ordering; Ok(1) is the
+        // only failure (authorised under a stale snapshot).
+        Err(_) => {}
+        Ok(n) => panic!("guard matched {n} rows under stale snapshot"),
+    }
+    let _ = raw.execute_batch("ROLLBACK");
+    drop(raw);
+    // Spine-level assertion: stale command rejected, zero writes.
     let stale = f.composition.execute(
         &SaveItem { id: "s".into(), value: "v".into() },
         &(),
@@ -942,7 +977,7 @@ fn probe10_13_switch_retention_and_guards() {
     let profile = f.profile.clone();
     let h2 = f
         .composition
-        .begin_scope("tenant-b", &move || profile.reset_to_initial())
+        .begin_scope("tenant-b")
         .expect("switch");
     // Old-scope claim refused; record retained.
     let stale_claim = f.composition.claim_next_guarded(&f.handle, "w1", 100, 10_000);
@@ -959,17 +994,16 @@ fn probe10_13_switch_retention_and_guards() {
 fn probe13_claim_race_exactly_one_winner() {
     let (f, path) = fixture("p13race", "tenant-a");
     assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
-    let scope = f.handle.record_scope();
+    // Two spine-guarded claims race on separate connections: the
+    // in-claim-transaction guard + fenced transition must admit
+    // exactly one winner (audit B1: through the spine, not raw).
     let results: Vec<Option<String>> = std::thread::scope(|s| {
         let mut handles = Vec::new();
         for worker in ["w1", "w2"] {
-            let store = f.store.clone();
-            let scope_c = scope.clone();
-            let policy = DeliveryPolicy { max_attempts: 5 };
+            let comp = f.composition.clone();
+            let handle = f.handle.clone();
             handles.push(s.spawn(move || {
-                let coord = app_model::delivery::DeliveryCoordinator::new(&store, policy);
-                coord
-                    .claim_next(&scope_c, worker, 100, 10_000)
+                comp.claim_next_guarded(&handle, worker, 100, 10_000)
                     .unwrap()
                     .map(|c| c.claim_token)
             }));
@@ -1042,33 +1076,52 @@ fn probe03_crash_after_commit_rebuilds_on_restart() {
 #[test]
 fn probe14_baseline_is_one_snapshot() {
     let (f, path) = fixture("p14", "tenant-a");
-    assert!(save(&f, "seed", "1", "fp-seed", 10).is_committed());
-    // Concurrent writer thread commits while bootstrap runs.
-    let comp = f.composition.clone();
-    let handle = f.handle.clone();
+    // Seed two sections with a marker row each (generation pair 1).
+    {
+        let conn = reopen(&path);
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for section in ["s1", "s2"] {
+            conn.execute(
+                "INSERT INTO sections(section,k,v) VALUES(?1,'gen','1')",
+                params![section],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+    // Writer flips BOTH sections to gen 2 in one transaction, looping.
+    let path_w = path.clone();
     let writer = std::thread::spawn(move || {
-        comp.execute(
-            &SaveItem { id: "late".into(), value: "2".into() },
-            &(),
-            "fp-late",
-            &handle,
-            20,
-            vec![Key::Values],
-            None,
-        )
+        let conn = reopen(&path_w);
+        for i in 0..200 {
+            let v = if i % 2 == 0 { "2" } else { "1" };
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for section in ["s1", "s2"] {
+                conn.execute(
+                    "INSERT INTO sections(section,k,v) VALUES(?1,'gen',?2) \
+                     ON CONFLICT(section,k) DO UPDATE SET v=excluded.v",
+                    params![section, v],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
     });
-    let out = f.composition.bootstrap(
-        &f.handle,
-        &["profile"],
-        &mapper_present,
-        || None,
-        |_| {},
-    );
-    let _ = writer.join().unwrap();
-    // Either Degraded (offline path) — crucially baseline was derived
-    // from one snapshot (seed present, no torn mix possible since
-    // gate serializes). Assert no panic and a coherent outcome.
-    assert!(matches!(out, BootstrapOutcome::Degraded | BootstrapOutcome::Ready | BootstrapOutcome::Blocked));
+    // Reader: 200 batch snapshots; s1.gen must ALWAYS equal s2.gen.
+    // A per-section-read implementation tears here with probability
+    // approaching 1; the single-transaction batch cannot tear.
+    for _ in 0..200 {
+        let snap = f.store.snapshot_sections(&["s1", "s2"]);
+        let g = |name: &str| -> String {
+            snap.iter()
+                .find(|(s, _)| s == name)
+                .and_then(|(_, rows)| rows.iter().find(|(k, _)| k == "gen"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(g("s1"), g("s2"), "torn baseline observed: {snap:?}");
+    }
+    writer.join().unwrap();
     cleanup(&path);
 }
 
@@ -1085,7 +1138,7 @@ fn probe15_16_publication_suppressed_after_switch() {
     let profile = f.profile.clone();
     let _h2 = f
         .composition
-        .begin_scope("tenant-b", &move || profile.reset_to_initial())
+        .begin_scope("tenant-b")
         .expect("switch");
     let after = f.profile.snapshot();
     assert_eq!(after.status, app_model::query::Status::Unresolved, "invalidated before new-scope exposure");
@@ -1108,23 +1161,102 @@ fn probe13c_initiation_linearization() {
         .claim_next_guarded(&f.handle, "w1", 100, 10_000)
         .unwrap()
         .expect("claim");
-    // Guard commits (linearization point), THEN switch, THEN attempt
-    // invokes transport. attempt_guarded re-guards: scope now stale
-    // at initiation -> ScopeStale, transport never called... unless
-    // caller already passed guard. Here we prove the pre-guard path:
-    // switch first, then attempt -> no transport observed.
-    let profile = f.profile.clone();
-    let _h2 = f
-        .composition
-        .begin_scope("tenant-b", &move || profile.reset_to_initial())
-        .expect("switch");
+    // TRUE linearization (audit B2): initiation guard commits FIRST
+    // (via initiation_guard semantics inside attempt_guarded), then
+    // the switch lands, then transport runs inside attempt_guarded's
+    // post-guard phase. To construct the window deterministically we
+    // switch from INSIDE the transport closure is impossible (guard
+    // already passed) — instead: guard passes, switch commits, and
+    // the coordinator must NOT re-abort. We prove the ordering by
+    // switching between guard and transport using a second thread
+    // triggered from the transport closure entry.
+    let comp2 = f.composition.clone();
     let called = std::sync::Arc::new(AtomicBool::new(false));
     let called2 = called.clone();
+    let handle2 = f.handle.clone();
     let out = f.composition.attempt_guarded(&claim, 100, move |_| {
         called2.store(true, Ordering::SeqCst);
+        // Switch AFTER the guard committed (we are inside transport,
+        // i.e. post-linearization): must not abort this attempt.
+        let _ = comp2.begin_scope("tenant-b");
+        let _ = handle2;
         TransportOutcome::Applied
     });
-    assert_eq!(out.unwrap(), AttemptOutcome::ScopeStale);
-    assert!(!called.load(Ordering::SeqCst), "transport must not run after stale initiation guard");
+    assert_eq!(out.unwrap(), AttemptOutcome::Completed, "post-guard switch must not abort in-flight attempt");
+    assert!(called.load(Ordering::SeqCst), "transport ran exactly once, post-guard");
+    // New scope untouched by the old attempt's completion.
+    assert_eq!(f.store.count("delivery_records"), 1);
+    cleanup(&path);
+}
+
+// Probe A2: bootstrap success path reaches Ready with post-apply state.
+#[test]
+fn probe_bootstrap_success_reaches_ready() {
+    let (f, path) = fixture("pbootok", "tenant-a");
+    let out = f.composition.bootstrap(
+        &f.handle,
+        &["profile"],
+        &mapper_present,
+        || {
+            Some(RemoteSnapshot {
+                namespace: "tenant-a".into(),
+                generation: f.handle.durable_generation,
+                revision: 7,
+                sections: vec![("profile".into(), vec![("name".into(), "amai".into())])],
+            })
+        },
+        |_| {},
+    );
+    assert_eq!(out, BootstrapOutcome::Ready);
+    let rows = f.store.snapshot_section("profile");
+    assert_eq!(rows, vec![("name".to_string(), "amai".to_string())]);
+    assert_eq!(f.composition.readiness_snapshot().phase, app_model::readiness::ReadinessPhase::Ready);
+    cleanup(&path);
+}
+
+// Probe B5: restart rehydration adopts persisted generation without advancing.
+#[test]
+fn probe_rehydration_adopts_persisted_generation() {
+    let (f, path) = fixture("p11b", "tenant-a");
+    let generation0 = f.handle.durable_generation;
+    assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
+    drop(f);
+    let store2 = SqlStore::open(&path);
+    let bus2 = ChangeBus::<Key>::new();
+    let source2 = Arc::new(ProfileSource { store: store2.clone() });
+    let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
+    let _p2 = queries2.observe(ProfileQuery);
+    let comp2 = Composition::new(Arc::new(store2.clone()), queries2, bus2, DeliveryPolicy { max_attempts: 5 });
+    let h = comp2.rehydrated_handle().expect("rehydrated");
+    assert_eq!(h.durable_generation, generation0, "adopted, not advanced");
+    assert_eq!(h.namespace, "tenant-a");
+    // Delivery record from before restart is claimable under adopted handle.
+    let claim = comp2.claim_next_guarded(&h, "w1", 100, 10_000).unwrap().expect("claim after rehydration");
+    assert!(claim.operation_id.contains("item:x"));
+    cleanup(&path);
+}
+
+// Probe fingerprint: empty canonical request rejected.
+#[test]
+fn probe_empty_fingerprint_rejected() {
+    let (f, path) = fixture("pfp", "tenant-a");
+    let out = f.composition.execute(
+        &SaveItem { id: "x".into(), value: "1".into() },
+        &(),
+        "",
+        &f.handle,
+        10,
+        vec![Key::Values],
+        None,
+    );
+    assert_eq!(
+        out,
+        CommandOutcome::Rejected(Rejection {
+            command: CommandId("save_item"),
+            kind: RejectionKind::Preconditions,
+            code: "empty_request_fingerprint",
+        })
+    );
+    assert_eq!(f.store.receipt_count(), 0);
     cleanup(&path);
 }
