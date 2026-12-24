@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 /// Logical data sections. A consumer subscribes to the *data*, not
 /// to whoever changed it (UI intent, background runtime, a service).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DataKey {
     Session,
     Profile,
@@ -248,6 +248,20 @@ impl<S: Store> Repository<S> {
             self.bus.publish(vec![DataKey::Bookmarks]);
         }
         Ok(removed)
+    }
+
+    // --- Outbox (command delivery intents) ---
+
+    pub fn has_outbox_operation(&self, operation_id: &str) -> RepoResult<bool> {
+        Ok(self.store.has_outbox_operation(operation_id)?)
+    }
+
+    pub fn has_applied_operation(&self, operation_id: &str) -> RepoResult<bool> {
+        Ok(self.store.has_applied_operation(operation_id)?)
+    }
+
+    pub fn get_outbox(&self) -> RepoResult<Vec<sample_storage::OutboxRecord>> {
+        Ok(self.store.get_outbox()?)
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "app-model"
+version = "0.1.0"
+edition = "2024"
+description = "Reusable application-state infrastructure: query, command, readiness, and delivery lifecycles."
+license = "MIT"
+
+[features]
+# Tokio watch mirrors of every query state, for async consumers.
+# Off by default: the synchronous callback API needs no runtime.
+tokio-watch = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", features = ["sync"], optional = true }
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

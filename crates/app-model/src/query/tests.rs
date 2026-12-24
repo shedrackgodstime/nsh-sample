@@ -1,0 +1,970 @@
+use super::*;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    A,
+    B,
+}
+
+thread_local! {
+    static LOCAL_TEST_HANDLE: std::cell::RefCell<Option<LocalSubscription<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct Source {
+    values: Mutex<HashMap<&'static str, String>>,
+    fail: Mutex<bool>,
+}
+
+impl Source {
+    fn new() -> Self {
+        Self {
+            values: Mutex::new(HashMap::new()),
+            fail: Mutex::new(false),
+        }
+    }
+    fn set(&self, k: &'static str, v: &str) {
+        self.values.lock().unwrap().insert(k, v.to_string());
+    }
+    fn set_fail(&self, v: bool) {
+        *self.fail.lock().unwrap() = v;
+    }
+    fn get(&self, k: &str) -> Result<Option<String>, String> {
+        if *self.fail.lock().unwrap() {
+            return Err("source unavailable".to_string());
+        }
+        Ok(self.values.lock().unwrap().get(k).cloned())
+    }
+}
+
+struct ValueQuery {
+    key_name: &'static str,
+    dep: Key,
+}
+
+impl Query<Source, Key> for ValueQuery {
+    type Output = String;
+
+    fn dependencies(&self) -> Vec<Key> {
+        vec![self.dep]
+    }
+    fn empty_message(&self) -> Option<String> {
+        Some("nothing here".to_string())
+    }
+    fn execute(&self, source: &Source) -> Result<Option<String>, String> {
+        source.get(self.key_name)
+    }
+}
+
+struct PanicQuery;
+impl Query<Source, Key> for PanicQuery {
+    type Output = String;
+    fn dependencies(&self) -> Vec<Key> {
+        vec![Key::A]
+    }
+    fn execute(&self, _source: &Source) -> Result<Option<String>, String> {
+        panic!("boom loader");
+    }
+}
+
+fn setup() -> (Arc<Source>, ChangeBus<Key>, QueryManager<Source, Key>) {
+    let source = Arc::new(Source::new());
+    let bus = ChangeBus::new();
+    let manager = QueryManager::new(source.clone(), bus.clone());
+    (source, bus, manager)
+}
+
+#[test]
+fn initial_load_ready_empty_error_matrix() {
+    let (source, _bus, manager) = setup();
+    source.set("present", "hello");
+
+    let ready = manager.observe(ValueQuery {
+        key_name: "present",
+        dep: Key::A,
+    });
+    let empty = manager.observe(ValueQuery {
+        key_name: "missing",
+        dep: Key::A,
+    });
+    assert_eq!(ready.snapshot().status, Status::Unresolved);
+    assert_eq!(empty.snapshot().status, Status::Unresolved);
+
+    manager.load_initial();
+    assert_eq!(ready.snapshot().status, Status::Ready);
+    assert_eq!(ready.snapshot().data.as_deref(), Some("hello"));
+    assert_eq!(empty.snapshot().status, Status::Empty);
+    assert_eq!(empty.snapshot().message.as_deref(), Some("nothing here"));
+
+    source.set_fail(true);
+    let failing = manager.observe(ValueQuery {
+        key_name: "present",
+        dep: Key::A,
+    });
+    manager.load(&failing);
+    let state = failing.snapshot();
+    assert_eq!(state.status, Status::Error);
+    assert!(state.data.is_none());
+    assert!(state.can_retry);
+    assert_eq!(state.error.as_deref(), Some("source unavailable"));
+}
+
+#[test]
+fn subscribe_replays_current_snapshot_immediately() {
+    let (_source, _bus, manager) = setup();
+    let q = manager.observe(ValueQuery {
+        key_name: "missing",
+        dep: Key::A,
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _sub = q.subscribe(move |s| sink.lock().unwrap().push(s.status));
+    assert_eq!(*seen.lock().unwrap(), vec![Status::Unresolved]);
+    manager.load_initial();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Status::Unresolved, Status::Empty]
+    );
+}
+
+#[test]
+fn identical_reload_publishes_nothing() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _sub = q.subscribe(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    // Replay counts as one.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    bus.publish(vec![Key::A]);
+    bus.publish(vec![Key::A]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dependency_routing_only_reloads_matching_queries() {
+    let (source, bus, manager) = setup();
+    source.set("a", "A1");
+    source.set("b", "B1");
+    let qa = manager.observe(ValueQuery {
+        key_name: "a",
+        dep: Key::A,
+    });
+    let qb = manager.observe(ValueQuery {
+        key_name: "b",
+        dep: Key::B,
+    });
+    manager.load_initial();
+
+    source.set("a", "A2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(qa.snapshot().data.as_deref(), Some("A2"));
+    assert_eq!(qb.snapshot().data.as_deref(), Some("B1"));
+}
+
+#[test]
+fn failed_reload_preserves_ready_data_and_status() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    source.set_fail(true);
+    bus.publish(vec![Key::A]);
+    let state = q.snapshot();
+    assert_eq!(state.status, Status::Ready);
+    assert_eq!(state.data.as_deref(), Some("v1"));
+    assert_eq!(state.error.as_deref(), Some("source unavailable"));
+    assert!(!state.can_retry);
+}
+
+#[test]
+fn begin_refresh_preserves_ready_and_empty() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let ready = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    let empty = manager.observe(ValueQuery {
+        key_name: "missing",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let _t = ready.begin_refresh();
+    let s = ready.snapshot();
+    assert_eq!(s.status, Status::Ready);
+    assert!(s.refreshing);
+    assert_eq!(s.data.as_deref(), Some("v1"));
+
+    let _t = empty.begin_refresh();
+    let s = empty.snapshot();
+    assert_eq!(s.status, Status::Empty);
+    assert!(s.refreshing);
+    assert_eq!(s.message.as_deref(), Some("nothing here"));
+}
+
+#[test]
+fn superseded_refresh_failure_is_dropped() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    let token = q.begin_refresh();
+    // A commit-driven reload supersedes the refresh token.
+    manager.load(&q);
+    assert_eq!(q.snapshot().status, Status::Ready);
+    assert!(!q.snapshot().refreshing);
+    q.fail_refresh(token, "late failure".to_string());
+    let state = q.snapshot();
+    assert_eq!(state.status, Status::Ready);
+    assert!(state.error.is_none());
+}
+
+#[test]
+fn fail_refresh_no_retry_suppresses_can_retry() {
+    let (_source, _bus, manager) = setup();
+    let q = manager.observe(ValueQuery {
+        key_name: "missing",
+        dep: Key::A,
+    });
+    let token = q.begin_refresh();
+    assert_eq!(q.snapshot().status, Status::Loading);
+    q.fail_refresh_no_retry(token, "offline".to_string());
+    let state = q.snapshot();
+    assert_eq!(state.status, Status::Error);
+    assert!(!state.can_retry);
+}
+
+#[test]
+fn panicking_loader_becomes_error_state_not_writer_panic() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let good = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    let bad = manager.observe(PanicQuery);
+    manager.load_initial();
+    assert_eq!(good.snapshot().status, Status::Ready);
+    let state = bad.snapshot();
+    assert_eq!(state.status, Status::Error);
+    assert!(state.error.unwrap().contains("query panicked"));
+
+    // Publishing (the writer path) must not panic either.
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(good.snapshot().data.as_deref(), Some("v2"));
+    assert_eq!(bad.snapshot().status, Status::Error);
+}
+
+#[test]
+fn panicking_listener_is_isolated() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    let _bad = q.subscribe(|_| panic!("listener boom"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _good = q.subscribe(move |s| {
+        if let Some(d) = &s.data {
+            sink.lock().unwrap().push(d.clone());
+        }
+    });
+    manager.load_initial();
+    assert_eq!(*seen.lock().unwrap(), vec!["v1".to_string()]);
+}
+
+#[test]
+fn execute_one_off_does_not_subscribe_or_publish() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let result = manager
+        .execute(ValueQuery {
+            key_name: "k",
+            dep: Key::A,
+        })
+        .unwrap();
+    assert_eq!(result.as_deref(), Some("v1"));
+}
+
+#[test]
+fn manager_refresh_commit_and_failure_paths() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    // Fetch failure: Ok, snapshot carries error, data retained.
+    let out = manager.refresh(&q, || Err::<String, String>("net down".to_string()), {
+        let bus = bus.clone();
+        move |src: &Source, v: &String| {
+            src.set("k", v);
+            bus.publish(vec![Key::A]);
+            Ok(())
+        }
+    });
+    assert!(out.is_ok());
+    let state = q.snapshot();
+    assert_eq!(state.data.as_deref(), Some("v1"));
+    assert_eq!(state.error.as_deref(), Some("net down"));
+
+    // Fetch + commit success publishes new data.
+    let out = manager.refresh(&q, || Ok::<String, String>("v2".to_string()), {
+        let bus = bus.clone();
+        move |src: &Source, v: &String| {
+            src.set("k", v);
+            bus.publish(vec![Key::A]);
+            Ok(())
+        }
+    });
+    assert!(out.is_ok());
+    assert_eq!(q.snapshot().data.as_deref(), Some("v2"));
+    assert!(q.snapshot().error.is_none());
+
+    // Commit failure: Err returned and recorded on the query.
+    let out = manager.refresh(&q, || Ok::<String, String>("v3".to_string()), {
+        |_, _| Err("commit failed".to_string())
+    });
+    assert_eq!(out, Err("commit failed".to_string()));
+    assert_eq!(q.snapshot().error.as_deref(), Some("commit failed"));
+    assert_eq!(q.snapshot().data.as_deref(), Some("v2"));
+}
+
+#[test]
+fn publish_activates_all_before_notifying_any() {
+    // A listener on the first query must observe the second query
+    // already activated with new data (no torn cross-section reads).
+    let (source, bus, manager) = setup();
+    source.set("a", "A1");
+    source.set("b", "B1");
+    let qa = manager.observe(ValueQuery {
+        key_name: "a",
+        dep: Key::A,
+    });
+    let qb = manager.observe(ValueQuery {
+        key_name: "b",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let observed_b = Arc::new(Mutex::new(Vec::new()));
+    let sink = observed_b.clone();
+    let qb_snapshot = qb.clone();
+    let _sub = qa.subscribe(move |s| {
+        if s.data.is_some() {
+            sink.lock()
+                .unwrap()
+                .push(qb_snapshot.snapshot().data.clone());
+        }
+    });
+
+    source.set("a", "A2");
+    source.set("b", "B2");
+    bus.publish(vec![Key::A]);
+
+    let seen = observed_b.lock().unwrap().clone();
+    // Replay at subscribe time saw B1; publish notification must see B2.
+    assert!(seen.contains(&Some("B2".to_string())), "{seen:?}");
+    assert_eq!(seen.last().unwrap(), &Some("B2".to_string()));
+}
+
+#[test]
+fn bus_panicking_listener_does_not_stop_publisher() {
+    let bus = ChangeBus::<Key>::new();
+    let _bad = bus.subscribe(|_| panic!("bus listener boom"));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = calls.clone();
+    let _good = bus.subscribe(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    bus.publish(vec![Key::A]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+struct PanicReadyMessageQuery;
+impl Query<Source, Key> for PanicReadyMessageQuery {
+    type Output = String;
+    fn dependencies(&self) -> Vec<Key> {
+        vec![Key::A]
+    }
+    fn ready_message(&self, _data: &String) -> Option<String> {
+        panic!("boom ready_message");
+    }
+    fn execute(&self, source: &Source) -> Result<Option<String>, String> {
+        source.get("k")
+    }
+}
+
+struct PanicEmptyMessageQuery;
+impl Query<Source, Key> for PanicEmptyMessageQuery {
+    type Output = String;
+    fn dependencies(&self) -> Vec<Key> {
+        vec![Key::A]
+    }
+    fn empty_message(&self) -> Option<String> {
+        panic!("boom empty_message");
+    }
+    fn execute(&self, _source: &Source) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn panicking_message_hooks_do_not_break_publish_or_lose_data() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let ready = manager.observe(PanicReadyMessageQuery);
+    let empty = manager.observe(PanicEmptyMessageQuery);
+    manager.load_initial();
+    assert_eq!(ready.snapshot().status, Status::Ready);
+    assert_eq!(ready.snapshot().data.as_deref(), Some("v1"));
+    assert_eq!(ready.snapshot().message, None);
+    assert_eq!(empty.snapshot().status, Status::Empty);
+    assert_eq!(empty.snapshot().message, None);
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(ready.snapshot().data.as_deref(), Some("v2"));
+}
+
+#[test]
+fn subscribe_during_dispatch_replays_current_then_follows() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let second_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let second_slot: Arc<Mutex<Option<Subscription<String>>>> = Arc::new(Mutex::new(None));
+    let first_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let q_for_listener = q.clone();
+    let second_seen_clone = second_seen.clone();
+    let second_slot_clone = second_slot.clone();
+    let first_seen_clone = first_seen.clone();
+    let _first_sub = q.subscribe(move |s| {
+        let Some(data) = &s.data else { return };
+        first_seen_clone.lock().unwrap().push(data.clone());
+        if data == "v2" {
+            let mut slot = second_slot_clone.lock().unwrap();
+            if slot.is_none() {
+                let sink = second_seen_clone.clone();
+                *slot = Some(q_for_listener.subscribe(move |s2| {
+                    if let Some(d) = &s2.data {
+                        sink.lock().unwrap().push(d.clone());
+                    }
+                }));
+            }
+        }
+    });
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(*second_seen.lock().unwrap(), vec!["v2".to_string()]);
+
+    source.set("k", "v3");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *second_seen.lock().unwrap(),
+        vec!["v2".to_string(), "v3".to_string()]
+    );
+    assert_eq!(
+        *first_seen.lock().unwrap(),
+        vec!["v1".to_string(), "v2".to_string(), "v3".to_string()]
+    );
+}
+
+#[test]
+fn listener_may_publish_other_query() {
+    let (source, bus, manager) = setup();
+    source.set("a", "A1");
+    source.set("b", "B1");
+    let qa = manager.observe(ValueQuery {
+        key_name: "a",
+        dep: Key::A,
+    });
+    let qb = manager.observe(ValueQuery {
+        key_name: "b",
+        dep: Key::B,
+    });
+    manager.load_initial();
+
+    let source_in_listener = source.clone();
+    let bus_in_listener = bus.clone();
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_clone = fired.clone();
+    let _sub = qa.subscribe(move |s| {
+        if s.data.as_deref() == Some("A2")
+            && !fired_clone.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            source_in_listener.set("b", "B2");
+            bus_in_listener.publish(vec![Key::B]);
+        }
+    });
+
+    source.set("a", "A2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(qb.snapshot().data.as_deref(), Some("B2"));
+}
+
+struct CounterSource {
+    n: std::sync::atomic::AtomicUsize,
+}
+
+struct CounterQuery;
+impl Query<CounterSource, Key> for CounterQuery {
+    type Output = u64;
+    fn dependencies(&self) -> Vec<Key> {
+        vec![Key::A]
+    }
+    fn execute(&self, source: &CounterSource) -> Result<Option<u64>, String> {
+        let n = source.n.load(std::sync::atomic::Ordering::SeqCst);
+        Ok((n > 0).then_some(n as u64))
+    }
+}
+
+#[test]
+fn concurrent_subscribe_and_publish_observe_monotonic_states() {
+    let source = Arc::new(CounterSource {
+        n: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let bus = ChangeBus::<Key>::new();
+    let manager = Arc::new(QueryManager::new(source.clone(), bus.clone()));
+    let q = manager.observe(CounterQuery);
+
+    let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_clone = seen.clone();
+    let q_for_sub = q.clone();
+    let subscriber = std::thread::spawn(move || {
+        let _sub = q_for_sub.subscribe(move |s| {
+            if let Some(v) = s.data {
+                seen_clone.lock().unwrap().push(v);
+            }
+        });
+        // Keep the subscription alive until publishing finishes.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        _sub
+    });
+
+    let publisher = {
+        let source = source.clone();
+        let bus = bus.clone();
+        std::thread::spawn(move || {
+            for i in 1..=100usize {
+                source.n.store(i, std::sync::atomic::Ordering::SeqCst);
+                bus.publish(vec![Key::A]);
+            }
+        })
+    };
+    publisher.join().unwrap();
+    let _sub = subscriber.join().unwrap();
+
+    let values = seen.lock().unwrap().clone();
+    assert!(!values.is_empty());
+    assert!(
+        values.windows(2).all(|w| w[0] < w[1]),
+        "observed states must be strictly increasing, got {values:?}"
+    );
+    assert_eq!(values.last().copied(), Some(100));
+}
+
+#[test]
+fn local_subscription_replays_updates_and_unsubscribes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let seen: Rc<RefCell<Vec<Option<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    let sub = q.subscribe_local(move |s| {
+        sink.borrow_mut().push(s.data.clone());
+    });
+    assert_eq!(*seen.borrow(), vec![Some("v1".to_string())]);
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *seen.borrow(),
+        vec![Some("v1".to_string()), Some("v2".to_string())]
+    );
+
+    drop(sub);
+    source.set("k", "v3");
+    bus.publish(vec![Key::A]);
+    assert_eq!(seen.borrow().len(), 2, "dropped local subscription is gone");
+}
+
+#[test]
+fn local_listener_panic_is_isolated() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let _bad = q.subscribe_local(|_| panic!("local boom"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let _good = q.subscribe_local(move |s| {
+        if let Some(d) = &s.data {
+            sink.lock().unwrap().push(d.clone());
+        }
+    });
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["v1".to_string(), "v2".to_string()]
+    );
+}
+
+#[test]
+fn local_subscribe_during_shared_dispatch_delivers_once() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let local_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let q_for_shared = q.clone();
+    let local_seen_clone = local_seen.clone();
+    let shared_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_clone = shared_fired.clone();
+    let _shared = q.subscribe(move |s| {
+        if s.data.as_deref() == Some("v2")
+            && !fired_clone.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let sink = local_seen_clone.clone();
+            // The non-Send handle lives in thread-local storage: the
+            // shared listener itself must stay Send + Sync.
+            LOCAL_TEST_HANDLE.with(|slot| {
+                *slot.borrow_mut() = Some(q_for_shared.subscribe_local(move |s2| {
+                    if let Some(d) = &s2.data {
+                        sink.lock().unwrap().push(d.clone());
+                    }
+                }));
+            });
+        }
+    });
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *local_seen.lock().unwrap(),
+        vec!["v2".to_string()],
+        "replay during dispatch must not be followed by duplicate delivery of same sequence"
+    );
+
+    source.set("k", "v3");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *local_seen.lock().unwrap(),
+        vec!["v2".to_string(), "v3".to_string()]
+    );
+
+    LOCAL_TEST_HANDLE.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+}
+
+#[test]
+fn local_unsubscribe_during_local_dispatch_affects_future_rounds_only() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let seen_a: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let seen_b: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let slot_b: Rc<RefCell<Option<LocalSubscription<String>>>> = Rc::new(RefCell::new(None));
+
+    // A subscribes first so it runs before B in the local phase.
+    let seen_a_clone = seen_a.clone();
+    let slot_b_clone = slot_b.clone();
+    let _sub_a = q.subscribe_local(move |s| {
+        if let Some(d) = &s.data {
+            seen_a_clone.borrow_mut().push(d.clone());
+            if d == "v2" {
+                // Drop B mid-dispatch: B was captured for this round.
+                let _ = slot_b_clone.borrow_mut().take();
+            }
+        }
+    });
+    let seen_b_clone = seen_b.clone();
+    *slot_b.borrow_mut() = Some(q.subscribe_local(move |s| {
+        if let Some(d) = &s.data {
+            seen_b_clone.borrow_mut().push(d.clone());
+        }
+    }));
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *seen_b.borrow(),
+        vec!["v1".to_string(), "v2".to_string()],
+        "in-flight captured round still delivers to B"
+    );
+
+    source.set("k", "v3");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *seen_b.borrow(),
+        vec!["v1".to_string(), "v2".to_string()],
+        "no future rounds after drop"
+    );
+    assert_eq!(
+        *seen_a.borrow(),
+        vec!["v1".to_string(), "v2".to_string(), "v3".to_string()]
+    );
+}
+
+#[test]
+fn local_subscription_is_thread_affine() {
+    use std::sync::mpsc;
+
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let seen_in_thread = seen.clone();
+    let thread = std::thread::spawn(move || {
+        let sink = seen_in_thread.clone();
+        let sub = q.subscribe_local(move |s| {
+            sink.lock().unwrap().push(s.data.clone());
+        });
+        ready_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        drop(sub); // same-thread drop succeeds
+    });
+
+    ready_rx.recv().unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+
+    // Publishing from this (different) thread does not reach the
+    // other thread's local listeners.
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+
+    release_tx.send(()).unwrap();
+    thread.join().unwrap();
+
+    // After the owning thread dropped its subscription and exited,
+    // further publishes are harmless and still do not reach it.
+    source.set("k", "v3");
+    bus.publish(vec![Key::A]);
+    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+}
+
+#[test]
+fn thread_exit_with_live_local_subscription_does_not_break_later_publish() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_in_thread = seen.clone();
+    let q_in_thread = q.clone();
+    let handle = std::thread::spawn(move || {
+        let sink = seen_in_thread.clone();
+        let sub = q_in_thread.subscribe_local(move |s| {
+            sink.lock().unwrap().push(s.data.clone());
+        });
+        // Thread exits with the handle still in scope: it drops here,
+        // on its owning thread, before thread-local storage teardown.
+        drop(sub);
+    });
+    handle.join().unwrap();
+    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(q.snapshot().data.as_deref(), Some("v2"));
+}
+
+#[cfg(feature = "tokio-watch")]
+#[test]
+fn tokio_watch_mirror_tracks_swaps_before_dispatch() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc as StdArc;
+    use std::task::{Context, Poll, Wake};
+
+    fn poll_once<F: Future>(f: &mut Pin<Box<F>>) -> Poll<F::Output> {
+        struct Nop;
+        impl Wake for Nop {
+            fn wake(self: StdArc<Self>) {}
+        }
+        let waker = std::task::Waker::from(StdArc::new(Nop));
+        f.as_mut().poll(&mut Context::from_waker(&waker))
+    }
+
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    // A panicking shared listener must not prevent the watch mirror:
+    // mirroring happens at swap-in, before dispatch.
+    let _bad = q.subscribe(|_| panic!("listener boom"));
+    manager.load_initial();
+
+    let mut rx = q.watch_receiver();
+    assert_eq!(rx.borrow().data.as_deref(), Some("v1"));
+
+    let mut changed = Box::pin(rx.changed());
+    assert!(matches!(poll_once(&mut changed), Poll::Pending));
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert!(matches!(poll_once(&mut changed), Poll::Ready(Ok(()))));
+    drop(changed);
+    assert_eq!(rx.borrow().data.as_deref(), Some("v2"));
+    assert_eq!(rx.borrow().status, Status::Ready);
+}
+
+#[test]
+fn local_subscription_survives_external_query_handle_drop() {
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let sink = seen.clone();
+    let _sub = q.subscribe_local(move |s| sink.lock().unwrap().push(s.data.clone()));
+    drop(q);
+
+    source.set("k", "v2");
+    bus.publish(vec![Key::A]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("v1".to_string()), Some("v2".to_string())],
+        "manager-held query clone keeps delivering after external handle drop"
+    );
+}
+
+#[test]
+fn local_subscription_drop_after_manager_drop_is_clean() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let sink = seen.clone();
+    let sub = q.subscribe_local(move |s| sink.lock().unwrap().push(s.data.clone()));
+
+    drop(manager);
+    assert_eq!(q.snapshot().status, Status::Ready);
+
+    drop(sub);
+    let _token = q.begin_refresh();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("v1".to_string())],
+        "no delivery after subscription drop, regardless of manager lifetime"
+    );
+}
+
+#[cfg(feature = "tokio-watch")]
+#[test]
+fn tokio_watch_rapid_swaps_coalesce_to_latest_for_receiver() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc as StdArc;
+    use std::task::{Context, Poll, Wake};
+
+    fn poll_once<F: Future>(f: &mut Pin<Box<F>>) -> Poll<F::Output> {
+        struct Nop;
+        impl Wake for Nop {
+            fn wake(self: StdArc<Self>) {}
+        }
+        let waker = std::task::Waker::from(StdArc::new(Nop));
+        f.as_mut().poll(&mut Context::from_waker(&waker))
+    }
+
+    let (source, bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let mut rx = q.watch_receiver();
+    let mut changed = Box::pin(rx.changed());
+    assert!(matches!(poll_once(&mut changed), Poll::Pending));
+
+    for value in ["v2", "v3", "v4"] {
+        source.set("k", value);
+        bus.publish(vec![Key::A]);
+    }
+    // One wakeup for the burst; borrow() observes the latest swap.
+    assert!(matches!(poll_once(&mut changed), Poll::Ready(Ok(()))));
+    drop(changed);
+    assert_eq!(rx.borrow().data.as_deref(), Some("v4"));
+    let mut changed_again = Box::pin(rx.changed());
+    assert!(matches!(poll_once(&mut changed_again), Poll::Pending));
+}

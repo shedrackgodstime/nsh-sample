@@ -2,6 +2,7 @@
 # Pure Rust application workspace. The NSH adapter has its own [workspace] and
 # is deliberately NOT a member here, so app tests need no NSH toolchain.
 members = [
+  "crates/app-model",
   "crates/domain",
   "crates/storage",
   "crates/core",

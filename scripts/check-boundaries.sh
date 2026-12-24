@@ -283,6 +283,16 @@ if grep -rnE '\? "[A-Z(]' src/pages/Diagnostics.tsx App.tsx; then
   violation "UI invents ternary copy (messages are core-owned)"
 fi
 
+# 22. Command boundary: only executor owns transaction/outcome normalization.
+# Raw outbox/receipt writes are storage/repo internals; command handlers must not write them.
+if grep -rnE 'put_outbox_record\(|put_applied_operation\(' crates/core/src/commands   | grep -vE 'executor.rs:|outbox.rs:|tests.rs:'; then
+  violation "command module writes outbox/receipt outside executor (executor owns command commit boundary)"
+fi
+# Command outcomes are normalized by executor (contract defines type; tests assert).
+if grep -rnE 'CommandOutcome::(Committed|Rejected|Failed)' crates/core/src/commands   | grep -vE 'executor.rs:|tests.rs:|contract.rs:'; then
+  violation "command outcome constructed outside executor/contract (executor owns normalization)"
+fi
+
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi

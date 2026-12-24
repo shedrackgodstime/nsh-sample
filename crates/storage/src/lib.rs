@@ -7,6 +7,19 @@
 //! change.
 
 use sample_domain::{Bookmark, Lesson, Profile, Session};
+
+/// Durable outbox record. Storage-level record; meaning belongs to command/delivery layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxRecord {
+    /// Stable operation identity (idempotency key).
+    pub operation_id: String,
+    /// Command identity.
+    pub command: String,
+    /// Opaque payload (e.g. JSON) for delivery worker.
+    pub payload: String,
+    /// Creation timestamp in milliseconds.
+    pub created_at_ms: i64,
+}
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -42,6 +55,13 @@ pub trait CoreStore: Send + Sync {
     fn put_bookmarks(&self, bookmarks: &[Bookmark]) -> StoreResult<()>;
     fn put_bookmark(&self, bookmark: &Bookmark) -> StoreResult<()>;
     fn remove_bookmark(&self, lesson_id: &str) -> StoreResult<bool>;
+
+    fn get_outbox(&self) -> StoreResult<Vec<OutboxRecord>>;
+    fn put_outbox_record(&self, record: &OutboxRecord) -> StoreResult<()>;
+    fn has_outbox_operation(&self, operation_id: &str) -> StoreResult<bool>;
+
+    fn has_applied_operation(&self, operation_id: &str) -> StoreResult<bool>;
+    fn put_applied_operation(&self, operation_id: &str) -> StoreResult<()>;
 }
 
 /// A transaction bound to a store. Dropping without `commit_box`
@@ -77,6 +97,8 @@ struct Mem {
     profile: Option<Profile>,
     lessons: Vec<Lesson>,
     bookmarks: Vec<Bookmark>,
+    outbox: Vec<OutboxRecord>,
+    applied_operations: Vec<String>,
 }
 
 pub struct MemoryStore {
@@ -102,6 +124,8 @@ impl MemoryStore {
                 profile,
                 lessons,
                 bookmarks,
+                outbox: Vec::new(),
+                applied_operations: Vec::new(),
             }),
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicBool::new(false),
@@ -247,6 +271,42 @@ impl CoreStore for MemoryTx<'_> {
         mem.bookmarks.retain(|b| b.lesson_id != lesson_id);
         Ok(mem.bookmarks.len() != before)
     }
+
+    fn get_outbox(&self) -> StoreResult<Vec<OutboxRecord>> {
+        Ok(self.read().outbox.clone())
+    }
+
+    fn put_outbox_record(&self, record: &OutboxRecord) -> StoreResult<()> {
+        self.store.check_write()?;
+        let mut mem = self.read();
+        if mem.outbox.iter().any(|r| r.operation_id == record.operation_id) {
+            return Err(StoreError("duplicate outbox operation_id".to_string()));
+        }
+        mem.outbox.push(record.clone());
+        Ok(())
+    }
+
+    fn has_outbox_operation(&self, operation_id: &str) -> StoreResult<bool> {
+        Ok(self.read().outbox.iter().any(|r| r.operation_id == operation_id))
+    }
+
+    fn has_applied_operation(&self, operation_id: &str) -> StoreResult<bool> {
+        let mem = self.read();
+        Ok(mem.applied_operations.iter().any(|id| id == operation_id)
+            || mem.outbox.iter().any(|r| r.operation_id == operation_id))
+    }
+
+    fn put_applied_operation(&self, operation_id: &str) -> StoreResult<()> {
+        self.store.check_write()?;
+        let mut mem = self.read();
+        if mem.applied_operations.iter().any(|id| id == operation_id)
+            || mem.outbox.iter().any(|r| r.operation_id == operation_id)
+        {
+            return Err(StoreError("duplicate operation_id".to_string()));
+        }
+        mem.applied_operations.push(operation_id.to_string());
+        Ok(())
+    }
 }
 
 /// Shared ownership: lets a composition root (and the failure-mode
@@ -284,6 +344,21 @@ impl CoreStore for std::sync::Arc<MemoryStore> {
     }
     fn remove_bookmark(&self, lesson_id: &str) -> StoreResult<bool> {
         (**self).remove_bookmark(lesson_id)
+    }
+    fn get_outbox(&self) -> StoreResult<Vec<OutboxRecord>> {
+        (**self).get_outbox()
+    }
+    fn put_outbox_record(&self, record: &OutboxRecord) -> StoreResult<()> {
+        (**self).put_outbox_record(record)
+    }
+    fn has_outbox_operation(&self, operation_id: &str) -> StoreResult<bool> {
+        (**self).has_outbox_operation(operation_id)
+    }
+    fn has_applied_operation(&self, operation_id: &str) -> StoreResult<bool> {
+        (**self).has_applied_operation(operation_id)
+    }
+    fn put_applied_operation(&self, operation_id: &str) -> StoreResult<()> {
+        (**self).put_applied_operation(operation_id)
     }
 }
 
@@ -340,6 +415,40 @@ impl CoreStore for MemoryStore {
         let before = mem.bookmarks.len();
         mem.bookmarks.retain(|b| b.lesson_id != lesson_id);
         Ok(mem.bookmarks.len() != before)
+    }
+
+    fn get_outbox(&self) -> StoreResult<Vec<OutboxRecord>> {
+        Ok(self.lock_read()?.outbox.clone())
+    }
+
+    fn put_outbox_record(&self, record: &OutboxRecord) -> StoreResult<()> {
+        let mut mem = self.lock_write()?;
+        if mem.outbox.iter().any(|r| r.operation_id == record.operation_id) {
+            return Err(StoreError("duplicate outbox operation_id".to_string()));
+        }
+        mem.outbox.push(record.clone());
+        Ok(())
+    }
+
+    fn has_outbox_operation(&self, operation_id: &str) -> StoreResult<bool> {
+        Ok(self.lock_read()?.outbox.iter().any(|r| r.operation_id == operation_id))
+    }
+
+    fn has_applied_operation(&self, operation_id: &str) -> StoreResult<bool> {
+        let mem = self.lock_read()?;
+        Ok(mem.applied_operations.iter().any(|id| id == operation_id)
+            || mem.outbox.iter().any(|r| r.operation_id == operation_id))
+    }
+
+    fn put_applied_operation(&self, operation_id: &str) -> StoreResult<()> {
+        let mut mem = self.lock_write()?;
+        if mem.applied_operations.iter().any(|id| id == operation_id)
+            || mem.outbox.iter().any(|r| r.operation_id == operation_id)
+        {
+            return Err(StoreError("duplicate operation_id".to_string()));
+        }
+        mem.applied_operations.push(operation_id.to_string());
+        Ok(())
     }
 }
 

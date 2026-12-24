@@ -16,6 +16,8 @@
 //! see `queries` module docs and `tests/foreign.rs`.
 
 pub mod app;
+pub mod commands;
+pub mod contracts;
 pub mod diagnostics;
 pub mod error;
 pub mod ports;
