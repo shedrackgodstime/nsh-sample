@@ -1,7 +1,7 @@
 # Module 5 — Composition / Bootstrap Contract
 
-**Status: design freeze candidate (rev. 3 — rev. 2's six issues plus
-three refinements resolved in-document; still not implemented).**
+**Status: design freeze candidate (rev. 3.1 — duplicate-result
+fidelity made receipt-self-contained; still not implemented).**
 
 Rev. 3 changes, in response to review: §5.6 defines the
 send-initiation linearization point (successful guard commit *is*
@@ -276,10 +276,22 @@ receipt = {
   operation_id,          -- scoped, stable
   command_id,            -- which command kind
   request_fingerprint,   -- canonical fingerprint of the request
-  outcome_class,         -- committed | committed_enqueued (see below)
+  outcome_class,         -- the original committed outcome, stored verbatim:
+                           --   Committed{ delivery: Enqueued }    (remote effect declared)
+                           --   Committed{ delivery: NotNeeded }   (local-only)
+                         -- frozen at commit time; see duplicate rule below
   created_at_ms,
 }
 ```
+
+The receipt is **self-contained**: everything needed to reproduce
+the original outcome lives in the receipt row itself. Reconstructing
+a duplicate's result from any other table — above all from the
+delivery record, which purge may already have deleted — is
+forbidden. `outcome_class` is written once, in the same
+transaction as the commit it describes, and never updated: a later
+delivery completion, retry, exhaustion, or purge must not rewrite
+what the original caller was told.
 
 Rules:
 
@@ -318,6 +330,17 @@ is what a duplicate returns, however long ago the original ran
 (within retention). Two adapters may not diverge here: the
 adapter contract (§11 migration step 3) implements exactly this.
 
+Reconstruction rule (normative): the duplicate result is
+reconstructed **from the receipt alone** — `outcome_class` verbatim,
+written at the original commit. It must never be derived from the
+delivery record's current state: after delivery completes, that
+record reads `Completed`, and a reconstruction from it would
+report a result the original caller never received (and after
+purge, no result at all). The receipt row is also the *only*
+survivor of the original outcome across delivery-record purge —
+which is precisely why its retention horizon is independent
+(above).
+
 ### 5.5 Forbidden outside this path
 
 - mutating scoped domain state outside the transaction port;
@@ -331,7 +354,10 @@ adapter contract (§11 migration step 3) implements exactly this.
 - looking up idempotency in the delivery record (§5.4);
 - reusing an operation id for a different request fingerprint
   (§5.4 request binding) or returning a degraded duplicate result
-  when the original committed outcome is retained.
+  when the original committed outcome is retained;
+- reconstructing a duplicate's outcome from delivery state
+  (completed/purged/current) instead of the receipt's stored
+  `outcome_class` (§5.4 reconstruction rule).
 
 ### 5.6 Delivery scope safety (same strength as Command)
 
@@ -677,7 +703,14 @@ implements the declared mechanism:
      response returns the original outcome class
      (`Committed` + original delivery state), across restarts and
      after delivery purge — never a degraded `AlreadyApplied`
-     substitute (§5.4).
+     substitute (§5.4). **Explicit purge case (normative):**
+     execute (outcome `Committed{Enqueued}`) → deliver to
+     completion → purge the delivery record → re-execute same id +
+     same fingerprint → result is still `Committed{Enqueued}`,
+     reconstructed from the receipt's stored `outcome_class`
+     alone, with the delivery table empty. A reconstruction that
+     reads delivery state must fail this probe (it would report
+     `Completed`-derived or missing results).
 14. **Baseline consistency:** concurrent writer commits while
     `load_initial` runs → derived baseline describes exactly one
     store snapshot (all sections pre- or all post-commit), never
