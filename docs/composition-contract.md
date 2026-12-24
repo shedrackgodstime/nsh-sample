@@ -1,7 +1,17 @@
 # Module 5 — Composition / Bootstrap Contract
 
-**Status: design freeze candidate (rev. 2 — critical issues resolved
-in-document; still not implemented).**
+**Status: design freeze candidate (rev. 3 — rev. 2's six issues plus
+three refinements resolved in-document; still not implemented).**
+
+Rev. 3 changes, in response to review: §5.6 defines the
+send-initiation linearization point (successful guard commit *is*
+initiation; later switch treats it as in-flight); new §6.5 adds
+scope-aware publication — every publication carries its captured
+token, superseded publications are suppressed, switch invalidates
+snapshots before new-scope exposure (probes 15–16 cover both
+races); §5.4 binds receipts to a canonical request fingerprint
+with typed `idempotency_key_reuse` rejection, and duplicates
+reproduce the original committed outcome (probes 13b/13c).
 
 Rev. 2 changes, in response to review: §5.1 splits structural vs
 transactional validation; §5.3 replaces "recheck inside the
@@ -246,15 +256,67 @@ Consequences:
   receipt only when no delivery is enqueued; that asymmetry is
   removed: after purge, the receipt is the only thing standing
   between a retried command and double execution).
-- Receipt retention must cover at least the client'sMaximum
+- Receipt retention must cover at least the client's maximum
   plausible re-submission window for that operation class, and
   should be aligned with the server dedupe horizon in the
   client↔server contract. Purging receipts is a declared host
   policy with a stated horizon — never an accident of delivery
   completion.
 - `AlreadyApplied` therefore survives delivery completion + purge
-  + restart. The conformance probes (§11) include this case
+  + restart. The conformance probes (§10) include this case
   explicitly.
+
+#### Request binding (normative)
+
+An operation id alone does **not** identify a request. The receipt
+binds the id to the exact request it first applied:
+
+```text
+receipt = {
+  operation_id,          -- scoped, stable
+  command_id,            -- which command kind
+  request_fingerprint,   -- canonical fingerprint of the request
+  outcome_class,         -- committed | committed_enqueued (see below)
+  created_at_ms,
+}
+```
+
+Rules:
+
+- **Same id + same fingerprint** → duplicate: return the original
+  outcome (see duplicate-result rule below). No re-execution.
+- **Same id + different fingerprint** (including same id with a
+  different command kind) → typed rejection
+  `idempotency_key_reuse` (`RejectionKind::Preconditions`): the
+  transaction rolls back, nothing executes, nothing is
+  overwritten. Silently treating two different requests as one
+  operation is forbidden.
+- **No receipt** → proceed with execution.
+
+The fingerprint is computed over a **canonical request
+representation defined by the command contract** (stable field
+ordering, explicit inclusion/exclusion list, versioned encoding) —
+never over incidental serialization details such as map iteration
+order, whitespace, or allocation order. Two executions of the
+*same logical request* must fingerprint identically across
+processes and restarts; two different logical requests must not
+collide under the declared hash/encoding. (Binary-equality of the
+canonical representation is acceptable and preferred where the
+payload is already canonical; a hash is required only where the
+representation is large.)
+
+#### Duplicate-result semantics (normative choice)
+
+A duplicate (same id + same fingerprint) **reproduces the original
+committed outcome** — `Committed` with the original delivery state
+(`Enqueued` / `NotNeeded`), not merely `AlreadyApplied`: a caller
+retrying after losing the first response learns the same result
+the first caller got, which is the entire point of idempotent
+retry. `AlreadyApplied` as a delivery-state value is retained
+only for same-process fast paths; the receipt's `outcome_class`
+is what a duplicate returns, however long ago the original ran
+(within retention). Two adapters may not diverge here: the
+adapter contract (§11 migration step 3) implements exactly this.
 
 ### 5.5 Forbidden outside this path
 
@@ -266,7 +328,10 @@ Consequences:
   forbids this; here it is also forbidden at creation sites);
 - trusting pre-transaction state checks as authoritative
   (§5.1 — transactional validation is the only authoritative kind);
-- looking up idempotency in the delivery record (§5.4).
+- looking up idempotency in the delivery record (§5.4);
+- reusing an operation id for a different request fingerprint
+  (§5.4 request binding) or returning a degraded duplicate result
+  when the original committed outcome is retained.
 
 ### 5.6 Delivery scope safety (same strength as Command)
 
@@ -281,13 +346,30 @@ point-in-time check:
    A switch committed before the claim transaction either blocks
    it or makes it match zero; a claim never begins for a stale
    scope.
-2. **Send initiation.** Between claim and physical send, the
-   worker re-acquires the same guard: a conditional write on the
-   head row in a short transaction (or an equivalent fencing
-   token read under the §5.3 mechanism) immediately before
-   invoking transport. A switch that landed after claim but
-   before initiation aborts the send (`ScopeStale`); the claim is
-   released without consuming the attempt as a transport outcome.
+2. **Send initiation — with an explicit linearization point.**
+   Between claim and physical send, the worker re-acquires the
+   same guard: a conditional write on the head row in a short
+   transaction (or an equivalent fencing token read under the
+   §5.3 mechanism) immediately before invoking transport. A switch
+   that landed after claim but before this guard aborts the send
+   (`ScopeStale`); the claim is released without consuming the
+   attempt as a transport outcome.
+
+   **Linearization point (normative):** the successful commit of
+   the initiation-guard transaction *is* the initiation. From that
+   instant the attempt is in-flight by definition, even if the
+   transport function has not physically been called yet. A scope
+   switch committed after the guard but before the physical call
+   therefore treats the attempt exactly like any other in-flight
+   send: it cannot be recalled, its outcome is recorded against
+   its captured scope only, and it can never mutate or acknowledge
+   into the new scope's records. The contract promises ordering
+   at the guard commit — nothing stronger, and nothing weaker:
+   no send is ever initiated without a guard commit preceding it
+   in the same scope generation. (Holding a lock across the guard
+   *and* the transport call would promise more; it is rejected as
+   unnecessary cost for a guarantee the linearization point
+   already provides.)
 3. **Outcome recording.** Already fenced by claim token (Delivery
    invariant CLAIM-2). Additionally, completion evidence arriving
    for a record whose scope analysis shows it was initiated after
@@ -295,9 +377,10 @@ point-in-time check:
    genuinely initiated under its captured scope, recorded against
    that scope only, and can never mutate the new scope's records.
 
-Sends already physically in flight when a switch lands cannot be
-recalled (unchanged); their outcomes are recorded against their
-own captured scope and nothing else.
+Sends already in flight when a switch lands cannot be recalled
+(including the guard-committed-but-not-yet-called window above);
+their outcomes are recorded against their own captured scope and
+nothing else.
 
 ### 5.7 The canonical record
 
@@ -414,8 +497,76 @@ Requirement, stated as a store capability the host declares:
 
 Stores that offer neither (per-key reads with interleavable
 writers) may still use Query standalone, but bootstrap over them
-must not claim baseline coherence — §11 lists this as a probe
+must not claim baseline coherence — §10 lists this as a probe
 outcome distinction, not a silent degradation.
+
+### 6.5 Scope-aware publication (the rule Query needs from the spine)
+
+Commit-before-publish (§5.2 step 9) orders a *write* against its
+publication. It does **not** order publication against a *scope
+switch* — and both races below are real:
+
+- **Bootstrap race.** `load_initial` captures token T (gen 12) and
+  reads; a switch to gen 13 lands; the gen-12 load finishes and
+  swaps its results in — now observable as if they were gen-13
+  truth.
+- **Command race.** A command commits validly under gen 12 (the
+  §5.3 guard ordered it before the switch). Its post-commit
+  publish runs *after* the switch to gen 13. The commit was legal;
+  publishing its effects as current-scope state is not — the
+  new scope's queries must never display the old scope's write
+  as their own truth.
+
+Rules (normative):
+
+1. **Every publication carries its captured scope token.**
+   Bootstrap loads, command publications, and refresh/manager
+   runs are all stamped with the token (or background lane) they
+   began under. A publication whose token is not the current
+   durable head token **must not swap in, must not dispatch,
+   and must not mirror** (no watch update) — it is dropped
+   silently at the publication boundary. Dropped ≠ lost: the
+   underlying commit, if any, is durable and will be read by the
+   new scope's own load; only the *visibility act* is suppressed.
+2. **Invalidation precedes exposure.** A scope switch, before any
+   new-scope snapshot becomes observable:
+   - advances the durable head (§4.3);
+   - invalidates every scoped query snapshot to `Unresolved`
+     (the Query initial state) under the new token, with the
+     invalidation itself carrying the new token;
+   - only then may new-scope loads publish.
+   Listeners therefore observe: old-scope states … → invalidation
+   to `Unresolved` (new token) → new-scope states. There is no
+   instant at which an old-scope snapshot is presented under the
+   new scope.
+3. **Publication is serialized with switch by the same mechanism
+   family as §5.3.** Concretely, one of:
+   - the publication check is itself the §5.3 conditional write
+     pattern against the durable head (publish only if the
+     conditional write matches zero-or-one as specified), or
+   - publication runs inside the spine's single serialization
+     domain (§8) where switch-and-invalidate is one critical
+     section that publication also enters.
+   Either way, "switch committed, then stale publish swaps in" is
+   unrepresentable — not merely unlikely.
+4. **Background lanes** publish under their lane identity and are
+   unaffected by namespace switches (unchanged).
+
+Implementation note (for §11 migration): Query's existing
+generation/supersede tokens are *per-query load generations*, a
+different counter from scope generation. The spine's publication
+stamp is the scope token; per-query supersede continues to order
+loads *within* a scope. Both checks apply; neither substitutes
+for the other.
+
+### 6.6 Availability derivation inherits publication suppression
+
+Step 3/8 availability derivation (§6.3) consumes only snapshots
+that passed §6.5. A baseline load whose publication was suppressed
+as stale contributes nothing — readiness events for a superseded
+token are already ignored by Readiness itself, and this rule
+keeps the two layers consistent: no stale publication, no stale
+availability.
 
 ## 7. Restart recovery
 
@@ -438,6 +589,7 @@ Crash windows and their outcomes:
 | after command commit, before publish | domain + record durable; queries rebuilt at step 2 on restart; publish loss is unobservable |
 | during bootstrap apply transaction | nothing applied, nothing published; reconcile retries later |
 | during/after a delivery send | Delivery's unknown-outcome rules (retry same identity) — unchanged |
+| commit done, publication raced by a switch | commit is durable; publication is suppressed (§6.5); new scope reads the data through its own load, never as stale-scope visibility |
 
 ## 8. Concurrency discipline
 
@@ -471,8 +623,8 @@ The spine is frozen only when all of these pass against **two**
 adapters (in-memory logic adapter + one durable store adapter with
 a declared §5.3 mechanism), mirroring the existing modules'
 evidence bar. Logic-only adapters must be labelled as such; probes
-1, 6, 12, and 13 are only meaningful against an adapter that
-actually implements the declared mechanism:
+1, 6, 12–16 are only meaningful against an adapter that actually
+implements the declared mechanism:
 
 1. **Scope race (MVCC form):** command transaction reads head at
    gen N; switch commits gen N+1 concurrently → command's guard
@@ -486,9 +638,10 @@ actually implements the declared mechanism:
 4. **Rollback publishes nothing:** injected commit failure →
    no domain change, no delivery record, no receipt, no query
    notification.
-5. **Duplicate command:** same operation id executed twice →
-   one domain effect, one delivery record, second outcome
-   `AlreadyApplied`.
+5. **Duplicate command:** same operation id + same request
+   fingerprint executed twice → one domain effect, one delivery
+   record, second outcome reproduces the original committed
+   outcome (§5.4 duplicate-result rule).
 6. **Stale bootstrap:** response for a superseded generation is
    dropped pre-apply and (raced) by the in-transaction guard.
 7. **Torn bootstrap:** apply transaction fails midway → local
@@ -504,17 +657,42 @@ actually implements the declared mechanism:
     command time are byte-identical on every delivery attempt,
     across restarts.
 12. **Idempotency survives purge:** execute → deliver → purge
-    delivery record → re-execute same operation id → still
-    `AlreadyApplied`, no second domain effect (§5.4).
+    delivery record → re-execute same operation id + same
+    fingerprint → original committed outcome reproduced, no second
+    domain effect (§5.4).
 13. **Claim/send scope races:** switch committed (a) between claim
     transaction start and commit → claim matches zero / aborts;
-    (b) after claim, before send initiation → initiation guard
-    aborts with `ScopeStale`, no transport call observed (§5.6).
+    (b) after claim, before the initiation guard commits →
+    initiation aborts with `ScopeStale`, no transport call
+    observed; (c) after the initiation guard commits but before
+    the transport function is invoked → the attempt is in-flight
+    by the §5.6 linearization rule: exactly one physical send
+    occurs under the old scope, its ack retires only its own
+    record, the new scope is untouched (§5.6).
+13b. **Idempotency-key reuse:** same operation id, different
+     request fingerprint (or different command kind) → typed
+     `idempotency_key_reuse` rejection, transaction rolled back,
+     original receipt and domain state untouched (§5.4).
+13c. **Duplicate result fidelity:** retry after losing the first
+     response returns the original outcome class
+     (`Committed` + original delivery state), across restarts and
+     after delivery purge — never a degraded `AlreadyApplied`
+     substitute (§5.4).
 14. **Baseline consistency:** concurrent writer commits while
     `load_initial` runs → derived baseline describes exactly one
     store snapshot (all sections pre- or all post-commit), never
     a torn mix (§6.4). Stores without the §6.4 capability must
     fail this probe loudly, not pass it silently.
+15. **Bootstrap publication race (§6.5):** `load_initial` under
+    gen N is in flight; switch to N+1 commits and invalidates;
+    the gen-N load finishes → its snapshots never swap in, never
+    dispatch, never mirror; listeners observe `Unresolved` under
+    N+1, then N+1's own load.
+16. **Command publication race (§6.5):** command commits validly
+    under gen N; switch to N+1 lands before its publish step →
+    commit stands (durable, receipt + record intact), publication
+    is suppressed; N+1's queries never display the gen-N write as
+    current-scope truth.
 
 ## 11. Migration from today's four modules
 
@@ -527,10 +705,15 @@ actually implements the declared mechanism:
    structured scope created at the spine and consumed by both.
 3. Replace the pre-transaction scope check with the §5.3 atomic
    guard; split validation into structural (§5.1) vs transactional;
-   write the command receipt unconditionally (§5.4).
-4. Add the §5.6 claim/initiation guards to Delivery composition.
-5. Move publish-after-commit into the spine (§5.2 step 9);
-   repositories stop publishing on ad-hoc paths for scoped data.
+   write the command receipt (with request fingerprint) for every
+   committed command; duplicate lookup reproduces the original
+   outcome (§5.4).
+4. Add the §5.6 claim/initiation guards (with the initiation
+   linearization point) to Delivery composition.
+5. Move publish-after-commit into the spine (§5.2 step 9) and
+   stamp every publication with its scope token (§6.5);
+   repositories stop publishing on ad-hoc paths for scoped data;
+   scope switch invalidates snapshots before new-scope exposure.
 6. Implement the bootstrap sequence (§6) over the existing
    Query/Readiness APIs, including the §6.4 single-snapshot local
    read; availability mapper becomes a declared host input
@@ -543,7 +726,10 @@ not change in this migration. Only their joining changes.
 
 - what a namespace means and who may begin one;
 - bootstrap snapshot contents and availability mapping policy;
-- transport, scheduler/wakeups, connectivity facts;
+- transport, scheduling/wakeups, connectivity facts;
+- canonical request representation per command (field order,
+  inclusion list, encoding version) from which the §5.4
+  fingerprint is computed;
 - retry budgets/backoff values, delivery-record purge horizons,
   and command-receipt retention horizons (the latter two bounded
   below by the client↔server contract; receipts and delivery
@@ -555,6 +741,6 @@ not change in this migration. Only their joining changes.
 
 Freeze when every probe in §10 passes on both adapters (with
 logic-only adapters explicitly labelled, never cited for probes
-1, 6, 12–14) and the forbidden list (§5.5) has no remaining legal
+1, 6, 12–16) and the forbidden list (§5.5) has no remaining legal
 path in the public API. Reopen only for a demonstrated defect, per
 the existing freeze rule — not for speculative completeness.
