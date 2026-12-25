@@ -76,6 +76,7 @@ fn intent(id: &str, scope: RecordScope) -> DeliveryIntent {
         created_at_ms: 1,
         scope,
         ordering_lane: None,
+        started_reclaim: Default::default(),
     }
 }
 
@@ -156,9 +157,17 @@ fn redelivery_after_unknown_uses_same_identity_and_receiver_dedupes() {
     use std::collections::HashSet;
 
     let store = VecStore::default();
-    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    // This test simulates a deduping receiver: declare idempotency
+    // so the certainty gate permits reclaim after Unknown.
+    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 })
+        .with_started_reclaim_declarations([("test/server".to_string(), 1)]);
     let scope = RecordScope::namespace("tenant-a", 1);
-    coord.enqueue(intent("op1", scope.clone())).unwrap();
+    let mut idem = intent("op1", scope.clone());
+    idem.started_reclaim = app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
+        authority_id: "test/server".to_string(),
+        declaration_version: 1,
+    };
+    coord.enqueue(idem).unwrap();
 
     let mut applied_effects: HashSet<String> = HashSet::new();
     let mut send_ids: Vec<String> = Vec::new();

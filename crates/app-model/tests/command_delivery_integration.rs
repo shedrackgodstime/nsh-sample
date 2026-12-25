@@ -165,6 +165,7 @@ impl CommandRuntime for SharedStore {
                 created_at_ms: record.created_at_ms,
                 scope: ctx.scope,
                 ordering_lane: ctx.ordering_lane,
+                started_reclaim: Default::default(),
             },
             sequence,
             claim: None,
@@ -174,6 +175,10 @@ impl CommandRuntime for SharedStore {
             terminal: None,
             user_actionable_code: None,
             last_outcome_code: None,
+            certainty: app_model::delivery::ExternalCertainty::NotStarted,
+            last_claim_worker: None,
+            uncertain_since_ms: None,
+            last_reconcile_evidence_ref: None,
         });
         Ok(())
     }

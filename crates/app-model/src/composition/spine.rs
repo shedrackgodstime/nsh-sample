@@ -602,6 +602,14 @@ where
                         created_at_ms: record.created_at_ms,
                         scope: handle.record_scope(),
                         ordering_lane: ordering_lane.clone(),
+                        // Spine-created intents always RetainUncertain
+                        // (audit m4 non-claim): the spine has no
+                        // started-reclaim declaration registry, so
+                        // idempotent reclaim is unavailable on the
+                        // spine path — fail-closed, never a bypass.
+                        // Hosts needing declared-idempotent reclaim
+                        // use a standalone DeliveryCoordinator.
+                        started_reclaim: Default::default(),
                     },
                     sequence,
                     claim: None,
@@ -611,6 +619,10 @@ where
                     terminal: None,
                     user_actionable_code: None,
                     last_outcome_code: None,
+                    certainty: crate::delivery::ExternalCertainty::NotStarted,
+                    last_claim_worker: None,
+                    uncertain_since_ms: None,
+                    last_reconcile_evidence_ref: None,
                 })?;
             }
             tx.put_receipt(Receipt {
@@ -686,6 +698,12 @@ where
             }
         }
         let authority = AllowCurrentHead { inner: self };
+        // NOTE (audit m4): no started-reclaim declarations are
+        // registered here (empty snapshot = fail-closed). Spine
+        // enqueues always write RetainUncertain, so the certainty
+        // gate in claim_next retains every started record — safe,
+        // but declared-idempotent reclaim is a standalone-
+        // coordinator feature only (documented non-claim).
         let coord = DeliveryCoordinator::new(&*self.store, self.delivery_policy)
             .with_scope_authority(&authority);
         let coord = if handle.owner_epoch > 0 {

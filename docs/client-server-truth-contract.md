@@ -2,6 +2,20 @@
 
 **Status: design freeze candidate. Not implemented yet.**
 
+**Rev. 3 (sync-engine research amendments):** §6 revision is
+commit-ordered; §10 gains checkpoint atomicity, the
+hold-vs-rebase policy for catch-up over pending intents,
+per-subset cursors with access-change handling, per-entity
+pending markers, and poison-operation quarantine.
+
+**Rev. 2 (domain-authority investigation):** §3 gains the
+three-authority split (origination / acceptance / versioning)
+and the authority-record fields; §4 gains the canonical-result
+requirement; §6 gains per-entity versions; new §10 enumerates
+conflict classes, tombstones, rejection visibility, and
+revision-ordered convergence. No rev. 1 clause is removed;
+§9's deferral of conflict resolution is narrowed accordingly.
+
 Companion to [`composition-contract.md`](composition-contract.md)
 (module 5). That document freezes how the client spine composes
 locally. This one freezes what the client and server may each claim
@@ -57,6 +71,26 @@ Rule: **the non-authoritative side never invents the authoritative
 fact.** Unknown authority ⇒ `Unknown` state on the client (never
 empty, never entitled, never unentitled).
 
+**Three-authority clarification (rev. 2):** the matrix's
+"Authority" column conflates three separable questions, which
+every fact-class declaration must answer independently:
+*origination* (who may create a mutation), *acceptance* (who
+validates/commits/rejects into shared truth — the server, for
+every synchronized class, even client-originated facts), and
+*versioning* (who assigns versions/sequences — always the
+server for synchronized classes; client wall-clocks are never
+ordering evidence). The authority record per fact-class is
+therefore: `{ origination, acceptance, versioning,
+conflict_class (§10), offline_semantics, deletion_semantics }`.
+Classes with no synchronization (device-local drafts, caches)
+have device authority and no server record, and must never be
+presented as shared state. Illustrative assignments:
+reference content and entitlements are server-originated;
+learner facts (attempts, progress events) are client-originated
+but server-accepted and append-only; learner-owned mutable
+fields are client-originated, server-accepted, and
+sequence-ordered (§10).
+
 ## 4. Completion semantics (the ack contract)
 
 Evidence kinds, identical names on both sides:
@@ -83,6 +117,18 @@ Hard rules:
   id. Duplicate delivery (at-least-once) is expected; duplicate
   *effect* is the server's dedupe obligation, never the client's
   hope.
+- Acceptance may transform: the server may normalize, assign ids,
+  or compute derived values. `Applied` evidence MUST carry the
+  canonical resulting state (or its versioned delta) for affected
+  entities plus the assigned server revision (§6); the client's
+  projection adopts the canonical result for accepted fields.
+  Pending intent never wins by resubmission, and the client must
+  not re-derive the server's meaning from its submitted payload.
+- A poison operation (deterministically failing validation no
+  retry can fix — including a fingerprint/reuse mismatch
+  (§5)) MUST be quarantined to a terminal/user-actionable
+  outcome rather than blocking its lane forever; quarantine is
+  surfaced, never silent drop-and-forget.
 - The server must be able to answer, for any scoped id it has seen:
   `unknown | accepted | applied | terminal(code)` — this query is
   how the client reconciles after ambiguity (crash mid-send, lost
@@ -113,6 +159,16 @@ Hard rules:
   `max_client_contract` it accepts; handshake mismatch is a typed,
   diagnosable outcome — never a silent downgrade, never a parse
   failure presented as user error.
+- Accepted mutations carry a **global server revision** (total
+  order over accepted mutations, the same revision bootstrap
+  snapshots carry), **assigned at commit in commit order** —
+  never from pre-commit sequences or timestamps, under which a
+  late-committing transaction can slip past a client's cursor
+  and never be delivered. Each entity also carries a **per-entity version**
+  (revision at which it was last modified). A mutation carries
+  the per-entity **base version** its originator had seen;
+  acceptance compares base vs current to detect staleness (§10)
+  — never silent overwrite.
 - Bootstrap snapshots carry `(contract version, server revision)`
   so the client spine can apply-or-drop before touching the store
   (composition contract §6).
@@ -157,13 +213,91 @@ Hard rules:
 
 - payload schemas per aggregate (application-owned, versioned
   under §6);
-- conflict resolution for concurrently edited records — the
-  authority matrix says who may *originate*, not how divergent
-  edits merge; that stays application policy per aggregate,
-  layered on top of this contract;
+- the choice of conflict class per aggregate — the classes
+  themselves, tombstone rule, and convergence claim are
+  contract-level (§10, rev. 2); picking among them, and any
+  aggregate-specific merge within a class, stays application
+  policy layered on top;
 - transport choice, auth mechanics, rate limits, payload size
   bounds — declared per endpoint, versioned like everything else;
 - retention/privacy policy beyond the horizon floor in §7.
+
+## 10. Causality, conflicts, and convergence (rev. 2)
+
+Authority (§3) says who may originate and accept; this section
+says what happens when concurrent mutations collide. Conflict
+handling is decided at acceptance by comparing the mutation's
+base version (§6) with the entity's current version, under the
+class's conflict class:
+
+| Conflict class | Rule |
+|---|---|
+| Server-ordered | Later accepted value is truth; earlier pending intents reconcile to it (§7/§10 below) |
+| Append-only union | Facts accumulate; integrity rejection is typed per fact, never a merge-away |
+| Client-sequence-ordered | Per field/entity, the originator's causal sequence decides (deterministic tie-break by server arrival); the loser reconciles visibly |
+| Reject-on-conflict | Stale base ⇒ typed rejection surfaced to the originator; no silent overwrite either direction |
+
+Forbidden in all classes: last-write-wins by client wall-clock;
+silent overwrite of a concurrent change; merge outcomes that
+depend on client-side arrival order (responses may reorder —
+application is revision-ordered); treating a duplicate (§5) as a
+conflict or a new operation.
+
+**Deletion** is a mutation with its own version (tombstone),
+subject to the same base-version comparison and class rule.
+Tombstones are retained at least for the §7 dedupe horizon plus
+the maximum client offline window, so post-delete edits are
+decided by rule, never resurrected by accident.
+
+**Rejection visibility:** a terminal/user-actionable outcome
+(§4) reconciles the local projection to server state for the
+affected entities and surfaces typed — the user-visible local
+commit is never silently rolled back, and a rejected operation
+is never auto-resubmitted under a new id (that would forge a new
+operation; §5 forbidden).
+
+**Checkpoint atomicity and pending protection (rev. 3):**
+catch-up applies in whole checkpoints: last-applied revision
+advances only when a checkpoint's operations are complete —
+never partially. While intents affecting an entity are pending,
+catch-up over that entity follows the class's declared policy:
+
+| Policy | Rule |
+|---|---|
+| **Hold** (default) | Checkpoint advance over entities with pending intents waits for their resolution; newer server state for untouched entities still applies |
+| **Rebase** | Pending intents are replayed/re-derived on the new server state under the class's conflict rule before exposure; an intent whose effect changes produces its class-declared visible outcome |
+
+Either policy must guarantee: a download never silently
+overwrites an unuploaded local edit, and the projection never
+flip-flops between server and pending values. The chosen policy
+is part of the class's authority record (§3).
+
+**Partial sync and access changes (rev. 3):** cursors are held
+*per scope/subset*, not one global cursor. Gaining access to a
+subset requires a full download of that subset (delta cursors
+miss pre-existing rows); losing access requires explicit
+server-driven removal (absence in deltas teaches nothing).
+Membership changes in join/ACL tables are themselves versioned
+changes that re-derive subsets.
+
+**Pending presentation (rev. 3):** pending state is per-entity
+metadata on the projection (this entity has unconfirmed local
+intent), not only a global indicator — the client must be able
+to show *which* records are unconfirmed, per §1's honesty rule.
+
+**Convergence:** the client applies catch-up strictly in global
+revision order (snapshot at revision R, then deltas > R;
+responses at or below last-applied revision are dropped, never
+merged backwards). Local projection = server state at
+last-applied revision overlaid only with still-pending intents,
+presented *as pending* (§1 of the module-6 investigation). If
+both sides stop originating, projection and server state
+converge to identical entity versions with every operation
+accounted accepted, rejected-visible, or declared-pending —
+that, and no stronger claim, is the contract's promise.
+Multi-device note: device identity (§5 scoped id's origin) is
+diagnostic/ordering input only; it never confers authority —
+account scope and the authority matrix do.
 
 Freeze rule: this contract is frozen when both sides pass the §8
 conformance suite against the same fixtures. Changes require a

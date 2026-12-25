@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS delivery_records (
   claim_token TEXT, claim_worker TEXT, claim_expires_at_ms INTEGER,
   attempt_count INTEGER NOT NULL, next_attempt_at_ms INTEGER NOT NULL,
   completed INTEGER NOT NULL, terminal_code TEXT, terminal_exhausted INTEGER,
-  user_actionable_code TEXT, last_outcome_code TEXT);
+  user_actionable_code TEXT, last_outcome_code TEXT,
+  claim_started INTEGER NOT NULL DEFAULT 0, external_certainty TEXT NOT NULL DEFAULT 'not_started',
+  uncertain_since_ms INTEGER, last_reconcile_evidence_ref TEXT, started_reclaim TEXT NOT NULL DEFAULT 'retain', terminal_kind TEXT, last_claim_worker TEXT);
 ";
 
 struct SharedSqlStore {
@@ -55,6 +57,38 @@ impl SharedSqlStore {
         conn.pragma_update(None, "synchronous", "FULL").unwrap();
         conn.pragma_update(None, "busy_timeout", 5000).unwrap();
         conn.execute_batch(SCHEMA).unwrap();
+        // ALTER path for pre-existing tables lacking new columns
+        // (migration is loud on any other error).
+        for col in [
+            "claim_started INTEGER NOT NULL DEFAULT 0",
+            "external_certainty TEXT NOT NULL DEFAULT 'not_started'",
+            "uncertain_since_ms INTEGER",
+            "last_reconcile_evidence_ref TEXT",
+            "started_reclaim TEXT NOT NULL DEFAULT 'retain'",
+            "terminal_kind TEXT",
+            "last_claim_worker TEXT",
+        ] {
+            match conn.execute(&format!("ALTER TABLE delivery_records ADD COLUMN {col}"), []) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("duplicate column") => {}
+                Err(e) => panic!("delivery_records ALTER failed: {e}"),
+            }
+        }
+    {
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+        if v < 3 {
+            conn.execute_batch(
+                "UPDATE delivery_records SET external_certainty='certain_applied' WHERE completed=1;
+                 UPDATE delivery_records SET external_certainty='uncertain' WHERE terminal_code IS NOT NULL AND COALESCE(terminal_exhausted,0)=0 AND completed=0 AND attempt_count>0;
+                 UPDATE delivery_records SET external_certainty='uncertain' WHERE attempt_count>0 AND completed=0 AND (user_actionable_code IS NOT NULL OR terminal_code IS NOT NULL);
+                 UPDATE delivery_records SET terminal_kind=CASE WHEN COALESCE(terminal_exhausted,0)=1 THEN 'budget' ELSE 'transport' END WHERE terminal_code IS NOT NULL AND terminal_kind IS NULL;
+                 UPDATE delivery_records SET claim_started=1, external_certainty='uncertain' WHERE claim_token IS NOT NULL AND completed=0;
+                 UPDATE delivery_records SET last_claim_worker=claim_worker WHERE claim_worker IS NOT NULL AND last_claim_worker IS NULL;
+                 UPDATE delivery_records SET external_certainty='uncertain' WHERE claim_token IS NULL AND attempt_count>0 AND completed=0 AND terminal_code IS NULL AND user_actionable_code IS NULL;
+                 PRAGMA user_version=3;",
+            ).expect("delivery migration v3 backfill");
+        }
+    }
         Self {
             conn: Mutex::new(conn),
             fail_next: AtomicBool::new(false),
@@ -125,6 +159,34 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
     let claim_token: Option<String> = row.get(10)?;
     let claim_worker: Option<String> = row.get(11)?;
     let claim_expires: Option<i64> = row.get(12)?;
+    let claim_started_flag = row.get::<_, i64>(20)? != 0;
+    let decoded_terminal_kind: Option<app_model::delivery::TerminalKind> = {
+        let raw_kind: Option<String> = row.get(25).unwrap_or(None);
+        match raw_kind.as_deref() {
+            Some("budget") => Some(app_model::delivery::TerminalKind::BudgetExhausted),
+            Some("transport") => Some(app_model::delivery::TerminalKind::TransportTerminal),
+            Some("definitive") => Some(app_model::delivery::TerminalKind::DefinitivelyNotApplied),
+            Some(_) => return Err(rusqlite::Error::InvalidQuery),
+            None => {
+                // Legacy rows predating the kind column. The
+                // exhausted fallback applies ONLY to NULL here:
+                // migration backfills kinds at open, so a NULL
+                // kind with a terminal code should not arise on
+                // migrated files — this path is the documented
+                // legacy residue (audit-5 N3), never a decision
+                // input for present-but-bogus values (those Err).
+                if terminal_code.is_some() {
+                    Some(if terminal_exhausted.unwrap_or(0) != 0 {
+                        app_model::delivery::TerminalKind::BudgetExhausted
+                    } else {
+                        app_model::delivery::TerminalKind::TransportTerminal
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    };
     Ok(StoredRecord {
         intent: DeliveryIntent {
             operation_id: row.get(0)?,
@@ -133,12 +195,29 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
             payload: row.get(6)?,
             created_at_ms: row.get(7)?,
             ordering_lane: row.get(8)?,
+            started_reclaim: {
+                let raw: String = row.get(24)?;
+                if let Some(rest) = raw.strip_prefix("idem:") {
+                    match rest.rsplit_once('@') {
+                        Some((authority, version)) => app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                            authority_id: authority.to_string(),
+                            declaration_version: version.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        },
+                        None => return Err(rusqlite::Error::InvalidQuery),
+                    }
+                } else if raw == "retain" {
+                    app_model::delivery::StartedReclaimPolicy::RetainUncertain
+                } else {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+            },
         },
         sequence: row.get::<_, i64>(9)? as u64,
         claim: claim_token.map(|token| app_model::delivery::ClaimInfo {
             claim_token: token,
             worker_id: claim_worker.unwrap_or_default(),
             expires_at_ms: claim_expires.unwrap_or(0),
+            started: claim_started_flag,
         }),
         attempt_count: row.get::<_, i64>(13)? as u64,
         next_attempt_at_ms: row.get(14)?,
@@ -146,9 +225,21 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
         terminal: terminal_code.map(|code| app_model::delivery::TerminalInfo {
             code: leak(code),
             exhausted: terminal_exhausted.unwrap_or(0) != 0,
+            kind: decoded_terminal_kind
+                .expect("terminal row must decode a terminal kind"),
         }),
         user_actionable_code: user_code.map(leak),
         last_outcome_code: last_code.map(leak),
+        certainty: match row.get::<_, String>(21)?.as_str() {
+            "not_started" => app_model::delivery::ExternalCertainty::NotStarted,
+            "uncertain" => app_model::delivery::ExternalCertainty::Uncertain,
+            "certain_applied" => app_model::delivery::ExternalCertainty::CertainApplied,
+            "certain_not_applied" => app_model::delivery::ExternalCertainty::CertainNotApplied,
+            _other => return Err(rusqlite::Error::InvalidQuery),
+        },
+        uncertain_since_ms: row.get(22)?,
+        last_reconcile_evidence_ref: row.get(23)?,
+        last_claim_worker: row.get(26)?,
     })
 }
 
@@ -156,7 +247,8 @@ const DELIVERY_COLS: &str = "operation_id, scope_kind, namespace, generation, sc
     command, payload, created_at_ms, ordering_lane, sequence, \
     claim_token, claim_worker, claim_expires_at_ms, attempt_count, \
     next_attempt_at_ms, completed, terminal_code, terminal_exhausted, \
-    user_actionable_code, last_outcome_code";
+    user_actionable_code, last_outcome_code, claim_started, external_certainty, \
+    uncertain_since_ms, last_reconcile_evidence_ref, started_reclaim, terminal_kind, last_claim_worker";
 
 fn record_params(
     r: &StoredRecord,
@@ -179,6 +271,13 @@ fn record_params(
     i64,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+    Option<i64>,
+    Option<String>,
+    String,
     Option<String>,
     Option<String>,
 ) {
@@ -204,14 +303,36 @@ fn record_params(
         r.terminal.as_ref().map(|t| t.exhausted as i64),
         r.user_actionable_code.map(str::to_string),
         r.last_outcome_code.map(str::to_string),
+        r.claim.as_ref().map(|c| c.started as i64).unwrap_or(0),
+        match r.certainty {
+            app_model::delivery::ExternalCertainty::NotStarted => "not_started",
+            app_model::delivery::ExternalCertainty::Uncertain => "uncertain",
+            app_model::delivery::ExternalCertainty::CertainApplied => "certain_applied",
+            app_model::delivery::ExternalCertainty::CertainNotApplied => "certain_not_applied",
+        }
+        .to_string(),
+        r.uncertain_since_ms,
+        r.last_reconcile_evidence_ref.clone(),
+        match &r.intent.started_reclaim {
+            app_model::delivery::StartedReclaimPolicy::RetainUncertain => "retain".to_string(),
+            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared { authority_id, declaration_version } => {
+                format!("idem:{authority_id}@{declaration_version}")
+            }
+        },
+        r.terminal.as_ref().map(|t| match t.kind {
+            app_model::delivery::TerminalKind::BudgetExhausted => "budget",
+            app_model::delivery::TerminalKind::TransportTerminal => "transport",
+            app_model::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
+        }.to_string()),
+        r.last_claim_worker.clone(),
     )
 }
 
 fn insert_record(conn: &Connection, r: &StoredRecord) -> Result<(), ()> {
     let p = record_params(r);
     conn.execute(
-        &format!("INSERT INTO delivery_records ({DELIVERY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)"),
-        params![p.0,p.1,p.2,p.3,p.4,p.5,p.6,p.7,p.8,p.9,p.10,p.11,p.12,p.13,p.14,p.15,p.16,p.17,p.18,p.19],
+        &format!("INSERT INTO delivery_records ({DELIVERY_COLS}) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)"),
+        params![p.0,p.1,p.2,p.3,p.4,p.5,p.6,p.7,p.8,p.9,p.10,p.11,p.12,p.13,p.14,p.15,p.16,p.17,p.18,p.19,p.20,p.21,p.22,p.23,p.24,p.25,p.26],
     )
     .map_err(|_| ())?;
     Ok(())
@@ -382,6 +503,7 @@ impl CommandRuntime for SharedSqlStore {
                 created_at_ms: record.created_at_ms,
                 scope: ctx.scope,
                 ordering_lane: ctx.ordering_lane,
+                started_reclaim: Default::default(),
             },
             sequence: sequence as u64,
             claim: None,
@@ -391,6 +513,10 @@ impl CommandRuntime for SharedSqlStore {
             terminal: None,
             user_actionable_code: None,
             last_outcome_code: None,
+            certainty: app_model::delivery::ExternalCertainty::NotStarted,
+            last_claim_worker: None,
+            uncertain_since_ms: None,
+            last_reconcile_evidence_ref: None,
         };
         insert_record(tx.conn, &stored)
     }
@@ -411,7 +537,10 @@ impl DeliveryTx for DelivTx<'_> {
             ))
             .unwrap();
         let rows = stmt.query_map([], decode_record).unwrap();
-        rows.filter_map(Result::ok).collect()
+        // Fail loud on corrupt/unknown-enum rows: never silently
+        // drop a delivery record (audit M2). Test adapter only.
+        rows.collect::<Result<Vec<_>, _>>()
+            .expect("delivery_records decode failed: corrupt or unknown enum value")
     }
 
     fn insert(&mut self, record: StoredRecord) -> Result<(), ()> {
@@ -427,8 +556,8 @@ impl DeliveryTx for DelivTx<'_> {
                  command=?6,payload=?7,created_at_ms=?8,ordering_lane=?9,sequence=?10,\
                  claim_token=?11,claim_worker=?12,claim_expires_at_ms=?13,attempt_count=?14,\
                  next_attempt_at_ms=?15,completed=?16,terminal_code=?17,terminal_exhausted=?18,\
-                 user_actionable_code=?19,last_outcome_code=?20 WHERE operation_id=?1",
-                params![p.0,p.1,p.2,p.3,p.4,p.5,p.6,p.7,p.8,p.9,p.10,p.11,p.12,p.13,p.14,p.15,p.16,p.17,p.18,p.19],
+                 user_actionable_code=?19,last_outcome_code=?20,claim_started=?21,external_certainty=?22,uncertain_since_ms=?23,last_reconcile_evidence_ref=?24,started_reclaim=?25,terminal_kind=?26,last_claim_worker=?27 WHERE operation_id=?1",
+                params![p.0,p.1,p.2,p.3,p.4,p.5,p.6,p.7,p.8,p.9,p.10,p.11,p.12,p.13,p.14,p.15,p.16,p.17,p.18,p.19,p.20,p.21,p.22,p.23,p.24,p.25,p.26],
             )
             .map_err(|_| ())?;
         if changed == 0 {
@@ -818,6 +947,7 @@ fn two_connections_same_file_exactly_one_claim_wins() {
                 created_at_ms: 1,
                 scope: scope.clone(),
                 ordering_lane: None,
+                started_reclaim: Default::default(),
             })
             .unwrap();
     }
@@ -844,5 +974,144 @@ fn two_connections_same_file_exactly_one_claim_wins() {
         winners, 1,
         "exactly one cross-connection claim may win: {results:?}"
     );
+    cleanup(&path);
+}
+
+// ---- Final-audit regressions: B1 persistence, M2 fail-loud, M3 migration ----
+
+fn durable_intent(id: &str, scope: RecordScope) -> DeliveryIntent {
+    DeliveryIntent {
+        operation_id: id.to_string(),
+        command: "save".to_string(),
+        payload: format!("payload:{id}"),
+        created_at_ms: 1,
+        scope,
+        ordering_lane: None,
+        started_reclaim: Default::default(),
+    }
+}
+
+#[test]
+fn durable_started_certainty_persists_and_gates_reclaim_after_reopen() {
+    let path = temp_db("b1-started");
+    let scope = RecordScope::namespace("tenant-a", 1);
+    {
+        let store = SharedSqlStore::open(&path);
+        let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+        coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
+        let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            coord.attempt(&claim, 10, |_| -> TransportOutcome { panic!("crash") })
+        }));
+        let rec = coord.inspect("op1", &scope).unwrap().unwrap();
+        assert!(rec.claim.as_ref().unwrap().started, "started marker persisted via replace");
+        assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::Uncertain);
+        assert_eq!(rec.uncertain_since_ms, Some(10));
+    }
+    // Reopen (restart): certainty axis must survive, and the Retain
+    // gate must block reclaim after lease expiry (B1).
+    let store = SharedSqlStore::open(&path);
+    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    let rec = coord.inspect("op1", &scope).unwrap().unwrap();
+    assert!(rec.claim.as_ref().unwrap().started, "started survives reopen");
+    assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::Uncertain, "certainty survives reopen");
+    assert_eq!(rec.uncertain_since_ms, Some(10));
+    assert_eq!(coord.claim_specific("op1", &scope, "w2", 200, 1000).unwrap(), None, "Retain gate blocks reclaim after expiry");
+    let rec = coord.inspect("op1", &scope).unwrap().unwrap();
+    assert_eq!(rec.attempt_count, 1, "no budget burned by gated claim");
+    cleanup(&path);
+}
+
+#[test]
+fn durable_definitive_kind_and_certainty_survive_reopen_and_block_completion() {
+    let path = temp_db("b1-definitive");
+    let scope = RecordScope::namespace("tenant-a", 1);
+    {
+        let store = SharedSqlStore::open(&path);
+        let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+        coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
+        let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
+        coord.attempt(&claim, 10, |_| TransportOutcome::DefinitivelyNotApplied { code: "invalid" }).unwrap();
+        let rec = coord.inspect("op1", &scope).unwrap().unwrap();
+        assert_eq!(rec.terminal.unwrap().kind, app_model::delivery::TerminalKind::DefinitivelyNotApplied);
+        assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::CertainNotApplied);
+    }
+    let store = SharedSqlStore::open(&path);
+    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    let rec = coord.inspect("op1", &scope).unwrap().unwrap();
+    assert_eq!(rec.terminal.unwrap().kind, app_model::delivery::TerminalKind::DefinitivelyNotApplied, "kind survives reopen (not collapsed to TransportTerminal)");
+    assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::CertainNotApplied, "certainty survives reopen");
+    assert_eq!(
+        coord.record_completion("op1", &scope, app_model::delivery::CompletionEvidence::Applied).unwrap(),
+        app_model::delivery::CompletionOutcome::ContradictoryCertainty,
+        "contradiction protection operative on durable adapter after reopen"
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn durable_unknown_certainty_fails_loud_not_dropped() {
+    let path = temp_db("m2-certainty");
+    let scope = RecordScope::namespace("tenant-a", 1);
+    let store = SharedSqlStore::open(&path);
+    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute("UPDATE delivery_records SET external_certainty='bogus'", []).unwrap();
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coord.inspect("op1", &scope)
+    }));
+    assert!(result.is_err(), "unknown certainty must fail loud, never silently drop the row");
+    cleanup(&path);
+}
+
+#[test]
+fn durable_unknown_terminal_kind_fails_loud() {
+    let path = temp_db("m2-kind");
+    let scope = RecordScope::namespace("tenant-a", 1);
+    let store = SharedSqlStore::open(&path);
+    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
+    let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
+    coord.attempt(&claim, 10, |_| TransportOutcome::Terminal { code: "stop" }).unwrap();
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute("UPDATE delivery_records SET terminal_kind='bogus'", []).unwrap();
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        coord.inspect("op1", &scope)
+    }));
+    assert!(result.is_err(), "unknown terminal_kind must fail loud, not fall back via exhausted");
+    cleanup(&path);
+}
+
+#[test]
+fn durable_migration_useract_and_budget_rows_conservative() {
+    let path = temp_db("m3-migration");
+    {
+        let store = SharedSqlStore::open(&path);
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO delivery_records (operation_id, scope_kind, namespace, generation, command, payload, created_at_ms, sequence, attempt_count, next_attempt_at_ms, completed, user_actionable_code) VALUES ('op-useract', 'namespace', 'tenant-a', 1, 'save', '{}', 1, 901, 1, 0, 0, 'need-input')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO delivery_records (operation_id, scope_kind, namespace, generation, command, payload, created_at_ms, sequence, attempt_count, next_attempt_at_ms, completed, terminal_code, terminal_exhausted) VALUES ('op-budget', 'namespace', 'tenant-a', 1, 'save', '{}', 1, 902, 2, 0, 0, 'attempt_budget_exhausted', 1)",
+            [],
+        ).unwrap();
+        conn.execute_batch("PRAGMA user_version=2").unwrap();
+    }
+    // Reopen runs the v3 backfill: attempted user-actionable and
+    // budget-terminal rows must migrate to Uncertain, never NotStarted.
+    let store = SharedSqlStore::open(&path);
+    let scope = RecordScope::namespace("tenant-a", 1);
+    let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    let ua = coord.inspect("op-useract", &scope).unwrap().unwrap();
+    assert_eq!(ua.certainty, app_model::delivery::ExternalCertainty::Uncertain, "user-actionable attempted row migrates to Uncertain");
+    let budget = coord.inspect("op-budget", &scope).unwrap().unwrap();
+    assert_eq!(budget.certainty, app_model::delivery::ExternalCertainty::Uncertain, "budget-terminal attempted row migrates to Uncertain");
+    assert_eq!(budget.terminal.unwrap().kind, app_model::delivery::TerminalKind::BudgetExhausted);
     cleanup(&path);
 }

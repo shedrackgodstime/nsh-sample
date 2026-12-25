@@ -1,9 +1,13 @@
 # app-model
 
-Reusable Rust application-state infrastructure: five boundaries —
+Reusable Rust application-state infrastructure: six boundaries —
 four independently tested, provisionally frozen modules (`query`,
 `command`, `readiness`, `delivery`) joined by the `composition`
-spine defined in `docs/composition-contract.md` (repo root).
+spine (`docs/composition-contract.md`), plus the core-tier
+`lifecycle` coordinator (`docs/client-lifecycle-contract.md`:
+work registration/deduplication, eligibility, attempt fencing
+with immutable outcomes, supervision, recovery classification —
+coordinating declared obligations without replacing M1–M6).
 
 The crate is intentionally storage-, transport-, and presentation-
 agnostic. Host applications supply the source/store, change keys,
@@ -19,6 +23,7 @@ that keep those pieces consistent.
 | `readiness` | Current scope token/generation, aggregate phase, data availability (`Unknown` / `KnownEmpty` / `KnownPresent`) | Bootstrap events: local baseline loaded, reconcile succeeded/failed |
 | `delivery` | Post-commit claim/fencing, acknowledgement closure, retry eligibility, exhaustion, scope disposition | Durable atomic store, transport outcome classification, scheduler, receiver dedupe |
 | `composition` | Durable scope head, sealed command path (atomic guard + request-bound receipts + canonical record), scope-stamped publication, guarded claim/initiation, bootstrap sequence, switch invalidation | `CompositionStore` over the same transaction domain as `DeliveryStore` (declared §5.3 mechanism), snapshot-consistent baseline read, availability mapper, transport + scheduler |
+| `lifecycle` | Declared-obligation coordination: source-event-deduplicated registration, dependency eligibility, attempt claiming/fencing with immutable outcomes, supervision + completion evidence, scope closure/transfer, recovery classification | `LifecycleStore` port (host persistence), work handlers, host scheduler wakeups; delegated modules keep their own execution lifecycles |
 
 Query is the read-side counterpart to Command on the write side.
 Readiness describes available data; it never gates work by phase.
