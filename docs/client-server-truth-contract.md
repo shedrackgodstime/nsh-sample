@@ -1,6 +1,13 @@
 # Client ↔ Server Truth Contract
 
-**Status: design freeze candidate. Not implemented yet.**
+**Status: design freeze candidate (rev. 3). Reference
+implementation in `crates/app-model/src/server_truth/` (in-process
+receiver + client projection applicator + delivery bridge), with
+invariant specification in `docs/module6-invariant-specification.md`
+(stable per `docs/module6-spec-audit-12.md`). The §10 freeze rule
+(both sides pass the §8 conformance suite against the same
+fixtures) remains the condition for full bilateral freeze:
+external server implementations have not yet run the suite.**
 
 **Rev. 3 (sync-engine research amendments):** §6 revision is
 commit-ordered; §10 gains checkpoint atomicity, the
