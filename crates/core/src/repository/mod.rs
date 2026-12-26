@@ -9,8 +9,8 @@
 //! queries can never expose a torn intermediate state.
 
 use crate::error::RepoResult;
-use crate::queries::ChangeBus;
 use crate::{DiagnosticCategory, DiagnosticFeed, DiagnosticOutcome};
+use app_model::query::ChangeBus;
 use sample_domain::{Bookmark, Lesson, Profile, Session};
 use sample_storage::{CoreStore, Store, StoreResult};
 use std::time::{Duration, Instant};
@@ -118,7 +118,7 @@ impl<S: Store> Repository<S> {
             Ok(result) => result,
             Err(p) => Err(sample_storage::StoreError(format!(
                 "transact panicked: {}",
-                crate::queries::query::panic_message(&p)
+                crate::panic_message(&p)
             ))),
         };
         self.finish_write("transact", keys, started, result)

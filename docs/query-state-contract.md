@@ -1,11 +1,11 @@
-# QueryState v2 Contract (draft, from v0 fetch-timing decision)
+# Query-State Contract (draft)
 
 Status: draft design artifact (no code). Date: 2026-03-27.
-Depends on: `docs/fetch-timing-priority-contract-v0.md`, `docs/query-ux-research-brief.md`.
+Depends on: `docs/fetch-timing-priority-contract.md`, `docs/query-ux-research-brief.md`.
 
 ## Goal
 
-Replace mechanic/error-shaped query state with a user-safe, offline-first state model that can express: warm cached content, silent refresh, calm offline, cold miss, and connectivity-gated actions — without raw errors or default retry buttons.
+A user-safe, offline-first query state model that expresses: warm cached content, silent refresh, calm offline, cold miss, and connectivity-gated actions — without raw errors or default retry buttons.
 
 ## Render invariants (MUST)
 
@@ -47,20 +47,6 @@ QuerySnapshot<T> {
 
 Diagnostics (raw error, transport code, panic, stack) live in logs/diagnostic events, never in `QuerySnapshot`.
 
-## Mapping from current QueryState
-
-| Current | v2 |
-|---|---|
-| `Unresolved` | `availability=None, freshness=Unknown, activity=Idle, problem=None` |
-| `Loading` (no data) | `availability=None, activity=LoadingInitial` |
-| `Ready + !refreshing` | `availability=Full/Partial, freshness=Fresh|Stale, activity=Idle` |
-| `Ready + refreshing` | same availability/data, `activity=Refreshing` |
-| `Ready/Empty + refresh error (suppressed)` | keep data/availability, `problem=RefreshDeferred, recovery=AutoWhenOnline|PullToRefresh` |
-| `Empty` authoritative | `availability=Empty, activity=Idle, problem=None` |
-| `Error + no data` | `availability=None, problem=LoadDeferred|OfflineNoLocalData|ContentUnavailable (typed), recovery=AutoWhenOnline|PullToRefresh` (no raw string) |
-| `can_retry=true` | no direct field; map to policy (`PullToRefresh`/`UserActionSafe`) only when safe and useful |
-| `error: String` | removed from snapshot; diagnostic event only |
-
 ## Surface state matrix (normative)
 
 | Case | Local data | Network | Activity | Problem | UI |
@@ -82,7 +68,7 @@ C2. Refresh failure does not clear/wipe existing usable data.
 C3. No raw error string/panic/code appears in snapshot `message_key`/problem.
 C4. Cold miss offline shows calm OfflineNoLocalData (no scary error, no retry loop).
 C5. Cold miss online shows skeleton/layout, not blank.
-C6. Navigate-to-B last-queued (contract v0): B promoted to W1, local/skeleton immediate, no W5 starvation, no duplicate.
+C6. Navigate-to-B last-queued: B promoted to W1, local/skeleton immediate, no W5 starvation, no duplicate.
 C7. W0 seed after bootstrap => core surfaces open without network.
 C8. Constrained host policy profile: W4/W5 suppressed; W1/W2 still work.
 C9. Connectivity prompt only for ActionNeedsConnectivity-gated actions.

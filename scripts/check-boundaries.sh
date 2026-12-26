@@ -60,7 +60,7 @@ count_check() {
 grep -q '"u1"' crates/core/src/services.rs 2>/dev/null && candidate "hardcoded-identity:crates/core/src/services.rs"
 while IFS= read -r f; do [ -n "$f" ] && candidate "root-import:$f"; done <<< "$(grep -rnE "use sample_core::[A-Za-z]" ext/nsh-sample-native/src 2>/dev/null | grep -v "sample_core::app" | cut -d: -f1 | sort -u)"
 grep -qE "\.data (!=|==) null \?" App.tsx 2>/dev/null && candidate "shell-data-gate:App.tsx"
-if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots.rs 2>/dev/null && ! sed -n '/pub struct DiagnosticsSnapshot/,/^}/p' ext/nsh-sample-native/src/snapshots.rs | grep -q "pub status"; then
+if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots.rs 2>/dev/null && ! sed -n '/pub struct DiagnosticsSnapshot/,/^}/p' ext/nsh-sample-native/src/snapshots.rs | grep -q "pub availability"; then
   candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots.rs"
 fi
 grep -q "if !cfg!(debug_assertions)" crates/core/src/diagnostics/mod.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/diagnostics/mod.rs"
@@ -69,7 +69,7 @@ if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -q "on_
 fi
 grep -qi "offline" crates/core/tests/application.rs 2>/dev/null || candidate "facade-offline-proof:crates/core/tests/application.rs"
 grep -qi "timeout" crates/core/src/app/application.rs 2>/dev/null || candidate "no-timeout:crates/core/src/app/application.rs"
-if grep -q 'status() === "empty"' src/ui/data-slot.tsx 2>/dev/null && ! grep -A8 'status() === "empty"' src/ui/data-slot.tsx | grep -q "refreshing"; then
+if grep -q 'availability === "empty"' src/ui/data-slot.tsx 2>/dev/null && ! grep -A16 'availability === "empty"' src/ui/data-slot.tsx | grep -q "refreshing"; then
   candidate "empty-refreshing-invisible:src/ui/data-slot.tsx"
 fi
 for phrase in "(error present)" "Diagnostics feed initializing." "recent event(s) retained." "Diagnostics feed is initializing." "No events recorded for this view yet."; do
@@ -102,10 +102,12 @@ if grep -rn "sample_domain::\|sample_storage::" ext/nsh-sample-native/src; then
   violation "ext reaches below the application crate"
 fi
 
-# 3. src pages/services must not branch on snapshot status —
-#    DataSlot (ui/) owns all state policy.
-if grep -rn "status ===\|status !==" src/pages src/services App.tsx; then
-  violation "screens/services branch on snapshot status (belongs in ui/data-slot)"
+# 3. src pages/shell must not branch on snapshot state —
+#    DataSlot (ui/) owns all state policy. (services/ is the
+#    mechanical mirror layer: it may derive display booleans from
+#    core fields, but decides no policy.)
+if grep -rnE "(status|availability|activity|problem|recovery) (===|!==)" src/pages App.tsx; then
+  violation "pages/shell branch on snapshot state (belongs in ui/data-slot)"
 fi
 
 # 4. No polling or networking in the UI layer.
@@ -217,10 +219,10 @@ if grep -rnE "pub (kind|category|outcome): String|changed_keys: Vec<String>" ext
   violation "snapshot vocabularies must be PropEnum unions, not String"
 fi
 
-# 13b. The status union has one declaration (generated StatusValue);
-#      hand-written status unions in TS are drift by construction.
-if grep -rnE 'SectionStatus = "' src; then
-  violation "status union re-declared in TS (alias the generated StatusValue)"
+# 13b. The snapshot vocabularies have one declaration (generated
+#      PropEnum unions); hand-written unions in TS are drift.
+if grep -rnE '(AvailabilityValue|FreshnessValue|ActivityValue|ProblemValue|RecoveryValue|OriginValue|StatusValue|SectionStatus) = "' src; then
+  violation "snapshot vocabulary re-declared in TS (alias the generated unions)"
 fi
 
 # 14. platform/ enumerates no NSH variants: facts cross by name
@@ -281,16 +283,6 @@ fi
 #     (style-variant values like "primary" are not copy).
 if grep -rnE '\? "[A-Z(]' src/pages/Diagnostics.tsx App.tsx; then
   violation "UI invents ternary copy (messages are core-owned)"
-fi
-
-# 22. Command boundary: only executor owns transaction/outcome normalization.
-# Raw outbox/receipt writes are storage/repo internals; command handlers must not write them.
-if grep -rnE 'put_outbox_record\(|put_applied_operation\(' crates/core/src/commands   | grep -vE 'executor.rs:|outbox.rs:|tests.rs:'; then
-  violation "command module writes outbox/receipt outside executor (executor owns command commit boundary)"
-fi
-# Command outcomes are normalized by executor (contract defines type; tests assert).
-if grep -rnE 'CommandOutcome::(Committed|Rejected|Failed)' crates/core/src/commands   | grep -vE 'executor.rs:|tests.rs:|contract.rs:'; then
-  violation "command outcome constructed outside executor/contract (executor owns normalization)"
 fi
 
 if [ "$fail" -ne 0 ]; then

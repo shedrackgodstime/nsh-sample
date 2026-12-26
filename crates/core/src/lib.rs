@@ -1,40 +1,48 @@
-//! Pure Rust app core. App-specific part: the repository (sole store
-//! reader/writer, publishes after commit) and three registered
-//! queries. Generic part: the `queries` modules (change bus, query
-//! snapshots, manager) — app-agnostic, no store/UI knowledge.
-//! Writes live in `services` (user intent) and `runtime` (background).
+//! Sample application: the worked example of building an app on
+//! `app-model` (the reusable application-state crate).
 //!
-//! Adding a section is one registration line in `AppCore::new` plus
-//! its repository methods — no new reload/observe plumbing.
+//! What this crate still owns — the app-specific parts a host
+//! supplies to `app-model`:
+//! - `repository`: the sole store reader/writer; commits to the
+//!   store, THEN publishes changed `DataKey`s on the change bus.
+//! - the query definitions below (`SessionQuery`, `ProfileQuery`,
+//!   `LessonsQuery`, `BookmarksQuery`, `LessonQuery`): `execute`
+//!   reads through the repository, `dependencies` name the keys
+//!   that invalidate them. Data queries gate on an existing
+//!   session, exactly like the writes in `services`.
+//! - `services` (user intent) and `runtime` (background refresh):
+//!   validate/decide here, write via the repository; the
+//!   `app-model` query manager republishes dependents.
+//! - `ports`: host capability types/traits (connectivity, push)
+//!   implemented by the host adapter.
+//! - `diagnostics`: the bounded, redacted event feed.
+//! - `app`: the public facade hosts depend on (`compose_with`).
 //!
-//! Reuse note: the `queries` modules are the reusable solution and
-//! assume the host project already has its storage + repository.
-//! This crate's `Repository`/`Store` pair is only this app's
-//! fixture implementation of that contract; a project with its own
-//! pair (e.g. a gateway + runtime publishing committed keys) keeps
-//! both and adopts `queries` via `QueryManager::new_with_source` —
-//! see `queries` module docs and `tests/foreign.rs`.
+//! Everything generic — observable queries, the change bus, the
+//! query manager, snapshot lifecycles — is `app-model`'s. Adding a
+//! section here is one `observe()` registration in `AppCore::new`
+//! plus its repository methods and query definition; no new
+//! reload/observe plumbing.
 
 pub mod app;
-pub mod commands;
-pub mod contracts;
 pub mod diagnostics;
 pub mod error;
 pub mod ports;
-pub mod queries;
 pub mod repository;
 mod runtime;
 mod services;
 
+pub use app_model::query::{
+    Activity, Availability, ChangeBus, ChangeSet, DataOrigin, Freshness, ObservableQuery, Problem,
+    Query, QueryManager, QueryState, Recovery,
+};
+pub use app_model::query::{LocalSubscription, Subscription as QuerySubscription};
 pub use diagnostics::{
     DIAGNOSTIC_EVENT_LIMIT, DiagnosticCategory, DiagnosticEvent, DiagnosticFeed, DiagnosticOutcome,
 };
 pub use error::{AppError, AppResult, RepoError};
 pub use ports::{Connectivity, PushNotification, PushRegistrar};
 pub use repository::{DataKey, Repository};
-
-pub use queries::query::{ObservableQuery, Subscription as QuerySubscription};
-pub use queries::{ChangeBus, ChangeSet, Query, QueryManager, QueryState, Status};
 
 use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};
 use sample_storage::Store;
@@ -65,6 +73,26 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Human-readable payload of a caught panic, for error reporting.
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Publish one value on a standalone observable (host-reported
+/// facts not owned by the query manager).
+pub(crate) fn publish_value<T: Clone + PartialEq + Send + Sync + 'static>(
+    query: &ObservableQuery<T>,
+    value: T,
+) {
+    query.publish(Ok(Some(value)), None);
+}
+
 /// Application core. Construct with any `Store` impl; the store and
 /// repository are never exposed — only operations and query handles.
 pub struct AppCore<S: Store> {
@@ -93,10 +121,7 @@ impl<S: Store> AppCore<S> {
         let obs = QueryManager::new(repo.clone(), bus);
 
         let push = ObservableQuery::new();
-        push.compute_next(Ok(Some(PushState::default())), None);
-        if let Some(notification) = push.activate_pending() {
-            push.dispatch(notification);
-        }
+        publish_value(&push, PushState::default());
         let session = obs.observe(SessionQuery);
         let profile = obs.observe(ProfileQuery);
         let lessons = obs.observe(LessonsQuery);
@@ -122,7 +147,7 @@ impl<S: Store> AppCore<S> {
 
     // --- Host capability ports (implemented in ext, owned here) ---
 
-    /// The connectivity query: `Unresolved` until the host first
+    /// The connectivity query: no data until the host first
     /// reports a fact via `set_connectivity`.
     pub fn connectivity(&self) -> ObservableQuery<Connectivity> {
         self.connectivity.clone()
@@ -134,10 +159,7 @@ impl<S: Store> AppCore<S> {
     /// transition — retries refreshes deferred while offline.
     pub fn set_connectivity(&self, next: Connectivity) {
         let was_offline = self.known_offline();
-        self.connectivity.compute_next(Ok(Some(next.clone())), None);
-        if let Some(notification) = self.connectivity.activate_pending() {
-            self.connectivity.dispatch(notification);
-        }
+        publish_value(&self.connectivity, next.clone());
         if was_offline && next.online {
             let (lessons, profile) = {
                 let mut state = lock(&self.conn);
@@ -177,7 +199,7 @@ impl<S: Store> AppCore<S> {
     }
 
     /// The push-state query: every push fact the host has ever
-    /// reported, as one observable snapshot (seeded Ready-empty).
+    /// reported, as one observable snapshot (seeded with data).
     pub fn observe_push(&self) -> ObservableQuery<PushState> {
         self.push.clone()
     }
@@ -185,10 +207,7 @@ impl<S: Store> AppCore<S> {
     fn publish_push(&self, update: impl FnOnce(&mut PushState)) {
         let mut next = self.push.snapshot().data.unwrap_or_default();
         update(&mut next);
-        self.push.compute_next(Ok(Some(next)), None);
-        if let Some(notification) = self.push.activate_pending() {
-            self.push.dispatch(notification);
-        }
+        publish_value(&self.push, next);
     }
 
     /// Inbound port: the host adapter delivers the push token.
@@ -262,12 +281,6 @@ impl<S: Store> AppCore<S> {
             .snapshot()
             .data
             .and_then(|state| state.last_notification)
-    }
-
-    /// Reload the session query now (the retry intent behind the
-    /// session section's Retry affordance).
-    pub fn reload_session(&self) {
-        self.obs.load(&self.session);
     }
 
     /// Store-first initial load of every section.

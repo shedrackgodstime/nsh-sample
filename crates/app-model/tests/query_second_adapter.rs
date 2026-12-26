@@ -2,7 +2,9 @@
 //! `ChangeSource` hub (not `ChangeBus`), proving the manager works
 //! with a host's own commit notifications. No sample types are used.
 
-use app_model::query::{ChangeSet, ChangeSource, ObservableQuery, Query, QueryManager, Status};
+use app_model::query::{
+    Availability, ChangeSet, ChangeSource, ObservableQuery, Query, QueryManager,
+};
 use std::sync::{Arc, Mutex};
 
 type Listener = Arc<dyn Fn(&ChangeSet<String>) + Send + Sync>;
@@ -138,16 +140,16 @@ fn custom_source_and_hub_drive_observed_queries() {
     let last: ObservableQuery<String> = manager.observe(LastQuery);
     manager.load_initial();
 
-    assert_eq!(count.snapshot().status, Status::Empty);
-    assert_eq!(last.snapshot().status, Status::Empty);
-    assert_eq!(last.snapshot().message.as_deref(), Some("no rows yet"));
+    assert_eq!(count.snapshot().availability, Availability::Empty);
+    assert_eq!(last.snapshot().availability, Availability::Empty);
+    assert_eq!(last.snapshot().message_key.as_deref(), Some("no rows yet"));
 
     source.push_and_emit("first");
     assert_eq!(count.snapshot().data, Some(1));
     assert_eq!(last.snapshot().data.as_deref(), Some("first"));
 
     source.push_and_emit("second");
-    assert_eq!(count.snapshot().status, Status::Ready);
+    assert_eq!(count.snapshot().availability, Availability::Full);
     assert_eq!(count.snapshot().data, Some(2));
     assert_eq!(last.snapshot().data.as_deref(), Some("second"));
 }

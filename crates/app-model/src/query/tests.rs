@@ -132,7 +132,7 @@ fn subscribe_replays_current_snapshot_immediately() {
 #[test]
 fn identical_reload_publishes_nothing() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -174,7 +174,7 @@ fn dependency_routing_only_reloads_matching_queries() {
 #[test]
 fn failed_reload_preserves_ready_data_and_status() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -184,7 +184,7 @@ fn failed_reload_preserves_ready_data_and_status() {
     bus.publish(vec![Key::A]);
     let state = q.snapshot();
     assert!(matches!(state.availability, Availability::Full));
-    assert_eq!(state.data.as_deref(), Some("v1"));
+    assert_eq!(state.data.as_deref(), Some("val1"));
     assert!(matches!(state.freshness, Freshness::Stale));
     assert!(matches!(state.problem, Problem::RefreshDeferred));
     assert!(matches!(state.recovery, Recovery::AutoWhenOnline)); // auto, no manual retry
@@ -193,7 +193,7 @@ fn failed_reload_preserves_ready_data_and_status() {
 #[test]
 fn begin_refresh_preserves_ready_and_empty() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let ready = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -208,7 +208,7 @@ fn begin_refresh_preserves_ready_and_empty() {
     let s = ready.snapshot();
     assert!(matches!(s.availability, Availability::Full));
     assert!(matches!(s.activity, Activity::Refreshing));
-    assert_eq!(s.data.as_deref(), Some("v1"));
+    assert_eq!(s.data.as_deref(), Some("val1"));
 
     let _t = empty.begin_refresh();
     let s = empty.snapshot();
@@ -220,7 +220,7 @@ fn begin_refresh_preserves_ready_and_empty() {
 #[test]
 fn superseded_refresh_failure_is_dropped() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -257,7 +257,7 @@ fn deferred_refresh_without_data_is_calm_and_typed() {
 #[test]
 fn panicking_loader_becomes_error_state_not_writer_panic() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let good = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -271,16 +271,16 @@ fn panicking_loader_becomes_error_state_not_writer_panic() {
     assert!(matches!(state.recovery, Recovery::AutoWhenOnline));
 
     // Publishing (the writer path) must not panic either.
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
-    assert_eq!(good.snapshot().data.as_deref(), Some("v2"));
+    assert_eq!(good.snapshot().data.as_deref(), Some("val2"));
     assert!(matches!(bad.snapshot().availability, Availability::None));
 }
 
 #[test]
 fn panicking_listener_is_isolated() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -294,20 +294,20 @@ fn panicking_listener_is_isolated() {
         }
     });
     manager.load_initial();
-    assert_eq!(*seen.lock().unwrap(), vec!["v1".to_string()]);
+    assert_eq!(*seen.lock().unwrap(), vec!["val1".to_string()]);
 }
 
 #[test]
 fn execute_one_off_does_not_subscribe_or_publish() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let result = manager
         .execute(ValueQuery {
             key_name: "k",
             dep: Key::A,
         })
         .unwrap();
-    assert_eq!(result.as_deref(), Some("v1"));
+    assert_eq!(result.as_deref(), Some("val1"));
 }
 
 #[test]
@@ -411,24 +411,24 @@ impl Query<Source, Key> for PanicEmptyMessageQuery {
 #[test]
 fn panicking_message_hooks_do_not_break_publish_or_lose_data() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let ready = manager.observe(PanicReadyMessageQuery);
     let empty = manager.observe(PanicEmptyMessageQuery);
     manager.load_initial();
     assert!(matches!(ready.snapshot().availability, Availability::Full));
-    assert_eq!(ready.snapshot().data.as_deref(), Some("v1"));
+    assert_eq!(ready.snapshot().data.as_deref(), Some("val1"));
     // message_key may be None or preserved
     assert!(matches!(empty.snapshot().availability, Availability::Empty));
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
-    assert_eq!(ready.snapshot().data.as_deref(), Some("v2"));
+    assert_eq!(ready.snapshot().data.as_deref(), Some("val2"));
 }
 
 #[test]
 fn subscribe_during_dispatch_replays_current_then_follows() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -446,7 +446,7 @@ fn subscribe_during_dispatch_replays_current_then_follows() {
     let _first_sub = q.subscribe(move |s| {
         let Some(data) = &s.data else { return };
         first_seen_clone.lock().unwrap().push(data.clone());
-        if data == "v2" {
+        if data == "val2" {
             let mut slot = second_slot_clone.lock().unwrap();
             if slot.is_none() {
                 let sink = second_seen_clone.clone();
@@ -459,19 +459,19 @@ fn subscribe_during_dispatch_replays_current_then_follows() {
         }
     });
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
-    assert_eq!(*second_seen.lock().unwrap(), vec!["v2".to_string()]);
+    assert_eq!(*second_seen.lock().unwrap(), vec!["val2".to_string()]);
 
-    source.set("k", "v3");
+    source.set("k", "val3");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *second_seen.lock().unwrap(),
-        vec!["v2".to_string(), "v3".to_string()]
+        vec!["val2".to_string(), "val3".to_string()]
     );
     assert_eq!(
         *first_seen.lock().unwrap(),
-        vec!["v1".to_string(), "v2".to_string(), "v3".to_string()]
+        vec!["val1".to_string(), "val2".to_string(), "val3".to_string()]
     );
 }
 
@@ -575,7 +575,7 @@ fn local_subscription_replays_updates_and_unsubscribes() {
     use std::rc::Rc;
 
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -587,17 +587,17 @@ fn local_subscription_replays_updates_and_unsubscribes() {
     let sub = q.subscribe_local(move |s| {
         sink.borrow_mut().push(s.data.clone());
     });
-    assert_eq!(*seen.borrow(), vec![Some("v1".to_string())]);
+    assert_eq!(*seen.borrow(), vec![Some("val1".to_string())]);
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *seen.borrow(),
-        vec![Some("v1".to_string()), Some("v2".to_string())]
+        vec![Some("val1".to_string()), Some("val2".to_string())]
     );
 
     drop(sub);
-    source.set("k", "v3");
+    source.set("k", "val3");
     bus.publish(vec![Key::A]);
     assert_eq!(seen.borrow().len(), 2, "dropped local subscription is gone");
 }
@@ -605,7 +605,7 @@ fn local_subscription_replays_updates_and_unsubscribes() {
 #[test]
 fn local_listener_panic_is_isolated() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -620,18 +620,18 @@ fn local_listener_panic_is_isolated() {
             sink.lock().unwrap().push(d.clone());
         }
     });
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *seen.lock().unwrap(),
-        vec!["v1".to_string(), "v2".to_string()]
+        vec!["val1".to_string(), "val2".to_string()]
     );
 }
 
 #[test]
 fn local_subscribe_during_shared_dispatch_delivers_once() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -644,7 +644,7 @@ fn local_subscribe_during_shared_dispatch_delivers_once() {
     let shared_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fired_clone = shared_fired.clone();
     let _shared = q.subscribe(move |s| {
-        if s.data.as_deref() == Some("v2")
+        if s.data.as_deref() == Some("val2")
             && !fired_clone.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             let sink = local_seen_clone.clone();
@@ -660,19 +660,19 @@ fn local_subscribe_during_shared_dispatch_delivers_once() {
         }
     });
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *local_seen.lock().unwrap(),
-        vec!["v2".to_string()],
+        vec!["val2".to_string()],
         "replay during dispatch must not be followed by duplicate delivery of same sequence"
     );
 
-    source.set("k", "v3");
+    source.set("k", "val3");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *local_seen.lock().unwrap(),
-        vec!["v2".to_string(), "v3".to_string()]
+        vec!["val2".to_string(), "val3".to_string()]
     );
 
     LOCAL_TEST_HANDLE.with(|slot| {
@@ -686,7 +686,7 @@ fn local_unsubscribe_during_local_dispatch_affects_future_rounds_only() {
     use std::rc::Rc;
 
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -703,7 +703,7 @@ fn local_unsubscribe_during_local_dispatch_affects_future_rounds_only() {
     let _sub_a = q.subscribe_local(move |s| {
         if let Some(d) = &s.data {
             seen_a_clone.borrow_mut().push(d.clone());
-            if d == "v2" {
+            if d == "val2" {
                 // Drop B mid-dispatch: B was captured for this round.
                 let _ = slot_b_clone.borrow_mut().take();
             }
@@ -716,24 +716,24 @@ fn local_unsubscribe_during_local_dispatch_affects_future_rounds_only() {
         }
     }));
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *seen_b.borrow(),
-        vec!["v1".to_string(), "v2".to_string()],
+        vec!["val1".to_string(), "val2".to_string()],
         "in-flight captured round still delivers to B"
     );
 
-    source.set("k", "v3");
+    source.set("k", "val3");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *seen_b.borrow(),
-        vec!["v1".to_string(), "v2".to_string()],
+        vec!["val1".to_string(), "val2".to_string()],
         "no future rounds after drop"
     );
     assert_eq!(
         *seen_a.borrow(),
-        vec!["v1".to_string(), "v2".to_string(), "v3".to_string()]
+        vec!["val1".to_string(), "val2".to_string(), "val3".to_string()]
     );
 }
 
@@ -742,7 +742,7 @@ fn local_subscription_is_thread_affine() {
     use std::sync::mpsc;
 
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -764,28 +764,28 @@ fn local_subscription_is_thread_affine() {
     });
 
     ready_rx.recv().unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+    assert_eq!(*seen.lock().unwrap(), vec![Some("val1".to_string())]);
 
     // Publishing from this (different) thread does not reach the
     // other thread's local listeners.
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
-    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+    assert_eq!(*seen.lock().unwrap(), vec![Some("val1".to_string())]);
 
     release_tx.send(()).unwrap();
     thread.join().unwrap();
 
     // After the owning thread dropped its subscription and exited,
     // further publishes are harmless and still do not reach it.
-    source.set("k", "v3");
+    source.set("k", "val3");
     bus.publish(vec![Key::A]);
-    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+    assert_eq!(*seen.lock().unwrap(), vec![Some("val1".to_string())]);
 }
 
 #[test]
 fn thread_exit_with_live_local_subscription_does_not_break_later_publish() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -805,11 +805,11 @@ fn thread_exit_with_live_local_subscription_does_not_break_later_publish() {
         drop(sub);
     });
     handle.join().unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec![Some("v1".to_string())]);
+    assert_eq!(*seen.lock().unwrap(), vec![Some("val1".to_string())]);
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
-    assert_eq!(q.snapshot().data.as_deref(), Some("v2"));
+    assert_eq!(q.snapshot().data.as_deref(), Some("val2"));
 }
 
 #[cfg(feature = "tokio-watch")]
@@ -830,7 +830,7 @@ fn tokio_watch_mirror_tracks_swaps_before_dispatch() {
     }
 
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -841,23 +841,23 @@ fn tokio_watch_mirror_tracks_swaps_before_dispatch() {
     manager.load_initial();
 
     let mut rx = q.watch_receiver();
-    assert_eq!(rx.borrow().data.as_deref(), Some("v1"));
+    assert_eq!(rx.borrow().data.as_deref(), Some("val1"));
 
     let mut changed = Box::pin(rx.changed());
     assert!(matches!(poll_once(&mut changed), Poll::Pending));
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
     assert!(matches!(poll_once(&mut changed), Poll::Ready(Ok(()))));
     drop(changed);
-    assert_eq!(rx.borrow().data.as_deref(), Some("v2"));
+    assert_eq!(rx.borrow().data.as_deref(), Some("val2"));
     assert!(matches!(rx.borrow().availability, Availability::Full));
 }
 
 #[test]
 fn local_subscription_survives_external_query_handle_drop() {
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -869,11 +869,11 @@ fn local_subscription_survives_external_query_handle_drop() {
     let _sub = q.subscribe_local(move |s| sink.lock().unwrap().push(s.data.clone()));
     drop(q);
 
-    source.set("k", "v2");
+    source.set("k", "val2");
     bus.publish(vec![Key::A]);
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![Some("v1".to_string()), Some("v2".to_string())],
+        vec![Some("val1".to_string()), Some("val2".to_string())],
         "manager-held query clone keeps delivering after external handle drop"
     );
 }
@@ -881,7 +881,7 @@ fn local_subscription_survives_external_query_handle_drop() {
 #[test]
 fn local_subscription_drop_after_manager_drop_is_clean() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -899,7 +899,7 @@ fn local_subscription_drop_after_manager_drop_is_clean() {
     let _token = q.begin_refresh();
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![Some("v1".to_string())],
+        vec![Some("val1".to_string())],
         "no delivery after subscription drop, regardless of manager lifetime"
     );
 }
@@ -922,7 +922,7 @@ fn tokio_watch_rapid_swaps_coalesce_to_latest_for_receiver() {
     }
 
     let (source, bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -933,14 +933,14 @@ fn tokio_watch_rapid_swaps_coalesce_to_latest_for_receiver() {
     let mut changed = Box::pin(rx.changed());
     assert!(matches!(poll_once(&mut changed), Poll::Pending));
 
-    for value in ["v2", "v3", "v4"] {
+    for value in ["val2", "val3", "val4"] {
         source.set("k", value);
         bus.publish(vec![Key::A]);
     }
     // One wakeup for the burst; borrow() observes the latest swap.
     assert!(matches!(poll_once(&mut changed), Poll::Ready(Ok(()))));
     drop(changed);
-    assert_eq!(rx.borrow().data.as_deref(), Some("v4"));
+    assert_eq!(rx.borrow().data.as_deref(), Some("val4"));
     let mut changed_again = Box::pin(rx.changed());
     assert!(matches!(poll_once(&mut changed_again), Poll::Pending));
 }
@@ -951,14 +951,14 @@ fn tokio_watch_rapid_swaps_coalesce_to_latest_for_receiver() {
 #[test]
 fn finisher_sample_equal_state_activation_records_token_with_unchanged_seq() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
     });
     manager.load_initial();
     let first = q.finisher_sample();
-    assert_eq!(first.state.data.as_deref(), Some("v1"));
+    assert_eq!(first.state.data.as_deref(), Some("val1"));
     assert_eq!(first.seq, 1);
     assert_eq!(first.current_token, 1);
     assert_eq!(
@@ -975,7 +975,7 @@ fn finisher_sample_equal_state_activation_records_token_with_unchanged_seq() {
     // the reload's compute token and the unchanged seq.
     manager.load(&q);
     let second = q.finisher_sample();
-    assert_eq!(second.state.data.as_deref(), Some("v1"));
+    assert_eq!(second.state.data.as_deref(), Some("val1"));
     assert_eq!(second.seq, 1);
     assert_eq!(second.current_token, 2);
     assert_eq!(
@@ -991,19 +991,19 @@ fn finisher_sample_equal_state_activation_records_token_with_unchanged_seq() {
 #[test]
 fn finisher_sample_scope_suppressed_activation_records_nothing() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
     });
     manager.load_initial();
     q.set_scope_generation(5);
-    q.compute_next(Ok(Some("v2".to_string())), None);
+    q.compute_next(Ok(Some("val2".to_string())), None);
     // Expected-generation mismatch: pending taken and dropped,
     // nothing recorded, state untouched.
     assert!(q.activate_pending_scoped(0, 0).is_none());
     let sample = q.finisher_sample();
-    assert_eq!(sample.state.data.as_deref(), Some("v1"));
+    assert_eq!(sample.state.data.as_deref(), Some("val1"));
     assert_eq!(sample.scope_generation, 5);
     assert_eq!(sample.current_token, 2);
     assert_eq!(
@@ -1021,7 +1021,7 @@ fn finisher_sample_scope_suppressed_activation_records_nothing() {
 #[test]
 fn scoped_equal_state_new_stamp_activation_records_new_seq_and_stamp() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -1037,7 +1037,7 @@ fn scoped_equal_state_new_stamp_activation_records_new_seq_and_stamp() {
     );
     // Same value, new stamp: not suppressed — seq bumps and the
     // activation records the new stamp.
-    q.compute_next(Ok(Some("v1".to_string())), None);
+    q.compute_next(Ok(Some("val1".to_string())), None);
     assert!(q.activate_pending_scoped(1, 2).is_some());
     let sample = q.finisher_sample();
     assert_eq!(sample.scope_generation, 2);
@@ -1055,7 +1055,7 @@ fn scoped_equal_state_new_stamp_activation_records_new_seq_and_stamp() {
 #[test]
 fn begin_refresh_then_load_records_activation_token() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -1063,10 +1063,10 @@ fn begin_refresh_then_load_records_activation_token() {
     manager.load_initial();
     let refresh_token = q.begin_refresh();
     assert_eq!(refresh_token, 2);
-    source.set("k", "v2");
+    source.set("k", "val2");
     manager.load(&q); // success limb: new compute token
     let sample = q.finisher_sample();
-    assert_eq!(sample.state.data.as_deref(), Some("v2"));
+    assert_eq!(sample.state.data.as_deref(), Some("val2"));
     assert!(matches!(sample.state.activity, Activity::Idle));
     assert!(matches!(sample.state.freshness, Freshness::Fresh));
     assert_eq!(sample.current_token, 3);
@@ -1087,7 +1087,7 @@ fn begin_refresh_then_load_records_activation_token() {
 #[test]
 fn begin_and_fail_refresh_do_not_record_activation() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -1121,13 +1121,13 @@ fn begin_and_fail_refresh_do_not_record_activation() {
 #[test]
 fn activate_pending_token_mismatch_drops_pending_and_records_nothing() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
     });
     manager.load_initial();
-    q.compute_next(Ok(Some("v2".to_string())), None); // pending token 2
+    q.compute_next(Ok(Some("val2".to_string())), None); // pending token 2
     let _refresh_token = q.begin_refresh(); // generation now 3
     assert!(q.activate_pending().is_none());
     let sample = q.finisher_sample();
@@ -1146,7 +1146,7 @@ fn activate_pending_token_mismatch_drops_pending_and_records_nothing() {
 #[test]
 fn reset_to_initial_deferred_clears_activation_record() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -1164,7 +1164,7 @@ fn reset_to_initial_deferred_clears_activation_record() {
 #[test]
 fn current_load_generation_polling_returns_current_token() {
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -1184,7 +1184,7 @@ fn current_load_generation_polling_returns_current_token() {
 fn finisher_sample_with_declared_returns_atomic_stamp_and_sample() {
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     let (source, _bus, manager) = setup();
-    source.set("k", "v1");
+    source.set("k", "val1");
     let q = manager.observe(ValueQuery {
         key_name: "k",
         dep: Key::A,
@@ -1195,7 +1195,7 @@ fn finisher_sample_with_declared_returns_atomic_stamp_and_sample() {
     let (sample, stamp) =
         q.finisher_sample_with_declared(&move || source_cell.load(AtomicOrdering::SeqCst));
     assert_eq!(stamp, 42);
-    assert_eq!(sample.state.data.as_deref(), Some("v1"));
+    assert_eq!(sample.state.data.as_deref(), Some("val1"));
     assert_eq!(sample.seq, 1);
     assert_eq!(sample.current_token, q.current_load_generation());
     assert_eq!(

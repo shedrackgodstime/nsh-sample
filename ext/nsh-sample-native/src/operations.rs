@@ -123,11 +123,6 @@ impl NativeApp {
         push_snapshot(&self.app.observe_push().snapshot())
     }
 
-    /// Retries the session load (the session section's Retry intent).
-    pub fn retry_session(&mut self) {
-        self.app.retry_session();
-    }
-
     /// Signs in with a display name (placeholder auth: validates
     /// and stores the session; real auth arrives behind a port).
     pub fn sign_in(&mut self, name: String) -> Result<(), String> {

@@ -3261,7 +3261,7 @@ pub(crate) fn tombstone_and_request(
 }
 
 impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
-    /// R3 (fetch-timing v0): yield one lower-class slot occupant to
+    /// R3 (fetch-timing contract): yield one lower-class slot occupant to
     /// higher-priority admission pressure. General rule: only preempt
     /// Bulk/Background occupants for Critical/Foreground candidates.
     /// Uses existing cancellation+finish paths (no ad-hoc slot counter
@@ -6166,7 +6166,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         });
     }
 
-    /// Navigation-intent promotion (fetch-timing contract v0 R1/R2):
+    /// Navigation-intent promotion (fetch-timing contract R1/R2):
     /// durable waiter raising `identity` effective class to `class`
     /// (max(declared, waiters)), so admission orders it as visible.
     /// Replaces any existing nav promotion for the same identity.

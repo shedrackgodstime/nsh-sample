@@ -1,22 +1,29 @@
 # nsh-sample
 
-A Rust-first sample application hosted by NSH. The Rust crates own the
-application; `ext/nsh-sample-native` adapts its API and host capabilities to
+A Rust-first sample application hosted by NSH — and the worked example
+of building an app on `app-model`, the reusable application-state
+crate in this workspace. The Rust crates own the application;
+`ext/nsh-sample-native` adapts its API and host capabilities to
 NSH, while TSX presents the resulting state.
 
 ```text
 crates/
+├── app-model/        reusable app-state infrastructure (query, command,
+│                     readiness, delivery, composition, lifecycle, …):
+│                     the publishable crate this sample is built on
 ├── domain/           application data types
 ├── storage/          store abstraction and current sample implementation
-└── core/
+└── core/             the sample app: thin host wiring over app-model
     └── src/
         ├── app/
         │   ├── mod.rs         public API exports
         │   ├── application.rs application facade
         │   ├── composition.rs dependency-injected app builder
         │   └── demo.rs        explicit sample bootstrap and fake remote
-        ├── queries/
-        └── repository/
+        ├── repository/        sole store reader/writer (publish after commit)
+        ├── services.rs        user-intent writes
+        ├── runtime.rs         background refreshes
+        └── ports.rs           host capability types/traits
 ext/
 └── nsh-sample-native/
     └── src/
@@ -26,6 +33,12 @@ src/                  TSX presentation and NSH state subscriptions
 App.tsx               the NSH entry
 nsh.json              registers the native adapter
 ```
+
+All generic machinery — observable queries, change bus, query
+manager, snapshot lifecycles (availability/activity/problem/…) —
+lives in `app-model`. Core supplies only what a host supplies:
+the repository/source, change keys, query definitions, writes,
+and capability ports.
 
 `sample-core` owns application behavior and exposes `compose_with(store, remote)`.
 Its explicitly named `compose_demo()` is only the sample bootstrap: it selects
@@ -86,10 +99,10 @@ layer invents its own version:
    cargo tests, `nsh check`, and a headless UI test per new flow
    must pass.
 
-Frozen by design: query lifecycle states (`queries/state.rs`),
-write-via-repository publish-after-commit, capability ports in
-core, and DataSlot's per-section display policy. Changing any of
-these is a breaking change — do it deliberately, with tests.
+Frozen by design: query lifecycle states (`app-model`'s query snapshot
+contract), write-via-repository publish-after-commit, capability
+ports in core, and DataSlot's per-section display policy. Changing
+any of these is a breaking change — do it deliberately, with tests.
 
 ## Debugging
 

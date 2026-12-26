@@ -53,7 +53,11 @@ fn main() {
         })
         .unwrap();
     }
-    report("distinct profile saves (write+publish+notify)", n, t.elapsed());
+    report(
+        "distinct profile saves (write+publish+notify)",
+        n,
+        t.elapsed(),
+    );
 
     let t = Instant::now();
     for _ in 0..n {
@@ -80,7 +84,13 @@ fn main() {
     let t = Instant::now();
     let mut sink = 0usize;
     for _ in 0..n3 {
-        sink += core.observe_lessons().snapshot().data.as_ref().unwrap().len();
+        sink += core
+            .observe_lessons()
+            .snapshot()
+            .data
+            .as_ref()
+            .unwrap()
+            .len();
     }
     report("lesson snapshot reads", n3, t.elapsed());
     println!("(snapshot sink: {sink})");

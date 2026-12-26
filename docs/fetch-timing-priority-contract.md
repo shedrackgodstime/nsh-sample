@@ -1,7 +1,7 @@
-# Fetch Timing & Priority Contract v0 (app-model)
+# Fetch Timing & Priority Contract (app-model)
 
 Status: proposed decision (owner-called). Date: 2026-03-27.
-Purpose: settle "when to fetch" and navigation-priority behavior before QueryState v2 / screen-state matrix work. This resolves the on-demand-fetch gap.
+Purpose: settle "when to fetch" and navigation-priority behavior before the query-state / screen-state matrix work. This resolves the on-demand-fetch gap.
 
 ## Decision (settled)
 
@@ -99,7 +99,7 @@ Must be locally available after successful login/bootstrap for active scope (siz
 
 (Exact per-scope list is a follow-up matrix item; this is the minimum contract.)
 
-## Budget profile defaults (v0, abstract)
+## Budget profile defaults (abstract)
 
 The model defines **profile slots**, not device/network taxonomy. Host maps its environment to a profile.
 

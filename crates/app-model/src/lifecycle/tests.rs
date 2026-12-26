@@ -780,17 +780,17 @@ fn dependency_failure_policies() {
 
 #[test]
 fn version_migration_policies_in_recovery() {
-    // MigrateToCurrent: stored v1, current definition v2 migrates.
+    // MigrateToCurrent: stored version 1, current definition version 2 migrates.
     let store = Arc::new(MemStore::default());
     let c1 = Arc::new(LifecycleCoordinator::new(store.clone()));
     c1.register_definition(definition("task", Durability::DurableObligation));
     register(&c1, "w1", None);
     drop(c1);
     let c2 = Arc::new(LifecycleCoordinator::new(store.clone()));
-    let mut v2 = definition("task", Durability::DurableObligation);
-    v2.version = 2;
-    v2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
-    c2.register_definition(v2);
+    let mut ver2 = definition("task", Durability::DurableObligation);
+    ver2.version = 2;
+    ver2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
+    c2.register_definition(ver2);
     let decisions = c2.recover().unwrap();
     assert_eq!(
         decisions,
@@ -798,17 +798,17 @@ fn version_migration_policies_in_recovery() {
     );
     assert_eq!(c2.work("w1").unwrap().unwrap().definition_version, 2);
 
-    // SupersedeSelf: stored v1 superseded by v2 definition.
+    // SupersedeSelf: stored version 1 superseded by version 2 definition.
     let store2 = Arc::new(MemStore::default());
     let c3 = Arc::new(LifecycleCoordinator::new(store2.clone()));
     c3.register_definition(definition("task", Durability::DurableObligation));
     register(&c3, "w1", None);
     drop(c3);
     let c4 = Arc::new(LifecycleCoordinator::new(store2));
-    let mut v2 = definition("task", Durability::DurableObligation);
-    v2.version = 2;
-    v2.version_mismatch = VersionMismatchPolicy::SupersedeSelf;
-    c4.register_definition(v2);
+    let mut ver2 = definition("task", Durability::DurableObligation);
+    ver2.version = 2;
+    ver2.version_mismatch = VersionMismatchPolicy::SupersedeSelf;
+    c4.register_definition(ver2);
     let decisions = c4.recover().unwrap();
     assert_eq!(
         decisions,
@@ -1430,18 +1430,18 @@ fn migration_copies_current_definition_fields() {
     register(&c1, "w1", None);
     drop(c1);
     let c2 = Arc::new(LifecycleCoordinator::new(store));
-    let mut v2 = definition("task", Durability::DurableObligation);
-    v2.version = 2;
-    v2.dependencies = vec!["prereq".to_string()];
-    v2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
-    c2.register_definition(v2);
+    let mut ver2 = definition("task", Durability::DurableObligation);
+    ver2.version = 2;
+    ver2.dependencies = vec!["prereq".to_string()];
+    ver2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
+    c2.register_definition(ver2);
     let decisions = c2.recover().unwrap();
     let w = c2.work("w1").unwrap().unwrap();
     assert_eq!(w.definition_version, 2);
     assert_eq!(
         w.dependencies,
         vec!["prereq".to_string()],
-        "migration copies v2 dependencies, not v1 leftovers"
+        "migration copies updated dependencies, not stale leftovers"
     );
     assert_eq!(
         decisions,
@@ -1643,12 +1643,12 @@ fn r2_migration_preserves_preexisting_uncertain_wait() {
         )]
     );
     drop(c2);
-    // v2 migration must not blind-resume the pre-existing wait.
+    // version-2 migration must not blind-resume the pre-existing wait.
     let c3 = Arc::new(LifecycleCoordinator::new(store));
-    let mut v2 = def;
-    v2.version = 2;
-    v2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
-    c3.register_definition(v2);
+    let mut ver2 = def;
+    ver2.version = 2;
+    ver2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
+    c3.register_definition(ver2);
     let decisions = c3.recover().unwrap();
     assert_eq!(
         decisions,
@@ -1868,11 +1868,11 @@ fn s5_migration_blocked_decision_matches_preserved_uncertain_state() {
     );
     drop(c1);
     let c2 = Arc::new(LifecycleCoordinator::new(store));
-    let mut v2 = def;
-    v2.version = 2;
-    v2.dependencies = vec!["d1".to_string()];
-    v2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
-    c2.register_definition(v2);
+    let mut ver2 = def;
+    ver2.version = 2;
+    ver2.dependencies = vec!["d1".to_string()];
+    ver2.version_mismatch = VersionMismatchPolicy::MigrateToCurrent;
+    c2.register_definition(ver2);
     let decisions = c2.recover().unwrap();
     assert_eq!(
         decisions,

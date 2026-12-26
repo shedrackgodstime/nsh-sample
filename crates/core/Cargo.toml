@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+app-model = { path = "../app-model" }
 sample-domain = { path = "../domain" }
 sample-storage = { path = "../storage" }
 futures-timer = "3"
@@ -13,4 +14,4 @@ tokio = { version = "1", features = ["sync"], optional = true }
 [features]
 # Tokio watch mirrors of every query state, for async consumers.
 # Off by default: the synchronous callback API needs no runtime.
-tokio-watch = ["dep:tokio"]
+tokio-watch = ["dep:tokio", "app-model/tokio-watch"]

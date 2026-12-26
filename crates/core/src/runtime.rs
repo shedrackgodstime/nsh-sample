@@ -6,18 +6,47 @@
 //! its previous data retained.
 //!
 //! Connectivity port: when the host has reported offline, refreshes
-//! do not call the fetcher at all — the query fails honestly with
-//! "offline: no network route" and the fetcher is deferred until
+//! do not call the fetcher at all — the query is deferred with a
+//! typed offline problem and the fetcher is deferred until
 //! `set_connectivity` reports a route again (see `ports.rs`).
+//! Snapshot problems are typed (`app_model::query::Problem`); raw
+//! fetch/commit messages go to the caller and the diagnostics
+//! feed, never into snapshots.
 
-use crate::{lock, AppCore, AppError, AppResult, BookmarksQuery, DataKey};
+use crate::{AppCore, AppError, AppResult, BookmarksQuery, DataKey, lock, panic_message};
+use app_model::query::{ObservableQuery, Problem, Recovery};
 use sample_domain::{Bookmark, Lesson, Profile};
 use sample_storage::Store;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// The one offline message every refresh path reports.
+/// The one offline message every refresh path reports to its
+/// caller. Snapshots carry the typed problem instead.
 pub(crate) const OFFLINE_MESSAGE: &str = "offline: no network route";
+
+/// Typed deferral for a failed/deferred refresh, by what the
+/// query currently holds: usable data → `RefreshDeferred`;
+/// otherwise `LoadDeferred`. Recovery is automatic (reconnect
+/// retries parked fetchers; a later manual refresh re-issues).
+fn failure_problem<T: Clone + PartialEq + Send + Sync + 'static>(
+    query: &ObservableQuery<T>,
+) -> (Problem, Recovery) {
+    if query.snapshot().has_usable_data() {
+        (Problem::RefreshDeferred, Recovery::AutoWhenOnline)
+    } else {
+        (Problem::LoadDeferred, Recovery::AutoWhenOnline)
+    }
+}
+
+fn offline_problem<T: Clone + PartialEq + Send + Sync + 'static>(
+    query: &ObservableQuery<T>,
+) -> (Problem, Recovery) {
+    if query.snapshot().has_usable_data() {
+        (Problem::RefreshDeferred, Recovery::AutoWhenOnline)
+    } else {
+        (Problem::OfflineNoLocalData, Recovery::AutoWhenOnline)
+    }
+}
 
 impl<S: Store> AppCore<S> {
     pub fn refresh_lessons(
@@ -41,22 +70,18 @@ impl<S: Store> AppCore<S> {
         if self.known_offline() {
             let token = self.lessons.begin_refresh();
             lock(&self.conn).pending_lessons = Some(fetch);
-            self.lessons
-                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
+            let (problem, recovery) = offline_problem(&self.lessons);
+            self.lessons.defer_refresh(token, problem, recovery);
             return Ok(());
         }
-        // Manual token flow (not obs.refresh): fetch/commit speak in
-        // raw lessons; the query publishes joined LessonViews on the
-        // commit's publication. Panic policy identical to manager.
+        // Manual token flow: fetch/commit speak in raw lessons; the
+        // query publishes joined LessonViews on the commit's
+        // publication (which supersedes the token). Panic policy
+        // identical to the query manager's.
         let token = self.lessons.begin_refresh();
-        let fetched = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            fetch()
-        })) {
+        let fetched = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch())) {
             Ok(r) => r,
-            Err(p) => Err(format!(
-                "refresh fetch panicked: {}",
-                crate::queries::query::panic_message(&p)
-            )),
+            Err(p) => Err(format!("refresh fetch panicked: {}", panic_message(&p))),
         };
         let result = match fetched {
             Ok(raw) => match self.repo.replace_lessons(&raw) {
@@ -66,17 +91,19 @@ impl<S: Store> AppCore<S> {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    self.lessons.fail_refresh(token, msg.clone());
+                    let (problem, recovery) = failure_problem(&self.lessons);
+                    self.lessons.defer_refresh(token, problem, recovery);
                     Err(AppError::CommitFailed(msg))
                 }
             },
-            Err(message) => {
-                self.lessons.fail_refresh(token, message);
+            Err(_) => {
+                let (problem, recovery) = failure_problem(&self.lessons);
+                self.lessons.defer_refresh(token, problem, recovery);
                 Ok(())
             }
         };
-        // Ended in error while (now) offline: retry on reconnect.
-        if self.lessons.snapshot().error.is_some() && self.known_offline() {
+        // Ended deferred while (now) offline: retry on reconnect.
+        if self.lessons.snapshot().problem != Problem::None && self.known_offline() {
             lock(&self.conn).pending_lessons = Some(fetch);
         }
         result
@@ -89,18 +116,31 @@ impl<S: Store> AppCore<S> {
         if self.known_offline() {
             let token = self.profile.begin_refresh();
             lock(&self.conn).pending_profile = Some(fetch);
-            self.profile
-                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
+            let (problem, recovery) = offline_problem(&self.profile);
+            self.profile.defer_refresh(token, problem, recovery);
             return Ok(());
         }
-        let fetch2 = fetch.clone();
-        let result = self
-            .obs
-            .refresh(&self.profile, move || fetch2(), |r, v| {
-                r.save_profile(v).map_err(|e| e.to_string())
-            })
-            .map_err(AppError::CommitFailed);
-        if self.profile.snapshot().error.is_some() && self.known_offline() {
+        let token = self.profile.begin_refresh();
+        let fetched = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fetch())) {
+            Ok(r) => r,
+            Err(p) => Err(format!("refresh fetch panicked: {}", panic_message(&p))),
+        };
+        let result = match fetched {
+            Ok(value) => match self.repo.save_profile(&value) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let (problem, recovery) = failure_problem(&self.profile);
+                    self.profile.defer_refresh(token, problem, recovery);
+                    Err(AppError::CommitFailed(e.to_string()))
+                }
+            },
+            Err(_) => {
+                let (problem, recovery) = failure_problem(&self.profile);
+                self.profile.defer_refresh(token, problem, recovery);
+                Ok(())
+            }
+        };
+        if self.profile.snapshot().problem != Problem::None && self.known_offline() {
             lock(&self.conn).pending_profile = Some(fetch);
         }
         result
@@ -110,7 +150,7 @@ impl<S: Store> AppCore<S> {
     // A host async fetch drives these steps itself: begin (marks
     // refreshing, issues token), fetch (host/network), then commit
     // (repository write; publication reloads and supersedes the
-    // token) or fail with the token. Offline-known fetches are
+    // token) or defer with the token. Offline-known fetches are
     // gated before starting via `known_offline`.
 
     pub fn begin_lessons_refresh(&self) -> u64 {
@@ -118,15 +158,16 @@ impl<S: Store> AppCore<S> {
     }
 
     /// Gated begin for transport drivers: marks refreshing and, when
-    /// known offline, immediately fails the query honestly (no
-    /// retry offered — reconnect auto-retries) and returns Err so
-    /// the driver stops without fetching. The decision is core's;
-    /// the transport only sequences begin → fetch → commit/fail.
+    /// known offline, immediately defers the query honestly (typed
+    /// offline problem, auto-recovery — reconnect retries parked
+    /// refreshes) and returns Err so the driver stops without
+    /// fetching. The decision is core's; the transport only
+    /// sequences begin → fetch → commit/defer.
     pub fn begin_lessons_refresh_gated(&self) -> Result<u64, String> {
         let token = self.lessons.begin_refresh();
         if self.known_offline() {
-            self.lessons
-                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
+            let (problem, recovery) = offline_problem(&self.lessons);
+            self.lessons.defer_refresh(token, problem, recovery);
             Err(OFFLINE_MESSAGE.to_string())
         } else {
             Ok(token)
@@ -136,20 +177,21 @@ impl<S: Store> AppCore<S> {
     pub fn begin_profile_refresh_gated(&self) -> Result<u64, String> {
         let token = self.profile.begin_refresh();
         if self.known_offline() {
-            self.profile
-                .fail_refresh_no_retry(token, OFFLINE_MESSAGE.to_string());
+            let (problem, recovery) = offline_problem(&self.profile);
+            self.profile.defer_refresh(token, problem, recovery);
             Err(OFFLINE_MESSAGE.to_string())
         } else {
             Ok(token)
         }
     }
 
-    /// Report a failed async fetch/commit. Retry-eligible by the
-    /// frozen rule (nothing usable exists): the same semantics the
-    /// sync path gets from `fail_refresh`. Offline-gated begins
-    /// above are the only no-retry failures (reconnect retries).
-    pub fn fail_lessons_refresh(&self, token: u64, message: String) {
-        self.lessons.fail_refresh(token, message);
+    /// Report a failed async fetch/commit under `token`. The raw
+    /// `message` is not published (snapshots carry typed problems
+    /// only); callers surface it via their own result/diagnostics.
+    /// Dropped if the token was superseded by a newer commit.
+    pub fn fail_lessons_refresh(&self, token: u64, _message: String) {
+        let (problem, recovery) = failure_problem(&self.lessons);
+        self.lessons.defer_refresh(token, problem, recovery);
     }
 
     pub fn commit_lessons(&self, lessons: Vec<Lesson>) -> AppResult<()> {
@@ -160,8 +202,9 @@ impl<S: Store> AppCore<S> {
         self.profile.begin_refresh()
     }
 
-    pub fn fail_profile_refresh(&self, token: u64, message: String) {
-        self.profile.fail_refresh(token, message);
+    pub fn fail_profile_refresh(&self, token: u64, _message: String) {
+        let (problem, recovery) = failure_problem(&self.profile);
+        self.profile.defer_refresh(token, problem, recovery);
     }
 
     pub fn commit_profile(&self, profile: Profile) -> AppResult<()> {
@@ -182,13 +225,11 @@ impl<S: Store> AppCore<S> {
             .into_iter()
             .filter(|b| keep.contains(b.lesson_id.as_str()))
             .collect();
-        self.repo.transact(
-            vec![DataKey::Lessons, DataKey::Bookmarks],
-            |store| {
+        self.repo
+            .transact(vec![DataKey::Lessons, DataKey::Bookmarks], |store| {
                 store.put_lessons(&lessons)?;
                 store.put_bookmarks(&kept)
-            },
-        )?;
+            })?;
         Ok(())
     }
 }

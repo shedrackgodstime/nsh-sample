@@ -1275,7 +1275,7 @@ fn probe15_16_publication_suppressed_after_switch() {
         .begin_scope("tenant-b")
         .expect("switch");
     let after = f.profile.snapshot();
-    assert_eq!(after.status, app_model::query::Status::Unresolved, "invalidated before new-scope exposure");
+    assert_eq!(after.availability, app_model::query::Availability::None, "invalidated before new-scope exposure");
     assert!(after.data.is_none());
     // Stale-scope publication attempt: gate refuses.
     assert!(!f.composition.publication_allowed(&f.handle));
@@ -1499,7 +1499,7 @@ fn probe15_16_constructed_publication_races() {
     assert!(!f.composition.publish_scoped(&old, vec![Key::Values]));
     // New-scope state: invalidated, no old data visible.
     let snap = f.profile.snapshot();
-    assert_eq!(snap.status, app_model::query::Status::Unresolved);
+    assert_eq!(snap.availability, app_model::query::Availability::None);
     assert!(snap.data.is_none());
     let _ = h2;
     cleanup(&path);
@@ -1601,8 +1601,8 @@ fn repair_r2b1_multi_query_atomic_invalidation() {
         let nested = comp2.begin_scope("tenant-nested");
         if let Ok(mut v) = observed2.lock() {
             v.push((
-                format!("{:?}", s1.status),
-                format!("{:?}", s2.status),
+                format!("{:?}", s1.availability),
+                format!("{:?}", s2.availability),
                 any_data,
                 nested,
                 allowed,
@@ -1616,8 +1616,8 @@ fn repair_r2b1_multi_query_atomic_invalidation() {
     let seen = observed.lock().unwrap();
     assert!(!seen.is_empty(), "listener ran during reset dispatch");
     for (s1, s2, any_data, nested, allowed) in seen.iter() {
-        assert_eq!(s1, "Unresolved", "q1 invalidated before dispatch");
-        assert_eq!(s2, "Unresolved", "q2 invalidated before q1 dispatch: no mixed set");
+        assert_eq!(s1, "None", "q1 invalidated before dispatch");
+        assert_eq!(s2, "None", "q2 invalidated before q1 dispatch: no mixed set");
         assert!(!any_data, "no old-scope data observable during dispatch");
         assert_eq!(*nested, Err(app_model::composition::TransitionError::TransitionInProgress));
         assert!(!allowed, "old handle not publishable during dispatch");

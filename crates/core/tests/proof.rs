@@ -11,7 +11,10 @@
 //! (5) errors are honest: a failed write publishes nothing and is
 //! reported to its caller, a failed refresh keeps usable data.
 
-use sample_core::{AppCore, ObservableQuery, QueryState, QuerySubscription, Status};
+use sample_core::{
+    Activity, AppCore, Availability, ObservableQuery, Problem, QueryState, QuerySubscription,
+    Recovery,
+};
 use sample_domain::{Bookmark, Lesson, Profile, Session};
 use sample_storage::MemoryStore;
 use std::sync::{Arc, Mutex};
@@ -60,16 +63,25 @@ fn store_first_then_background_arrival_updates_only_dependents() {
     let core = AppCore::new(seeded_store());
 
     // Before the initial load every section honestly says Unresolved.
-    assert_eq!(core.observe_lessons().snapshot().status, Status::Unresolved);
+    assert_eq!(
+        core.observe_lessons().snapshot().availability,
+        Availability::None
+    );
 
     // Store-first: cached data is the first thing a consumer sees.
     core.load_initial();
     let (lessons_log, _s1) = recorder(&core.observe_lessons());
     let (profile_log, _s2) = recorder(&core.observe_profile());
     let (bookmarks_log, _s3) = recorder(&core.observe_bookmarks());
-    assert_eq!(core.observe_lessons().snapshot().status, Status::Ready);
+    assert_eq!(
+        core.observe_lessons().snapshot().availability,
+        Availability::Full
+    );
     assert_eq!(core.observe_lessons().snapshot().data.unwrap().len(), 2);
-    assert_eq!(profile_log.lock().unwrap()[0].data.as_ref().unwrap().name, "Amina");
+    assert_eq!(
+        profile_log.lock().unwrap()[0].data.as_ref().unwrap().name,
+        "Amina"
+    );
 
     // Background runtime brings new lessons: dependents update at
     // once, in the same call — no restart, no manual refetch.
@@ -77,11 +89,15 @@ fn store_first_then_background_arrival_updates_only_dependents() {
 
     let events = lessons_log.lock().unwrap();
     assert_eq!(events.len(), 3, "replay + refreshing + ready: {events:?}");
-    assert!(events[1].refreshing, "refresh keeps prior data visible");
+    assert_eq!(
+        events[1].activity,
+        Activity::Refreshing,
+        "refresh keeps prior data visible"
+    );
     assert_eq!(events[1].data.as_ref().unwrap()[0].lesson.id, "a");
     assert_eq!(events[2].data.as_ref().unwrap()[0].lesson.id, "c");
-    assert!(!events[2].refreshing);
-    assert_eq!(events[2].error, None);
+    assert_eq!(events[2].activity, Activity::Idle);
+    assert_eq!(events[2].problem, Problem::None);
     drop(events);
 
     // Untouched sections received nothing.
@@ -103,23 +119,27 @@ fn user_intent_write_updates_dependents_immediately() {
     assert_eq!(state.data.unwrap().len(), 2);
     let events = bookmarks_log.lock().unwrap();
     assert_eq!(events.len(), 2);
-    assert!(events[1]
-        .data
-        .as_ref()
-        .unwrap()
-        .iter()
-        .any(|b| b.lesson_id == "a"));
+    assert!(
+        events[1]
+            .data
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|b| b.lesson_id == "a")
+    );
     drop(events);
     // Lessons legitimately reloads too: its joined `bookmarked`
     // flag flipped. One event, flagged view, no other fields move.
     let lessons_events = lessons_log.lock().unwrap();
     assert_eq!(lessons_events.len(), 2);
-    assert!(lessons_events[1]
-        .data
-        .as_ref()
-        .unwrap()
-        .iter()
-        .any(|l| l.lesson.id == "a" && l.bookmarked));
+    assert!(
+        lessons_events[1]
+            .data
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|l| l.lesson.id == "a" && l.bookmarked)
+    );
 }
 
 #[test]
@@ -135,10 +155,15 @@ fn refresh_failure_keeps_data_and_stays_inside_its_section() {
     let events = lessons_log.lock().unwrap();
     assert_eq!(events.len(), 3);
     let last = &events[2];
-    assert_eq!(last.status, Status::Ready, "usable data must not blank");
+    assert_eq!(
+        last.availability,
+        Availability::Full,
+        "usable data must not blank"
+    );
     assert_eq!(last.data.as_ref().unwrap().len(), 2, "old data retained");
-    assert_eq!(last.error.as_deref(), Some("network unavailable: timeout"));
-    assert!(!last.refreshing);
+    assert_eq!(last.problem, Problem::RefreshDeferred);
+    assert_eq!(last.recovery, Recovery::AutoWhenOnline);
+    assert_eq!(last.activity, Activity::Idle);
     drop(events);
     assert_eq!(len(&bookmarks_log), 1, "other sections unaffected");
 }
@@ -160,7 +185,11 @@ fn failed_write_publishes_nothing_and_reports_to_caller() {
     assert_eq!(len(&bookmarks_log), 1, "no publication on failed commit");
     let state = core.observe_bookmarks().snapshot();
     assert_eq!(state.data.unwrap().len(), 1, "store data unchanged");
-    assert_eq!(state.error, None, "query error is not the operation error");
+    assert_eq!(
+        state.problem,
+        Problem::None,
+        "query problem is not the operation error"
+    );
 }
 
 #[test]
@@ -179,12 +208,18 @@ fn not_found_is_honest_and_empty_is_not_loading() {
     let empty = AppCore::new(MemoryStore::new());
     empty.load_initial();
     let profile = empty.observe_profile().snapshot();
-    assert_eq!(profile.status, Status::Empty);
+    assert_eq!(profile.availability, Availability::Empty);
     assert_eq!(profile.data, None);
-    assert_eq!(profile.error, None);
-    assert_eq!(empty.observe_lessons().snapshot().status, Status::Empty);
+    assert_eq!(profile.problem, Problem::None);
+    assert_eq!(
+        empty.observe_lessons().snapshot().availability,
+        Availability::Empty
+    );
     empty.sign_in("Amina").unwrap();
-    assert_eq!(empty.observe_lessons().snapshot().status, Status::Ready);
+    assert_eq!(
+        empty.observe_lessons().snapshot().availability,
+        Availability::Full
+    );
     assert_eq!(empty.observe_lessons().snapshot().data.unwrap().len(), 0);
 }
 
@@ -250,18 +285,23 @@ fn superseded_refresh_failure_cannot_clobber_newer_state() {
 
     // The slow refresh finally fails — its token is superseded, so
     // the failure must not overwrite the newer Ready state.
-    lessons.fail_refresh(stale_token, "late network failure".to_string());
+    lessons.defer_refresh(stale_token, Problem::LoadDeferred, Recovery::AutoWhenOnline);
 
     let state = lessons.snapshot();
-    assert_eq!(state.status, Status::Ready);
+    assert_eq!(state.availability, Availability::Full);
     assert_eq!(state.data.unwrap()[0].lesson.id, "c");
-    assert_eq!(state.error, None);
+    assert_eq!(state.problem, Problem::None);
     // events: replay, refreshing(token), ready. The refresh's own
     // begin_refresh is deduped (already refreshing), and the stale
     // fail_refresh adds nothing.
     assert_eq!(len(&lessons_log), 3);
-    assert_eq!(lessons_log.lock().unwrap()[2].error, None);
-    assert_eq!(lessons_log.lock().unwrap()[2].data.as_ref().unwrap()[0].lesson.id, "c");
+    assert_eq!(lessons_log.lock().unwrap()[2].problem, Problem::None);
+    assert_eq!(
+        lessons_log.lock().unwrap()[2].data.as_ref().unwrap()[0]
+            .lesson
+            .id,
+        "c"
+    );
 }
 
 #[test]
@@ -274,8 +314,12 @@ fn multi_key_commit_never_shows_torn_sections() {
         None,
         vec![lesson("a"), lesson("b")],
         vec![
-            Bookmark { lesson_id: "a".to_string() },
-            Bookmark { lesson_id: "b".to_string() },
+            Bookmark {
+                lesson_id: "a".to_string(),
+            },
+            Bookmark {
+                lesson_id: "b".to_string(),
+            },
         ],
     );
     let core = AppCore::new(store);
@@ -322,7 +366,10 @@ fn parameterized_query_observes_one_lesson() {
     // Same LessonQuery definition services execute() for validation.
     let one = core.observe_lesson("a");
     let (log, _s) = recorder(&one);
-    assert_eq!(one.snapshot().data.as_ref().unwrap().lesson.title, "Lesson a");
+    assert_eq!(
+        one.snapshot().data.as_ref().unwrap().lesson.title,
+        "Lesson a"
+    );
 
     // Unrelated section writes do not touch it.
     core.bookmark_lesson("b").unwrap();
@@ -332,7 +379,7 @@ fn parameterized_query_observes_one_lesson() {
     core.refresh_lessons(|| Ok(vec![lesson("a2"), lesson("b")]))
         .unwrap();
     let state = one.snapshot();
-    assert_eq!(state.status, Status::Empty, "lesson a is gone");
+    assert_eq!(state.availability, Availability::Empty, "lesson a is gone");
     assert_eq!(state.data, None);
 
     // …and dedupe: refreshing again with the same set adds no event

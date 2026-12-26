@@ -1,5 +1,5 @@
-use crate::queries::ObservableQuery;
 use crate::repository::DataKey;
+use app_model::query::ObservableQuery;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,8 +51,8 @@ impl DiagnosticFeed {
     }
 
     fn with_capacity(capacity: usize) -> Self {
-        // Born Unresolved, like every other query: the first
-        // recorded event publishes Ready. Seeding Ready(empty)
+        // Born with no data, like every other query: the first
+        // recorded event publishes data. Seeding empty data
         // would make "no events yet" indistinguishable from
         // "feed not started" (and TS null branches dead).
         let events = ObservableQuery::new();
@@ -83,36 +83,29 @@ impl DiagnosticFeed {
         // Recording is unconditional (bounded at capacity); the
         // debug-build gate lives in ext presentation enablement,
         // the one place that decides visibility.
-        let notification = {
-            let _publish = self
-                .publish_lock
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let snapshot = {
-                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                let event = DiagnosticEvent {
-                    sequence: state.next_sequence,
-                    elapsed_ms: self.started_at.elapsed().as_millis() as u64,
-                    category,
-                    operation: operation.to_string(),
-                    outcome,
-                    duration_ms: duration.map(|value| value.as_millis() as u64),
-                    changed_keys,
-                };
-                state.next_sequence += 1;
-                state.events.push_back(event);
-                while state.events.len() > self.capacity {
-                    state.events.pop_front();
-                }
-                state.events.iter().cloned().collect()
+        let _publish = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let snapshot = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let event = DiagnosticEvent {
+                sequence: state.next_sequence,
+                elapsed_ms: self.started_at.elapsed().as_millis() as u64,
+                category,
+                operation: operation.to_string(),
+                outcome,
+                duration_ms: duration.map(|value| value.as_millis() as u64),
+                changed_keys,
             };
-            self.events.compute_next(Ok(Some(snapshot)), None);
-            self.events.activate_pending()
+            state.next_sequence += 1;
+            state.events.push_back(event);
+            while state.events.len() > self.capacity {
+                state.events.pop_front();
+            }
+            state.events.iter().cloned().collect()
         };
-
-        if let Some(notification) = notification {
-            self.events.dispatch(notification);
-        }
+        self.events.publish(Ok(Some(snapshot)), None);
     }
 }
 

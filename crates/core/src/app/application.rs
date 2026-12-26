@@ -1,5 +1,5 @@
-use crate::lock;
 use crate::AppCore;
+use crate::lock;
 use crate::{
     Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, PushNotification,
     PushRegistrar,
@@ -9,7 +9,7 @@ use sample_storage::Store;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub type RemoteFuture<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 
@@ -73,16 +73,8 @@ impl<S: Store> ApplicationWith<S> {
         self.core.observe_push()
     }
 
-    pub fn observe_lesson(
-        &self,
-        lesson_id: &str,
-    ) -> crate::ObservableQuery<LessonView> {
+    pub fn observe_lesson(&self, lesson_id: &str) -> crate::ObservableQuery<LessonView> {
         self.core.observe_lesson(lesson_id)
-    }
-
-    /// Retry the session load (the session section's Retry intent).
-    pub fn retry_session(&self) {
-        self.core.reload_session()
     }
 
     pub fn push_token(&self) -> Option<String> {
@@ -172,8 +164,8 @@ impl<S: Store> ApplicationWith<S> {
                     move |token, message| core.fail_profile_refresh(token, message),
                 )
                 .await;
-                let failed = outcome.is_err()
-                    || matches!(outcome, Ok(refresh::Outcome::FetchFailed));
+                let failed =
+                    outcome.is_err() || matches!(outcome, Ok(refresh::Outcome::FetchFailed));
                 (outcome.map(|_| ()), failed)
             }
         };
@@ -220,8 +212,8 @@ impl<S: Store> ApplicationWith<S> {
                     move |token, message| core.fail_lessons_refresh(token, message),
                 )
                 .await;
-                let failed = outcome.is_err()
-                    || matches!(outcome, Ok(refresh::Outcome::FetchFailed));
+                let failed =
+                    outcome.is_err() || matches!(outcome, Ok(refresh::Outcome::FetchFailed));
                 (outcome.map(|_| ()), failed)
             }
         };

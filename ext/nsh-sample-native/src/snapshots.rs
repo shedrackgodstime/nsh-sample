@@ -1,30 +1,132 @@
 //! Snapshot types crossing to TSX + conversion from core states.
 //! Mechanical mapping only: every field comes from the core
 //! snapshot verbatim, so TS can never see a state core didn't publish.
+//!
+//! The snapshot shape is `app-model`'s query-state contract: typed
+//! availability/freshness/activity/problem/recovery/origin plus a
+//! core-owned `message_key` text. No raw error strings cross —
+//! failures are typed problems; detail lives in diagnostics.
 
 use nsh_core::prelude::*;
 use sample_core::app::{
-    Bookmark, Connectivity, DataKey, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome,
-    LessonView, Profile, PushNotification, PushState, QueryState, Session, Status as CoreStatus,
+    Activity, Availability, Bookmark, Connectivity, DataOrigin, DiagnosticCategory,
+    DiagnosticEvent, DiagnosticOutcome, Freshness, LessonView, Problem, Profile, PushNotification,
+    DataKey, PushState, QueryState, Recovery, Session,
 };
 
-/// Lifecycle status as TS sees it (string union).
+/// Data availability as TS sees it.
 #[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
-pub enum StatusValue {
-    Unresolved,
-    Loading,
-    Ready,
+pub enum AvailabilityValue {
+    None,
     Empty,
-    Error,
+    Partial,
+    Full,
 }
 
-fn status_value(status: CoreStatus) -> StatusValue {
-    match status {
-        CoreStatus::Unresolved => StatusValue::Unresolved,
-        CoreStatus::Loading => StatusValue::Loading,
-        CoreStatus::Ready => StatusValue::Ready,
-        CoreStatus::Empty => StatusValue::Empty,
-        CoreStatus::Error => StatusValue::Error,
+fn availability_value(v: Availability) -> AvailabilityValue {
+    match v {
+        Availability::None => AvailabilityValue::None,
+        Availability::Empty => AvailabilityValue::Empty,
+        Availability::Partial => AvailabilityValue::Partial,
+        Availability::Full => AvailabilityValue::Full,
+    }
+}
+
+/// Freshness as TS sees it.
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum FreshnessValue {
+    Fresh,
+    Stale,
+    Unknown,
+}
+
+fn freshness_value(v: Freshness) -> FreshnessValue {
+    match v {
+        Freshness::Fresh => FreshnessValue::Fresh,
+        Freshness::Stale => FreshnessValue::Stale,
+        Freshness::Unknown => FreshnessValue::Unknown,
+    }
+}
+
+/// Activity as TS sees it.
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum ActivityValue {
+    Idle,
+    LoadingInitial,
+    Refreshing,
+    Warming,
+    SyncingLocal,
+}
+
+fn activity_value(v: Activity) -> ActivityValue {
+    match v {
+        Activity::Idle => ActivityValue::Idle,
+        Activity::LoadingInitial => ActivityValue::LoadingInitial,
+        Activity::Refreshing => ActivityValue::Refreshing,
+        Activity::Warming => ActivityValue::Warming,
+        Activity::SyncingLocal => ActivityValue::SyncingLocal,
+    }
+}
+
+/// Problem as TS sees it (typed, user-safe; never raw error text).
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum ProblemValue {
+    None,
+    OfflineNoLocalData,
+    RefreshDeferred,
+    LoadDeferred,
+    ContentUnavailable,
+    ActionNeedsConnectivity,
+    SyncNeedsAttention,
+    UnknownRecoverable,
+}
+
+fn problem_value(v: Problem) -> ProblemValue {
+    match v {
+        Problem::None => ProblemValue::None,
+        Problem::OfflineNoLocalData => ProblemValue::OfflineNoLocalData,
+        Problem::RefreshDeferred => ProblemValue::RefreshDeferred,
+        Problem::LoadDeferred => ProblemValue::LoadDeferred,
+        Problem::ContentUnavailable => ProblemValue::ContentUnavailable,
+        Problem::ActionNeedsConnectivity => ProblemValue::ActionNeedsConnectivity,
+        Problem::SyncNeedsAttention => ProblemValue::SyncNeedsAttention,
+        Problem::UnknownRecoverable => ProblemValue::UnknownRecoverable,
+    }
+}
+
+/// Recovery as TS sees it.
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum RecoveryValue {
+    None,
+    AutoWhenOnline,
+    ConnectivityRequired,
+    UserActionSafe,
+}
+
+fn recovery_value(v: Recovery) -> RecoveryValue {
+    match v {
+        Recovery::None => RecoveryValue::None,
+        Recovery::AutoWhenOnline => RecoveryValue::AutoWhenOnline,
+        Recovery::ConnectivityRequired => RecoveryValue::ConnectivityRequired,
+        Recovery::UserActionSafe => RecoveryValue::UserActionSafe,
+    }
+}
+
+/// Data origin as TS sees it.
+#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+pub enum OriginValue {
+    Unknown,
+    Seed,
+    LocalCache,
+    RemoteApplied,
+}
+
+fn origin_value(v: DataOrigin) -> OriginValue {
+    match v {
+        DataOrigin::Unknown => OriginValue::Unknown,
+        DataOrigin::Seed => OriginValue::Seed,
+        DataOrigin::LocalCache => OriginValue::LocalCache,
+        DataOrigin::RemoteApplied => OriginValue::RemoteApplied,
     }
 }
 
@@ -36,15 +138,17 @@ pub struct ProfileData {
 }
 
 /// Complete profile-section snapshot. `data` is present whenever a
-/// usable profile exists — including while `refreshing` or after a
-/// failed refresh (`error` then carries the honest message).
+/// usable profile exists — including while refreshing or after a
+/// deferred refresh (`problem` then carries the typed outcome).
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct ProfileSnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub data: Option<ProfileData>,
 }
 
@@ -59,11 +163,13 @@ pub struct LessonData {
 /// Complete lessons-section snapshot.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct LessonsSnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub data: Option<Vec<LessonData>>,
 }
 
@@ -76,11 +182,13 @@ pub struct BookmarkData {
 /// Complete bookmarks-section snapshot.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct BookmarksSnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub data: Option<Vec<BookmarkData>>,
 }
 
@@ -99,11 +207,13 @@ pub struct ConnectivityData {
 /// Complete connectivity-section snapshot.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct ConnectivitySnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub data: Option<ConnectivityData>,
 }
 
@@ -146,11 +256,13 @@ pub struct DiagnosticEventData {
 
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct DiagnosticsSnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub events: Option<Vec<DiagnosticEventData>>,
 }
 
@@ -174,11 +286,13 @@ pub struct PushData {
 /// Complete push-section snapshot (standard section shape).
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct PushSnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub data: Option<PushData>,
 }
 
@@ -215,11 +329,13 @@ pub(crate) fn diagnostics_snapshot(
     state: &QueryState<Vec<DiagnosticEvent>>,
 ) -> DiagnosticsSnapshot {
     DiagnosticsSnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         events: state
             .data
             .as_ref()
@@ -237,19 +353,18 @@ fn push_notification_data(notification: &PushNotification) -> PushNotificationDa
 
 pub(crate) fn push_snapshot(state: &QueryState<PushState>) -> PushSnapshot {
     PushSnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         data: state.data.as_ref().map(|push| PushData {
             token: push.token.clone(),
             registration_error: push.registration_error.clone(),
             last_press: push.last_press.as_ref().map(push_notification_data),
-            last_notification: push
-                .last_notification
-                .as_ref()
-                .map(push_notification_data),
+            last_notification: push.last_notification.as_ref().map(push_notification_data),
         }),
     }
 }
@@ -264,21 +379,25 @@ pub struct SessionData {
 /// Complete session-section snapshot. `data` present iff signed in.
 #[derive(Clone, Debug, PartialEq, JsObject)]
 pub struct SessionSnapshot {
-    pub status: StatusValue,
-    pub refreshing: bool,
-    pub can_retry: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
     pub data: Option<SessionData>,
 }
 
 pub(crate) fn session_snapshot(state: &QueryState<Session>) -> SessionSnapshot {
     SessionSnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         data: state.data.as_ref().map(|s| SessionData {
             user_id: s.user_id.clone(),
             display_name: s.display_name.clone(),
@@ -288,11 +407,13 @@ pub(crate) fn session_snapshot(state: &QueryState<Session>) -> SessionSnapshot {
 
 pub(crate) fn profile_snapshot(state: &QueryState<Profile>) -> ProfileSnapshot {
     ProfileSnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         data: state.data.as_ref().map(|p| ProfileData {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -302,11 +423,13 @@ pub(crate) fn profile_snapshot(state: &QueryState<Profile>) -> ProfileSnapshot {
 
 pub(crate) fn lessons_snapshot(state: &QueryState<Vec<LessonView>>) -> LessonsSnapshot {
     LessonsSnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         data: state.data.as_ref().map(|lessons| {
             lessons
                 .iter()
@@ -322,11 +445,13 @@ pub(crate) fn lessons_snapshot(state: &QueryState<Vec<LessonView>>) -> LessonsSn
 
 pub(crate) fn bookmarks_snapshot(state: &QueryState<Vec<Bookmark>>) -> BookmarksSnapshot {
     BookmarksSnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         data: state.data.as_ref().map(|bookmarks| {
             bookmarks
                 .iter()
@@ -340,11 +465,13 @@ pub(crate) fn bookmarks_snapshot(state: &QueryState<Vec<Bookmark>>) -> Bookmarks
 
 pub(crate) fn connectivity_snapshot(state: &QueryState<Connectivity>) -> ConnectivitySnapshot {
     ConnectivitySnapshot {
-        status: status_value(state.status),
-        refreshing: state.refreshing,
-        can_retry: state.can_retry,
-        error: state.error.clone(),
-        message: state.message.clone(),
+        availability: availability_value(state.availability),
+        freshness: freshness_value(state.freshness),
+        activity: activity_value(state.activity),
+        problem: problem_value(state.problem),
+        recovery: recovery_value(state.recovery),
+        origin: origin_value(state.origin),
+        message_key: state.message_key.clone(),
         data: state.data.as_ref().map(|c| ConnectivityData {
             online: c.online,
             label: c.label(),

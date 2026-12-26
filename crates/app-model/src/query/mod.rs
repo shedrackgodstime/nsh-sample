@@ -8,7 +8,7 @@
 //! change source (usually `ChangeBus`, or their own commit notifications
 //! via `ChangeSource`).
 //!
-//! Snapshot contract (v2, only path):
+//! Snapshot contract (only path):
 //! - `data` + `availability` (`None|Empty|Partial|Full`)
 //! - `freshness` (`Fresh|Stale|Unknown`)
 //! - `activity` (`Idle|LoadingInitial|Refreshing|Warming|SyncingLocal`)
@@ -616,7 +616,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     }
 
     /// Scope-invalidation reset (composition contract §6.5): return
-    /// this query to the initial `Unresolved` state, stamped with
+    /// this query to the initial no-data state (`Availability::None`), stamped with
     /// `stamp_generation` (the new scope), and notify listeners.
     /// Bumps the load generation and clears the pending slot, so any
     /// in-flight prepare from the old scope is superseded and will
@@ -854,6 +854,17 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         f()
     }
 
+    /// Publish a result to a standalone observable (one not owned by
+    /// a `QueryManager`, e.g. a host-reported fact). Computes,
+    /// activates, and dispatches as one sanctioned operation. No-op
+    /// when the resulting state is unchanged or superseded.
+    pub fn publish(&self, result: Result<Option<T>, String>, message: Option<String>) {
+        self.compute_next(result, message);
+        if let Some(notification) = self.activate_pending() {
+            self.dispatch(notification);
+        }
+    }
+
     pub(crate) fn compute_next(
         &self,
         result: Result<Option<T>, String>,
@@ -996,7 +1007,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
 
     /// Begin a background refresh. Preserves usable data and marks
     /// activity as refreshing/loading. Returns a generation token.
-    pub(crate) fn begin_refresh(&self) -> u64 {
+    /// On failure call `defer_refresh`; on success commit through the
+    /// repository so change publication supersedes the token.
+    pub fn begin_refresh(&self) -> u64 {
         let (token, next) = {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
@@ -1046,8 +1059,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     }
 
     /// Typed, non-bypass refresh failure. No raw error string.
-    /// Keeps usable data; degrades calmly.
-    pub(crate) fn defer_refresh(&self, token: u64, problem: Problem, recovery: Recovery) {
+    /// Keeps usable data; degrades calmly. Dropped if `token` was
+    /// superseded by a commit-driven reload meanwhile.
+    pub fn defer_refresh(&self, token: u64, problem: Problem, recovery: Recovery) {
         let notification = {
             let mut inner = lock(&self.inner);
             if token != inner.generation {
@@ -1149,7 +1163,7 @@ impl ScopedReset {
     }
 
     /// Dispatch every listener notification. Listeners observe the
-    /// fully switched set: every query already reads `Unresolved`
+    /// fully switched set: every query already reads initial/no-data
     /// under the new stamp via `snapshot()`.
     pub fn dispatch_all(self) {
         for (_, dispatch, notification) in self.pending {
@@ -1430,7 +1444,7 @@ where
     }
 
     /// Scoped reset batch (composition §6.5): reset every registered
-    /// query to `Unresolved`, stamped with `stamp_generation`, as one
+    /// query to the initial no-data state, stamped with `stamp_generation`, as one
     /// batch (swap all → mirror all → dispatch all). Atomicity is
     /// scoped to dispatch observers: listeners run only after all
     /// swaps/mirrors; independent `snapshot()` pollers racing the
@@ -1440,7 +1454,7 @@ where
     }
 
     /// Begin an atomic scoped reset (repair R2-B1): swaps EVERY
-    /// registered query to `Unresolved`/stamp immediately, collecting
+    /// registered query to initial/no-data + stamp immediately, collecting
     /// notifications without mirroring or dispatching. The returned
     /// batch must then be `mirror_all()`ed and `dispatch_all()`ed —
     /// the composition spine inserts its gate release between the

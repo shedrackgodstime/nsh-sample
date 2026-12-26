@@ -2,11 +2,11 @@
 //! it. Connectivity is pushed in by the host (`set_connectivity`);
 //! push registration is delegated to an injected registrar.
 
-use sample_core::{AppCore, Connectivity, PushRegistrar, Status};
+use sample_core::{AppCore, Availability, Connectivity, Problem, PushRegistrar};
 use sample_domain::{Lesson, Profile, Session};
 use sample_storage::MemoryStore;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn lesson(id: &str) -> Lesson {
     Lesson {
@@ -50,10 +50,17 @@ fn offline_gate_skips_fetch_then_reconnect_retries() {
     })
     .unwrap();
 
-    assert!(!fetched.load(Ordering::SeqCst), "fetch must not run offline");
+    assert!(
+        !fetched.load(Ordering::SeqCst),
+        "fetch must not run offline"
+    );
     let state = core.observe_lessons().snapshot();
-    assert_eq!(state.status, Status::Ready, "data retained: {state:?}");
-    assert!(state.error.as_ref().unwrap().contains("offline"), "{state:?}");
+    assert_eq!(
+        state.availability,
+        Availability::Full,
+        "data retained: {state:?}"
+    );
+    assert_eq!(state.problem, Problem::RefreshDeferred, "{state:?}");
     assert_eq!(state.data.unwrap()[0].lesson.id, "a");
 
     // Reconnect: the deferred fetch runs and lands.
@@ -65,7 +72,7 @@ fn offline_gate_skips_fetch_then_reconnect_retries() {
     assert!(fetched.load(Ordering::SeqCst), "pending fetch retried");
     let state = core.observe_lessons().snapshot();
     assert_eq!(state.data.unwrap()[0].lesson.id, "remote");
-    assert_eq!(state.error, None);
+    assert_eq!(state.problem, Problem::None);
 }
 
 #[test]
@@ -81,7 +88,10 @@ fn unknown_connectivity_does_not_gate() {
     })
     .unwrap();
     assert!(fetched.load(Ordering::SeqCst));
-    assert_eq!(core.observe_lessons().snapshot().data.unwrap()[0].lesson.id, "remote");
+    assert_eq!(
+        core.observe_lessons().snapshot().data.unwrap()[0].lesson.id,
+        "remote"
+    );
 }
 
 #[test]
@@ -101,7 +111,11 @@ fn failure_while_going_offline_is_retried_on_reconnect() {
     .unwrap();
 
     let state = core.observe_lessons().snapshot();
-    assert!(state.error.is_some(), "first failure recorded: {state:?}");
+    assert_ne!(
+        state.problem,
+        Problem::None,
+        "first failure recorded: {state:?}"
+    );
 
     core.set_connectivity(Connectivity {
         online: true,
@@ -111,14 +125,14 @@ fn failure_while_going_offline_is_retried_on_reconnect() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "retried exactly once");
     let state = core.observe_lessons().snapshot();
     assert_eq!(state.data.unwrap()[0].lesson.id, "remote");
-    assert_eq!(state.error, None);
+    assert_eq!(state.problem, Problem::None);
 }
 
 #[test]
 fn connectivity_query_observes_reported_facts() {
     let core = loaded();
     let conn = core.connectivity();
-    assert_eq!(conn.snapshot().status, Status::Unresolved);
+    assert_eq!(conn.snapshot().availability, Availability::None);
 
     let seen: Arc<std::sync::Mutex<Vec<Option<bool>>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -134,10 +148,7 @@ fn connectivity_query_observes_reported_facts() {
         expensive: false,
         constrained: false,
     });
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![None, Some(false), Some(true)]
-    );
+    assert_eq!(*seen.lock().unwrap(), vec![None, Some(false), Some(true)]);
     // Wording is core's, from semantics only: presentation renders
     // the label verbatim and never sees link kinds.
     assert_eq!(conn.snapshot().data.unwrap().label(), "Online");
@@ -162,7 +173,10 @@ fn connectivity_label_is_semantic_only_and_push_events_recorded() {
         Connectivity::new(true, true, true).label(),
         "Online · metered · constrained"
     );
-    assert_eq!(Connectivity::new(true, true, false).label(), "Online · metered");
+    assert_eq!(
+        Connectivity::new(true, true, false).label(),
+        "Online · metered"
+    );
 
     let core = loaded();
     core.on_push_registration_failed("service unavailable".to_string());
@@ -190,7 +204,10 @@ fn connectivity_label_is_semantic_only_and_push_events_recorded() {
     // The same facts are one observable snapshot, not invisible slots.
     let push = core.observe_push().snapshot();
     let data = push.data.expect("push state seeded");
-    assert_eq!(data.registration_error.as_deref(), Some("service unavailable"));
+    assert_eq!(
+        data.registration_error.as_deref(),
+        Some("service unavailable")
+    );
     assert_eq!(data.last_press, Some(press));
     assert_eq!(data.last_notification, Some(note));
 }

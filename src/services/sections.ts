@@ -2,21 +2,26 @@ import { cleanup, computed, resource, signal } from "nsh";
 import { nativeApp } from "./native";
 import type { SectionView } from "../ui/data-slot";
 import type {
+  ActivityValue,
+  AvailabilityValue,
   BookmarkData,
   BookmarksSnapshot,
   ConnectivityData,
   ConnectivitySnapshot,
   DiagnosticEventData,
   DiagnosticsSnapshot,
+  FreshnessValue,
   LessonData,
   LessonsSnapshot,
+  OriginValue,
+  ProblemValue,
   ProfileData,
   ProfileSnapshot,
   PushData,
   PushSnapshot,
+  RecoveryValue,
   SessionData,
   SessionSnapshot,
-  StatusValue,
 } from "./native";
 
 /**
@@ -27,21 +32,28 @@ import type {
  * Subscription lives exactly as long as the calling component.
  */
 interface RawSnapshot<D> {
-  status: StatusValue;
-  refreshing: boolean;
-  canRetry: boolean;
-  error?: string | null;
-  message?: string | null;
+  availability: AvailabilityValue;
+  freshness: FreshnessValue;
+  activity: ActivityValue;
+  problem: ProblemValue;
+  recovery: RecoveryValue;
+  origin: OriginValue;
+  messageKey?: string | null;
   data?: D | null;
 }
 
 function toView<D>(s: RawSnapshot<D>): SectionView<D> {
   return {
-    status: s.status,
-    refreshing: s.refreshing,
-    canRetry: s.canRetry,
-    error: s.error ?? null,
-    message: s.message ?? null,
+    availability: s.availability,
+    freshness: s.freshness,
+    activity: s.activity,
+    problem: s.problem,
+    recovery: s.recovery,
+    origin: s.origin,
+    messageKey: s.messageKey ?? null,
+    // Mechanical derivation for controls that disable while a
+    // load/refresh runs; display policy proper lives in DataSlot.
+    refreshing: s.activity === "refreshing" || s.activity === "loadingInitial",
     data: s.data ?? null,
   };
 }
@@ -95,11 +107,7 @@ export function useDiagnostics(): () => SectionView<DiagnosticEventData[]> {
   return computed(() => {
     const s = snap();
     return {
-      status: s.status,
-      refreshing: s.refreshing,
-      canRetry: s.canRetry,
-      error: s.error ?? null,
-      message: s.message ?? null,
+      ...toView<DiagnosticEventData[]>(s),
       data: s.events ?? null,
     };
   });

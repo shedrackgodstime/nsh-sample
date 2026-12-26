@@ -1,12 +1,12 @@
 use sample_core::app::{
-    Connectivity, Lesson, PendingRefresh, Profile, RemoteData, RemoteFuture, Status, compose_app,
-    compose_with,
+    Activity, Availability, Connectivity, Lesson, PendingRefresh, Problem, Profile, Recovery,
+    RemoteData, RemoteFuture, compose_app, compose_with,
 };
 use sample_core::{DataKey, DiagnosticCategory, DiagnosticOutcome};
 use sample_storage::MemoryStore;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 struct UpdatedRemote;
@@ -47,10 +47,13 @@ fn explicit_demo_bootstrap_loads_sample_data() {
     let app = compose_app();
     // Demo bootstrap starts signed out: data sections stay gated
     // until sign-in (placeholder auth), then store-first data shows.
-    assert_eq!(app.observe_profile().snapshot().status, Status::Empty);
+    assert_eq!(
+        app.observe_profile().snapshot().availability,
+        Availability::Empty
+    );
     app.sign_in("Amina").unwrap();
     let profile = app.observe_profile().snapshot();
-    assert_eq!(profile.status, Status::Ready);
+    assert_eq!(profile.availability, Availability::Full);
     assert_eq!(profile.data.unwrap().name, "Amina");
 
     let lessons = app.observe_lessons().snapshot();
@@ -75,7 +78,7 @@ fn composition_loads_the_app_and_refresh_is_an_application_operation() {
     let app = compose_with(store, Arc::new(UpdatedRemote));
 
     let initial = app.observe_profile().snapshot();
-    assert_eq!(initial.status, Status::Ready);
+    assert_eq!(initial.availability, Availability::Full);
     assert_eq!(initial.data.as_ref().unwrap().name, "Stored");
     assert!(
         app.observe_diagnostics()
@@ -93,7 +96,7 @@ fn composition_loads_the_app_and_refresh_is_an_application_operation() {
     block_on_ready(app.refresh_profile()).unwrap();
     let refreshed = app.observe_profile().snapshot();
     assert_eq!(refreshed.data.unwrap().name, "Updated");
-    assert!(!refreshed.refreshing);
+    assert_eq!(refreshed.activity, Activity::Idle);
 
     let events = app.observe_diagnostics().snapshot().data.unwrap();
     assert!(events.iter().any(|event| {
@@ -146,7 +149,9 @@ impl RemoteData for FailingRemote {
     }
 }
 
-fn seeded_app<R: RemoteData + 'static>(remote: R) -> sample_core::app::ApplicationWith<Arc<MemoryStore>> {
+fn seeded_app<R: RemoteData + 'static>(
+    remote: R,
+) -> sample_core::app::ApplicationWith<Arc<MemoryStore>> {
     let store = Arc::new(MemoryStore::seeded(
         Some(sample_core::app::Session {
             user_id: "u1".to_string(),
@@ -171,10 +176,18 @@ fn offline_refresh_defers_through_the_facade_and_retries_on_reconnect() {
 
     app.set_connectivity(Connectivity::offline());
     block_on_ready(app.refresh_profile()).unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "fetch must not run offline");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "fetch must not run offline"
+    );
     let state = app.observe_profile().snapshot();
-    assert!(state.error.as_deref().unwrap().contains("offline"), "{state:?}");
-    assert!(!state.can_retry, "offline deferral offers no manual retry: {state:?}");
+    assert_eq!(state.problem, Problem::RefreshDeferred, "{state:?}");
+    assert_eq!(
+        state.recovery,
+        Recovery::AutoWhenOnline,
+        "offline deferral auto-recovers: {state:?}"
+    );
     assert_eq!(state.data.unwrap().name, "Stored");
 
     let pending = app.set_connectivity(Connectivity {
@@ -187,14 +200,18 @@ fn offline_refresh_defers_through_the_facade_and_retries_on_reconnect() {
     // The host re-issues parked refreshes (ext spawns this call).
     block_on_ready(app.refresh_profile()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(app.observe_profile().snapshot().data.unwrap().name, "Updated");
+    assert_eq!(
+        app.observe_profile().snapshot().data.unwrap().name,
+        "Updated"
+    );
 }
 
 #[test]
-fn online_fetch_failure_is_retry_eligible_through_the_facade() {
-    // Start from a genuine Error state (reads failing at load):
-    // a refresh failure there must stay retry-eligible, unlike
-    // offline-gated failures which never offer manual retry.
+fn online_fetch_failure_is_typed_deferral_through_the_facade() {
+    // Start from a genuine no-data failure (reads failing at
+    // load): a refresh failure there lands as typed LoadDeferred
+    // with automatic recovery - snapshots carry no raw error text
+    // and no manual-retry affordance (v2 contract).
     let store = Arc::new(MemoryStore::seeded(
         Some(sample_core::app::Session {
             user_id: "u1".to_string(),
@@ -207,15 +224,19 @@ fn online_fetch_failure_is_retry_eligible_through_the_facade() {
     store.set_fail_reads(true);
     let app = compose_with(store.clone(), Arc::new(FailingRemote));
     let initial = app.observe_profile().snapshot();
-    assert_eq!(initial.status, Status::Error, "{initial:?}");
-    assert!(initial.can_retry, "{initial:?}");
+    assert_eq!(initial.availability, Availability::None, "{initial:?}");
+    assert_eq!(initial.problem, Problem::LoadDeferred, "{initial:?}");
     store.set_fail_reads(false);
 
     block_on_ready(app.refresh_profile()).unwrap();
     let state = app.observe_profile().snapshot();
-    assert_eq!(state.status, Status::Error);
-    assert_eq!(state.error.as_deref(), Some("net down"));
-    assert!(state.can_retry, "genuine failure with no usable data offers retry: {state:?}");
+    assert_eq!(state.availability, Availability::None);
+    assert_eq!(state.problem, Problem::LoadDeferred);
+    assert_eq!(
+        state.recovery,
+        Recovery::AutoWhenOnline,
+        "genuine failure with no usable data defers typed: {state:?}"
+    );
 }
 
 #[test]
@@ -229,7 +250,14 @@ fn rename_requires_a_session_and_never_invents_identity() {
 
     app.sign_in("Amina").unwrap();
     app.save_profile("Bello").unwrap();
-    let profile = app.observe_profile().snapshot().data.expect("profile created by rename");
-    assert_eq!(profile.id, "amina", "id derives from the session, never invented");
+    let profile = app
+        .observe_profile()
+        .snapshot()
+        .data
+        .expect("profile created by rename");
+    assert_eq!(
+        profile.id, "amina",
+        "id derives from the session, never invented"
+    );
     assert_eq!(profile.name, "Bello");
 }

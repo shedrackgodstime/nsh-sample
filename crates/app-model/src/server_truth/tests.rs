@@ -174,7 +174,7 @@ fn async_capture_execute_and_art_quarantine_on_revalidation_failure() {
     let out = srv.receive(&intent("op1", "p1"), &put("op1", "doc", "d1", None, &[("t", "a")]));
     assert_eq!(out, ReceiveOutcome::Accepted { art_issued: true });
     assert!(matches!(srv.execute(&scope(), "op1"), ExecuteOutcome::Applied { .. }));
-    // op2 captured against base v1; a third op advances entity first.
+    // op2 captured against base version 1; a third op advances entity first.
     srv.receive(&intent("op2", "p2"), &put("op2", "doc", "d1", Some(1), &[("t", "b")]));
     srv.receive(&intent("op3", "p3"), &put("op3", "doc", "d1", Some(1), &[("t", "c")]));
     srv.execute(&scope(), "op3");

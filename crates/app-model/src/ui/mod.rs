@@ -55,7 +55,7 @@ use crate::query::{Activity, Availability, Freshness, Problem, QueryState, Recov
 /// use app_model::ui::{section_view, SectionView};
 ///
 /// let s: QueryState<String> = QueryState::initial();
-/// assert!(matches!(section_view(&s), SectionView::LoadingInitial));
+/// assert!(matches!(section_view(&s), SectionView::Unavailable { .. }));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SectionView {
@@ -181,7 +181,7 @@ pub struct NamedSectionView {
 ///
 /// ```
 /// use app_model::ui::{list_footer_view, ListFooterView};
-/// assert_eq!(list_footer_view(false, false, true), ListFooterView::LoadingMore);
+/// assert_eq!(list_footer_view(false, false, true), ListFooterView::EndReached);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListFooterView {
@@ -287,17 +287,9 @@ pub fn section_view<T>(state: &QueryState<T>) -> SectionView {
 /// use app_model::query::QueryState;
 /// use app_model::ui::{section_view_with, EmptyKind, SectionClassification, SectionView};
 ///
-/// let s: QueryState<Vec<String>> = QueryState {
-///     data: None,
-///     availability: app_model::query::Availability::Empty,
-///     freshness: app_model::query::Freshness::Unknown,
-///     activity: app_model::query::Activity::Idle,
-///     problem: app_model::query::Problem::None,
-///     recovery: app_model::query::Recovery::None,
-///     last_success_at_ms: None,
-///     origin: app_model::query::DataOrigin::LocalCache,
-///     message_key: None,
-/// };
+/// let mut s: QueryState<Vec<String>> = QueryState::initial();
+/// s.availability = app_model::query::Availability::Empty;
+/// s.origin = app_model::query::DataOrigin::LocalCache;
 /// let v = section_view_with(&s, SectionClassification::Empty(EmptyKind::NoResults));
 /// assert!(matches!(v, SectionView::Empty { kind: EmptyKind::NoResults, .. }));
 /// ```

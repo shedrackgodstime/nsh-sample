@@ -96,25 +96,25 @@ export function Diagnostics(props: { onClose: () => void }) {
         <View class="gap-2 rounded-lg border border-border p-3">
           <Text class="font-semibold text-foreground">Current query state</Text>
           <Text class="text-sm text-muted-foreground">
-            Profile: {profile().status}
+            Profile: {profile().availability}
           </Text>
-          <If when={profile().error != null}>
-            <Text class="text-sm text-destructive">{profile().error}</Text>
-          </If>
           <Text class="text-sm text-muted-foreground">
-            Lessons: {lessons().status}
+            Problem: {profile().problem}
           </Text>
-          <If when={lessons().error != null}>
-            <Text class="text-sm text-destructive">{lessons().error}</Text>
-          </If>
           <Text class="text-sm text-muted-foreground">
-            Bookmarks: {bookmarks().status}
+            Lessons: {lessons().availability}
           </Text>
-          <If when={bookmarks().error != null}>
-            <Text class="text-sm text-destructive">{bookmarks().error}</Text>
-          </If>
           <Text class="text-sm text-muted-foreground">
-            Connectivity: {connectivity().data?.label ?? connectivity().status}
+            Problem: {lessons().problem}
+          </Text>
+          <Text class="text-sm text-muted-foreground">
+            Bookmarks: {bookmarks().availability}
+          </Text>
+          <Text class="text-sm text-muted-foreground">
+            Problem: {bookmarks().problem}
+          </Text>
+          <Text class="text-sm text-muted-foreground">
+            Connectivity: {connectivity().data?.label ?? connectivity().availability}
           </Text>
           <If when={push().data?.token != null}>
             <Text class="text-sm text-muted-foreground">

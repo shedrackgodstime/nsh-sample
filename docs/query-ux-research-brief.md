@@ -54,7 +54,7 @@ Consistent patterns:
 
 ## Design directions to research/decide next (not decisions)
 
-- **QueryState v2 shape (candidate):** split `dataAvailability` (none/empty/some/partial) + `freshness` (fresh/stale/unknown) + `activity` (idle/loading/refreshing/syncing) + `connectivity` (online/offline/unknown, or host-classified) + `problem` (none / typed user-safe problem with recovery policy). Keep raw diagnostic out of snapshot.
+- **Query-state shape (candidate):** split `dataAvailability` (none/empty/some/partial) + `freshness` (fresh/stale/unknown) + `activity` (idle/loading/refreshing/syncing) + `connectivity` (online/offline/unknown, or host-classified) + `problem` (none / typed user-safe problem with recovery policy). Keep raw diagnostic out of snapshot.
 - **User-safe problem taxonomy:** e.g. `None | NeedsConnectionForAction | ContentUnavailableOffline | RefreshDeferred | SyncPending | ActionNeedsAttention | InternalRecoverable` (names TBD) mapped to copy/behavior rules; raw error only in logs.
 - **Recovery policy enum, not `can_retry`:** `NoAction | AutoWhenOnline | PullToRefresh | UserInitiatedSafeRetry | Contact/SupportPath | PaymentConnectivityGate` (TBD) with "retry button forbidden by default for content screens".
 - **Freshness metadata:** `last_success_at_ms`, `origin` (local cache / remote / seed), `stale_reason` optional.
@@ -67,6 +67,6 @@ Consistent patterns:
 
 1. Screen/state matrix for core surfaces (feed/list/detail/editor/payment/settings) with exact allowed UI per state.
 2. Copy/tone rules: banned words/patterns ("error", "retry", raw codes) and approved offline/connectivity phrasing.
-3. QueryState v2 proposal + migration map from current `QueryState`/`ReadinessSnapshot`/delivery states.
+3. Query-state proposal + migration map from current query/readiness/delivery states.
 4. Prewarm/bootstrap data-budget plan (what is cached before login/first scope).
 5. Conformance tests: "stale data not blanked on refresh failure", "no raw error string reaches snapshot", "offline cold miss renders calm state", "payment connectivity gate only where required".

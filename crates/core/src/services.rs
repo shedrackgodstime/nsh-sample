@@ -29,9 +29,7 @@ impl<S: Store> AppCore<S> {
     pub fn sign_in(&self, display_name: &str) -> AppResult<()> {
         let name = display_name.trim();
         if name.is_empty() {
-            return Err(AppError::Validation(
-                "name must not be empty".to_string(),
-            ));
+            return Err(AppError::Validation("name must not be empty".to_string()));
         }
         self.repo.put_session(&Session {
             user_id: name.to_lowercase(),
@@ -51,9 +49,7 @@ impl<S: Store> AppCore<S> {
         // shows the returned message verbatim. Stored trimmed.
         let name = profile.name.trim();
         if name.is_empty() {
-            return Err(AppError::Validation(
-                "name must not be empty".to_string(),
-            ));
+            return Err(AppError::Validation("name must not be empty".to_string()));
         }
         Ok(self.repo.save_profile(&Profile {
             id: profile.id.clone(),
@@ -67,10 +63,7 @@ impl<S: Store> AppCore<S> {
     /// callers are refused like every other write.
     pub fn rename_profile(&self, name: &str) -> AppResult<()> {
         require_signed_in(self)?;
-        let session = self
-            .repo
-            .get_session()?
-            .ok_or(AppError::NotSignedIn)?;
+        let session = self.repo.get_session()?.ok_or(AppError::NotSignedIn)?;
         self.save_profile(&Profile {
             id: session.user_id,
             name: name.to_string(),
@@ -88,7 +81,8 @@ impl<S: Store> AppCore<S> {
             })
             .map_err(AppError::QueryFailed)?
             .ok_or_else(|| AppError::LessonNotFound(lesson_id.to_string()))?;
-        self.repo.save_bookmark(&Bookmark::for_lesson(&view.lesson))?;
+        self.repo
+            .save_bookmark(&Bookmark::for_lesson(&view.lesson))?;
         Ok(())
     }
 
@@ -114,7 +108,8 @@ impl<S: Store> AppCore<S> {
             self.repo.remove_bookmark(lesson_id)?;
             Ok(false)
         } else {
-            self.repo.save_bookmark(&Bookmark::for_lesson(&view.lesson))?;
+            self.repo
+                .save_bookmark(&Bookmark::for_lesson(&view.lesson))?;
             Ok(true)
         }
     }

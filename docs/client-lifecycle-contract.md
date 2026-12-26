@@ -78,7 +78,7 @@ demand fetch, synchronization, refresh, maintenance) are
 universal taxonomy: applications define their own work types
 under identical lifecycle semantics (§7.4). Advanced
 workflow/durable-execution machinery is an optional capability
-tier (§16), never a v1 requirement.
+tier (§16), never a baseline conformance requirement.
 
 ## 3. Subjects and identities
 
@@ -142,7 +142,7 @@ scope may be re-established (new generation) under §6.2 rules.
 
 Scope hierarchy: logical identity, generation, and closure
 semantics are defined now (§6); parent–child propagation is a
-**future extension, excluded from v1 conformance** (§16). V1
+**future extension, excluded from baseline conformance** (§16). Baseline
 scopes are flat, matching Module 5's namespace+generation.
 
 ## 4. The coordinator ownership boundary (non-bypassable)
@@ -749,7 +749,7 @@ blind replay.
 
 | Tier | Capabilities |
 |---|---|
-| **Core (v1 conformance)** | Four subjects; basic dependencies (ALL), explicit eligibility (§9), orthogonal scheduling status (§10), attempt-vs-work outcomes, supervision basics, cancellation semantics, semantic fencing guarantee (§11), durable recovery + reconciliation (§12), definition-version compatibility (§7.3), flat scopes with closure policies. Core conformance requires the *implementation* to correctly support declared durability guarantees including durable obligations (§8); it does NOT require every application or work definition to use durable obligations — ephemeral-only applications conform without persistence machinery they never declare |
+| **Core (baseline conformance)** | Four subjects; basic dependencies (ALL), explicit eligibility (§9), orthogonal scheduling status (§10), attempt-vs-work outcomes, supervision basics, cancellation semantics, semantic fencing guarantee (§11), durable recovery + reconciliation (§12), definition-version compatibility (§7.3), flat scopes with closure policies. Core conformance requires the *implementation* to correctly support declared durability guarantees including durable obligations (§8); it does NOT require every application or work definition to use durable obligations — ephemeral-only applications conform without persistence machinery they never declare |
 | **Optional** | ANY-deps, coalescing/join equivalence, periodic scheduling + missed-occurrence policies, concurrency limits, status-query reconciliation for external outcomes |
 | **Advanced** | Threshold dependencies, deadline scheduling, fairness aging, distributed fencing/leases, durable-workflow replay, hierarchical scopes (§3) |
 
