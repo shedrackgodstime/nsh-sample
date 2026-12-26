@@ -292,6 +292,12 @@ struct ObsInner<T> {
     /// (0 = unscoped/legacy). Stamped atomically with the swap in
     /// `swap_in_scoped`; read by `snapshot_scoped`.
     scope_generation: u64,
+    /// Token-bound record of the last activation (pending swap) of
+    /// this query (Module 8 §8). Written in the same lock
+    /// acquisition as the token check and swap in
+    /// `activate_pending*`; cleared by scoped resets. The
+    /// `swap_and_notify` paths never write it.
+    last_activation: Option<ActivationRecord>,
     #[cfg(feature = "tokio-watch")]
     watch: tokio::sync::watch::Sender<QueryState<T>>,
 }
@@ -399,6 +405,112 @@ fn next_from<T: Clone>(
     }
 }
 
+/// Swap under an already-held lock (frozen `swap_in` semantics).
+/// When `activation_token` is `Some` (the pending-activation path),
+/// records `last_activation` in this same lock acquisition: with
+/// the sequence assigned by this swap, or with the unchanged
+/// `latest_seq` when the swap is suppressed as equal-state. The
+/// `swap_and_notify` paths pass `None` and record nothing.
+fn swap_locked<T>(
+    inner: &mut ObsInner<T>,
+    next: QueryState<T>,
+    activation_token: Option<u64>,
+) -> Option<Notification<T>>
+where
+    T: Clone + PartialEq,
+{
+    if next == inner.state {
+        if let Some(token) = activation_token {
+            inner.last_activation = Some(ActivationRecord {
+                token,
+                seq: inner.latest_seq,
+                scope_generation: inner.scope_generation,
+            });
+        }
+        return None;
+    }
+    inner.seq_counter += 1;
+    inner.latest_seq = inner.seq_counter;
+    let seq = inner.seq_counter;
+    inner.state = next;
+    if let Some(token) = activation_token {
+        inner.last_activation = Some(ActivationRecord {
+            token,
+            seq,
+            scope_generation: inner.scope_generation,
+        });
+    }
+    let listeners = inner.listeners.iter().map(|(_, l)| l.clone()).collect();
+    Some((seq, inner.state.clone(), listeners))
+}
+
+/// Scoped swap under an already-held lock (frozen
+/// `swap_in_scoped` semantics): scope-expected mismatch suppresses
+/// and records nothing; equal-state with the stamp already current
+/// suppresses but (on the activation path) still records with the
+/// unchanged `latest_seq`.
+fn swap_scoped_locked<T>(
+    inner: &mut ObsInner<T>,
+    next: QueryState<T>,
+    expected: u64,
+    stamp: u64,
+    activation_token: Option<u64>,
+) -> Option<Notification<T>>
+where
+    T: Clone + PartialEq,
+{
+    if inner.scope_generation != expected {
+        return None;
+    }
+    if next == inner.state && inner.scope_generation == stamp {
+        if let Some(token) = activation_token {
+            inner.last_activation = Some(ActivationRecord {
+                token,
+                seq: inner.latest_seq,
+                scope_generation: stamp,
+            });
+        }
+        return None;
+    }
+    inner.seq_counter += 1;
+    inner.latest_seq = inner.seq_counter;
+    let seq = inner.seq_counter;
+    inner.state = next;
+    inner.scope_generation = stamp;
+    if let Some(token) = activation_token {
+        inner.last_activation = Some(ActivationRecord {
+            token,
+            seq,
+            scope_generation: stamp,
+        });
+    }
+    let listeners = inner.listeners.iter().map(|(_, l)| l.clone()).collect();
+    Some((seq, inner.state.clone(), listeners))
+}
+
+/// Token-bound record of the last activation (swap) of a query:
+/// the pending generation token that activation consumed, the
+/// load sequence it published, and its scope stamp. `None` before
+/// the first activation / after a scoped reset (Module 8 §8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivationRecord {
+    pub token: u64,
+    pub seq: u64,
+    pub scope_generation: u64,
+}
+
+/// Atomic finisher sample of a query (Module 8 §8): state, scope
+/// stamp, load sequence, current load token, and the last
+/// activation record, all read under one lock acquisition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FinisherSample<T> {
+    pub state: QueryState<T>,
+    pub scope_generation: u64,
+    pub seq: u64,
+    pub current_token: u64,
+    pub activation: Option<ActivationRecord>,
+}
+
 impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     pub fn new() -> Self {
         Self {
@@ -413,6 +525,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 next_id: 0,
                 listeners: Vec::new(),
                 scope_generation: 0,
+                last_activation: None,
                 #[cfg(feature = "tokio-watch")]
                 watch: tokio::sync::watch::Sender::new(QueryState::initial()),
             })),
@@ -466,6 +579,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
             inner.pending = None;
+            inner.last_activation = None;
             inner.scope_generation = stamp_generation;
             if inner.state == initial {
                 None
@@ -496,12 +610,60 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         (inner.state.clone(), inner.scope_generation)
     }
 
+    /// Finisher sampling surface (Module 8 §8): one lock
+    /// acquisition reads state + scope stamp + load sequence +
+    /// current load token + last activation record.
+    pub fn finisher_sample(&self) -> FinisherSample<T> {
+        let inner = lock(&self.inner);
+        FinisherSample {
+            state: inner.state.clone(),
+            scope_generation: inner.scope_generation,
+            seq: inner.latest_seq,
+            current_token: inner.generation,
+            activation: inner.last_activation,
+        }
+    }
+
+    /// Handle-less variant (Module 8 §8): `declared` is invoked
+    /// while the query lock is held, so the returned stamp is
+    /// atomic with the snapshot w.r.t. query swaps. Precondition:
+    /// `declared` must not touch this same query (the lock is a
+    /// non-reentrant std `Mutex`; a sampler re-reading the query
+    /// deadlocks) — it may only read the independent declared
+    /// source.
+    pub fn finisher_sample_with_declared(
+        &self,
+        declared: &dyn Fn() -> u64,
+    ) -> (FinisherSample<T>, u64) {
+        let inner = lock(&self.inner);
+        let stamp = declared();
+        let sample = FinisherSample {
+            state: inner.state.clone(),
+            scope_generation: inner.scope_generation,
+            seq: inner.latest_seq,
+            current_token: inner.generation,
+            activation: inner.last_activation,
+        };
+        (sample, stamp)
+    }
+
+    /// Current-token polling surface (Module 8 §8): the current
+    /// load generation. Distinct from the activation record.
+    pub fn current_load_generation(&self) -> u64 {
+        lock(&self.inner).generation
+    }
+
     /// Scoped swap (composition §6.5): install `next` only if the
     /// query's current scope generation still equals `expected`;
     /// stamp the new state with `stamp`. Returns the notification
     /// to dispatch, or `None` if suppressed (stale scope) or
     /// unchanged. The check, stamp, and swap happen under one lock
     /// acquisition — there is no check-then-swap window.
+    // Retained crate-internal swap primitive. The activation path
+    // (`activate_pending_scoped`) uses `swap_scoped_locked` directly
+    // under its token-check lock so check+swap+record are atomic;
+    // this wrapper locks separately and records nothing.
+    #[allow(dead_code)]
     pub(crate) fn swap_in_scoped(
         &self,
         next: QueryState<T>,
@@ -510,19 +672,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     ) -> Option<Notification<T>> {
         let notification = {
             let mut inner = lock(&self.inner);
-            if inner.scope_generation != expected {
-                return None;
-            }
-            if next == inner.state && inner.scope_generation == stamp {
-                return None;
-            }
-            inner.seq_counter += 1;
-            inner.latest_seq = inner.seq_counter;
-            let seq = inner.seq_counter;
-            inner.state = next;
-            inner.scope_generation = stamp;
-            let listeners = inner.listeners.iter().map(|(_, l)| l.clone()).collect();
-            (seq, inner.state.clone(), listeners)
+            swap_scoped_locked(&mut inner, next, expected, stamp, None)?
         };
         self.mirror_watch(&notification.1);
         Some(notification)
@@ -643,15 +793,21 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     }
 
     pub(crate) fn activate_pending(&self) -> Option<Notification<T>> {
-        let next = {
+        // Token check, swap, and activation record in one lock
+        // acquisition (Module 8 §8/C2). Pending is taken (and
+        // dropped) on token mismatch; an equal-state suppression
+        // records the activation before returning `None`.
+        // `mirror_watch` stays outside the lock, as frozen.
+        let notification = {
             let mut inner = lock(&self.inner);
             let (generation_token, next) = inner.pending.take()?;
             if generation_token != inner.generation {
                 return None;
             }
-            next
+            swap_locked(&mut inner, next, Some(generation_token))?
         };
-        self.swap_in(next)
+        self.mirror_watch(&notification.1);
+        Some(notification)
     }
 
     /// Scoped activation (composition §6.5): like `activate_pending`,
@@ -665,7 +821,13 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         expected_generation: u64,
         stamp_generation: u64,
     ) -> Option<Notification<T>> {
-        let next = {
+        // Token check, scope check, swap, and activation record in
+        // one lock acquisition (Module 8 §8/C2). Pending is taken
+        // (and dropped, recording nothing) on token or scoped
+        // expected-generation mismatch; an equal-state suppression
+        // records before returning `None`. `mirror_watch` stays
+        // outside the lock, as frozen.
+        let notification = {
             let mut inner = lock(&self.inner);
             let (generation_token, next) = inner.pending.take()?;
             if generation_token != inner.generation {
@@ -674,23 +836,22 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
             if inner.scope_generation != expected_generation {
                 return None;
             }
-            next
+            swap_scoped_locked(
+                &mut inner,
+                next,
+                expected_generation,
+                stamp_generation,
+                Some(generation_token),
+            )?
         };
-        self.swap_in_scoped(next, expected_generation, stamp_generation)
+        self.mirror_watch(&notification.1);
+        Some(notification)
     }
 
     fn swap_in(&self, next: QueryState<T>) -> Option<Notification<T>> {
         let notification = {
             let mut inner = lock(&self.inner);
-            if next == inner.state {
-                return None;
-            }
-            inner.seq_counter += 1;
-            inner.latest_seq = inner.seq_counter;
-            let seq = inner.seq_counter;
-            inner.state = next;
-            let listeners = inner.listeners.iter().map(|(_, l)| l.clone()).collect();
-            (seq, inner.state.clone(), listeners)
+            swap_locked(&mut inner, next, None)?
         };
         self.mirror_watch(&notification.1);
         Some(notification)

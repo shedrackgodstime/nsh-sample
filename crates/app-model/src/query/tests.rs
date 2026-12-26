@@ -968,3 +968,279 @@ fn tokio_watch_rapid_swaps_coalesce_to_latest_for_receiver() {
     let mut changed_again = Box::pin(rx.changed());
     assert!(matches!(poll_once(&mut changed_again), Poll::Pending));
 }
+
+// Module 8 WP0 gate (design §8): finisher sampling surface,
+// current-token polling, and same-lock activation recording.
+
+#[test]
+fn finisher_sample_equal_state_activation_records_token_with_unchanged_seq() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    let first = q.finisher_sample();
+    assert_eq!(first.state.data.as_deref(), Some("v1"));
+    assert_eq!(first.seq, 1);
+    assert_eq!(first.current_token, 1);
+    assert_eq!(
+        first.activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 0
+        })
+    );
+
+    // Identical reload: swap suppressed as equal-state (no seq
+    // bump, no notification), but the activation is recorded with
+    // the reload's compute token and the unchanged seq.
+    manager.load(&q);
+    let second = q.finisher_sample();
+    assert_eq!(second.state.data.as_deref(), Some("v1"));
+    assert_eq!(second.seq, 1);
+    assert_eq!(second.current_token, 2);
+    assert_eq!(
+        second.activation,
+        Some(ActivationRecord {
+            token: 2,
+            seq: 1,
+            scope_generation: 0
+        })
+    );
+}
+
+#[test]
+fn finisher_sample_scope_suppressed_activation_records_nothing() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    q.set_scope_generation(5);
+    q.compute_next(Ok(Some("v2".to_string())), None);
+    // Expected-generation mismatch: pending taken and dropped,
+    // nothing recorded, state untouched.
+    assert!(q.activate_pending_scoped(0, 0).is_none());
+    let sample = q.finisher_sample();
+    assert_eq!(sample.state.data.as_deref(), Some("v1"));
+    assert_eq!(sample.scope_generation, 5);
+    assert_eq!(sample.current_token, 2);
+    assert_eq!(
+        sample.activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 0
+        })
+    );
+    // Pending was dropped, not left behind.
+    assert!(q.activate_pending().is_none());
+}
+
+#[test]
+fn scoped_equal_state_new_stamp_activation_records_new_seq_and_stamp() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial_scoped(0, 1);
+    assert_eq!(
+        q.finisher_sample().activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 1
+        })
+    );
+    // Same value, new stamp: not suppressed — seq bumps and the
+    // activation records the new stamp.
+    q.compute_next(Ok(Some("v1".to_string())), None);
+    assert!(q.activate_pending_scoped(1, 2).is_some());
+    let sample = q.finisher_sample();
+    assert_eq!(sample.scope_generation, 2);
+    assert_eq!(sample.seq, 2);
+    assert_eq!(
+        sample.activation,
+        Some(ActivationRecord {
+            token: 2,
+            seq: 2,
+            scope_generation: 2
+        })
+    );
+}
+
+#[test]
+fn refresh_path_activation_token_is_reload_compute_token() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    // refresh(): begin_refresh takes token 2 (dropped on the
+    // success limb); the reload's compute_next takes token 3 and
+    // its activation is what gets recorded.
+    manager
+        .refresh(
+            &q,
+            || Ok("v2".to_string()),
+            |src: &Source, value: &String| {
+                src.set("k", value);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let sample = q.finisher_sample();
+    assert_eq!(sample.state.data.as_deref(), Some("v2"));
+    assert!(!sample.state.refreshing);
+    assert_eq!(sample.current_token, 3);
+    assert_eq!(
+        sample.activation,
+        Some(ActivationRecord {
+            token: 3,
+            seq: sample.seq,
+            scope_generation: 0
+        })
+    );
+    assert_eq!(
+        sample.activation.unwrap().token,
+        q.current_load_generation()
+    );
+}
+
+#[test]
+fn begin_and_fail_refresh_do_not_record_activation() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    let token = q.begin_refresh();
+    assert_eq!(
+        q.finisher_sample().activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 0
+        }),
+        "swap_and_notify (begin_refresh) records no activation"
+    );
+    q.fail_refresh(token, "offline".to_string());
+    let sample = q.finisher_sample();
+    assert_eq!(
+        sample.activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 0
+        }),
+        "swap_and_notify (fail_refresh) records no activation"
+    );
+    assert_eq!(sample.state.error.as_deref(), Some("offline"));
+}
+
+#[test]
+fn activate_pending_token_mismatch_drops_pending_and_records_nothing() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    q.compute_next(Ok(Some("v2".to_string())), None); // pending token 2
+    let _refresh_token = q.begin_refresh(); // generation now 3
+    assert!(q.activate_pending().is_none());
+    let sample = q.finisher_sample();
+    assert_eq!(sample.current_token, 3);
+    assert_eq!(
+        sample.activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 0
+        })
+    );
+    assert!(q.activate_pending().is_none(), "pending was dropped");
+}
+
+#[test]
+fn reset_to_initial_deferred_clears_activation_record() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    assert!(q.finisher_sample().activation.is_some());
+    let _notification = q.reset_to_initial_deferred(9);
+    let sample = q.finisher_sample();
+    assert_eq!(sample.activation, None);
+    assert_eq!(sample.scope_generation, 9);
+    assert_eq!(sample.state.status, Status::Unresolved);
+}
+
+#[test]
+fn current_load_generation_polling_returns_current_token() {
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    assert_eq!(q.current_load_generation(), 0);
+    assert_eq!(q.finisher_sample().current_token, 0);
+    assert_eq!(q.finisher_sample().activation, None);
+    manager.load(&q);
+    assert_eq!(q.current_load_generation(), 1);
+    assert_eq!(q.finisher_sample().current_token, 1);
+    manager.load(&q);
+    assert_eq!(q.current_load_generation(), 2);
+    assert_eq!(q.finisher_sample().current_token, 2);
+}
+
+#[test]
+fn finisher_sample_with_declared_returns_atomic_stamp_and_sample() {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    let (source, _bus, manager) = setup();
+    source.set("k", "v1");
+    let q = manager.observe(ValueQuery {
+        key_name: "k",
+        dep: Key::A,
+    });
+    manager.load_initial();
+    let declared = Arc::new(AtomicU64::new(42));
+    let source_cell = declared.clone();
+    let (sample, stamp) =
+        q.finisher_sample_with_declared(&move || source_cell.load(AtomicOrdering::SeqCst));
+    assert_eq!(stamp, 42);
+    assert_eq!(sample.state.data.as_deref(), Some("v1"));
+    assert_eq!(sample.seq, 1);
+    assert_eq!(sample.current_token, q.current_load_generation());
+    assert_eq!(
+        sample.activation,
+        Some(ActivationRecord {
+            token: 1,
+            seq: 1,
+            scope_generation: 0
+        })
+    );
+    declared.store(43, AtomicOrdering::SeqCst);
+    let source_cell = declared.clone();
+    let (sample2, stamp2) =
+        q.finisher_sample_with_declared(&move || source_cell.load(AtomicOrdering::SeqCst));
+    assert_eq!(stamp2, 43);
+    assert_eq!(sample2.seq, sample.seq);
+    assert_eq!(sample2.activation, sample.activation);
+}
