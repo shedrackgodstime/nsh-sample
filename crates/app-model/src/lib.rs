@@ -6,3 +6,4 @@ pub mod lifecycle;
 pub mod query;
 pub mod readiness;
 pub mod server_truth;
+pub mod ui;

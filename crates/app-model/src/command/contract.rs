@@ -56,12 +56,28 @@ pub enum CommandFailureKind {
     Internal,
 }
 
+/// Typed failure problem (generic, no raw UI error).
+///
+/// # Why
+///
+/// UI needs to render calm, typed states (e.g. connectivity required) without
+/// parsing machine code strings. Codes remain for diagnostics/logging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandProblem {
+    None,
+    ConnectivityRequired,
+    NeedsReview,
+    UnknownRecoverable,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandFailure {
     pub command: CommandId,
     pub kind: CommandFailureKind,
     /// Stable machine code; not UI copy.
     pub code: &'static str,
+    /// Typed UI/problem classification.
+    pub problem: CommandProblem,
 }
 
 impl CommandFailure {
@@ -70,6 +86,7 @@ impl CommandFailure {
             command,
             kind: CommandFailureKind::LocalCommitFailed,
             code,
+            problem: CommandProblem::UnknownRecoverable,
         }
     }
     pub fn internal(command: CommandId, code: &'static str) -> Self {
@@ -77,7 +94,12 @@ impl CommandFailure {
             command,
             kind: CommandFailureKind::Internal,
             code,
+            problem: CommandProblem::UnknownRecoverable,
         }
+    }
+    pub fn with_problem(mut self, problem: CommandProblem) -> Self {
+        self.problem = problem;
+        self
     }
 }
 
@@ -130,12 +152,32 @@ pub enum CommandOutcome {
     Failed(CommandFailure),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandUiHint {
+    Success,
+    RejectedActionable,
+    RejectedPrecondition,
+    FailedRecoverable,
+}
+
 impl CommandOutcome {
     pub fn is_committed(&self) -> bool {
         matches!(self, CommandOutcome::Committed { .. })
     }
     pub fn is_rejected(&self) -> bool {
         matches!(self, CommandOutcome::Rejected(_))
+    }
+
+    /// Structural UI hint (no raw error, no retry policy).
+    pub fn ui_hint(&self) -> CommandUiHint {
+        match self {
+            CommandOutcome::Committed { .. } => CommandUiHint::Success,
+            CommandOutcome::Rejected(r) => match r.kind {
+                RejectionKind::Actionable => CommandUiHint::RejectedActionable,
+                RejectionKind::Preconditions => CommandUiHint::RejectedPrecondition,
+            },
+            CommandOutcome::Failed(_) => CommandUiHint::FailedRecoverable,
+        }
     }
 }
 

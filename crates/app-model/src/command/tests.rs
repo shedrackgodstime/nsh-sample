@@ -429,3 +429,17 @@ fn delivery_failure_after_commit_does_not_change_outcome() {
         }
     );
 }
+
+
+#[test]
+fn ui_hint_maps_outcomes_without_raw_errors() {
+    use super::contract::{CommandFailure, CommandId, CommandOutcome, CommandUiHint, DeliveryState, LocalCommit, Rejection};
+    let ok = CommandOutcome::Committed { command: CommandId("c"), commit: LocalCommit::Committed, delivery: DeliveryState::NotNeeded };
+    assert_eq!(ok.ui_hint(), CommandUiHint::Success);
+    let rej = CommandOutcome::Rejected(Rejection::precondition(CommandId("c"), "stale_scope"));
+    assert_eq!(rej.ui_hint(), CommandUiHint::RejectedPrecondition);
+    let rej2 = CommandOutcome::Rejected(Rejection::actionable(CommandId("c"), "bad_input"));
+    assert_eq!(rej2.ui_hint(), CommandUiHint::RejectedActionable);
+    let failed = CommandOutcome::Failed(CommandFailure::local_commit(CommandId("c"), "local_commit_failed"));
+    assert_eq!(failed.ui_hint(), CommandUiHint::FailedRecoverable);
+}
