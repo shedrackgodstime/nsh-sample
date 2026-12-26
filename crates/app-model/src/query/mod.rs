@@ -1515,6 +1515,13 @@ where
     /// Hosts that know they are offline should gate before calling
     /// this (or use `begin_refresh` + `fail_refresh_no_retry`), so an
     /// auto-recovered failure does not incorrectly offer manual retry.
+    ///
+    /// Migration note (M8 fetch-timing contract v0): this is a
+    /// direct fetch trigger outside M8 admission/budget/episode/
+    /// single-authority. Product fetch orchestration must enter via
+    /// Module 8; keep this for tests/migration only, not new product
+    /// paths. Prefer M8-driven arm execution + M1 state primitives.
+    #[deprecated(note = "migration-only: route product fetch through M8; use begin_refresh/fail_refresh or M8 arm execution")]
     pub fn refresh<T, F, C>(
         &self,
         query: &ObservableQuery<T>,
