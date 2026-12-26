@@ -8,18 +8,15 @@
 //! change source (usually `ChangeBus`, or their own commit notifications
 //! via `ChangeSource`).
 //!
-//! Frozen snapshot semantics (v1):
+//! Snapshot contract (v2, only path):
+//! - `data` + `availability` (`None|Empty|Partial|Full`)
+//! - `freshness` (`Fresh|Stale|Unknown`)
+//! - `activity` (`Idle|LoadingInitial|Refreshing|Warming|SyncingLocal`)
+//! - `problem` (`None|OfflineNoLocalData|RefreshDeferred|LoadDeferred|...`)
+//! - `recovery` (`None|AutoWhenOnline|ConnectivityRequired|UserActionSafe`)
 //!
-//! | status      | data       | refreshing | error      | meaning                              |
-//! |-------------|------------|------------|------------|--------------------------------------|
-//! | `Unresolved`| none       | false      | none       | load never ran                       |
-//! | `Loading`   | none       | true       | none       | load/refresh running, no outcome yet |
-//! | `Ready`     | some       | either     | opt. msg   | usable value (empty list counts)     |
-//! | `Empty`     | none       | either     | opt. msg   | load ran, authoritatively nothing    |
-//! | `Error`     | none       | false      | some       | load failed, nothing usable exists   |
-//!
-//! `can_retry` is true only for `Error` outcomes with no usable data,
-//! unless explicitly suppressed (offline-gated failures auto-recover).
+//! Invariants: no raw error strings in snapshots, no retry-button affordance,
+//! usable data is never blanked by refresh failure, offline is a normal state.
 //!
 //! Host contract:
 //! - `Query::execute` is a pure read of the source. It must not commit,
@@ -29,9 +26,8 @@
 //!   may read snapshots, subscribe to the same query, and load/publish
 //!   *other* queries, but must not synchronously reload/publish the
 //!   same query (its delivery lock is held; defer such writes).
-//! - Offline gating is the host's responsibility around `refresh`:
-//!   a known-offline attempt should use `begin_refresh` +
-//!   `fail_refresh_no_retry` instead of offering manual retry.
+//! - Refresh/fetch orchestration is owned by M8; query exposes state
+//!   primitives only (`begin_refresh`, typed `defer_refresh`, load/activate).
 //! - Local subscriptions (`subscribe_local`) own their subscribing
 //!   thread: subscribe, delivery, and drop must happen there. The
 //!   returned handle is intentionally non-`Send` to enforce this.
@@ -44,41 +40,95 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-/// Lifecycle of one section's display state. `refreshing` is a separate
-/// flag: a section with a prior outcome keeps that status while a
-/// refresh runs or fails.
+/// User-safe availability. No raw error strings. No retry affordance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Unresolved,
-    Loading,
-    Ready,
+pub enum Availability {
+    None,
     Empty,
-    Error,
+    Partial,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freshness {
+    Fresh,
+    Stale,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Idle,
+    LoadingInitial,
+    Refreshing,
+    Warming,
+    SyncingLocal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    None,
+    OfflineNoLocalData,
+    RefreshDeferred,
+    LoadDeferred,
+    ContentUnavailable,
+    ActionNeedsConnectivity,
+    SyncNeedsAttention,
+    UnknownRecoverable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    None,
+    AutoWhenOnline,
+    ConnectivityRequired,
+    UserActionSafe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataOrigin {
+    Unknown,
+    Seed,
+    LocalCache,
+    RemoteApplied,
 }
 
 /// Complete, internally consistent snapshot of one query.
+/// This is the ONLY query snapshot shape (no legacy/error-string path).
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct QueryState<T> {
     pub data: Option<T>,
-    pub status: Status,
-    pub refreshing: bool,
-    pub error: Option<String>,
-    pub message: Option<String>,
-    pub can_retry: bool,
+    pub availability: Availability,
+    pub freshness: Freshness,
+    pub activity: Activity,
+    pub problem: Problem,
+    pub recovery: Recovery,
+    pub last_success_at_ms: Option<i64>,
+    pub origin: DataOrigin,
+    pub message_key: Option<String>,
 }
 
 impl<T> QueryState<T> {
     pub fn initial() -> Self {
         Self {
             data: None,
-            status: Status::Unresolved,
-            refreshing: false,
-            error: None,
-            message: None,
-            can_retry: false,
+            availability: Availability::None,
+            freshness: Freshness::Unknown,
+            activity: Activity::Idle,
+            problem: Problem::None,
+            recovery: Recovery::None,
+            last_success_at_ms: None,
+            origin: DataOrigin::Unknown,
+            message_key: None,
         }
     }
+
+    pub fn has_usable_data(&self) -> bool {
+        matches!(self.availability, Availability::Full | Availability::Partial) && self.data.is_some()
+    }
 }
+
 
 /// A named, reusable data read. The same definition runs one-off via
 /// `QueryManager::execute` and maintained via `QueryManager::observe`.
@@ -358,16 +408,6 @@ impl<T> Drop for LocalSubscription<T> {
     }
 }
 
-fn status_after_error<T>(prev: &QueryState<T>) -> Status {
-    if prev.data.is_some() {
-        Status::Ready
-    } else if prev.status == Status::Empty {
-        Status::Empty
-    } else {
-        Status::Error
-    }
-}
-
 fn next_from<T: Clone>(
     prev: &QueryState<T>,
     result: Result<Option<T>, String>,
@@ -376,32 +416,66 @@ fn next_from<T: Clone>(
     match result {
         Ok(Some(v)) => QueryState {
             data: Some(v),
-            status: Status::Ready,
-            refreshing: false,
-            error: None,
-            message: state_message,
-            can_retry: false,
+            availability: Availability::Full,
+            freshness: Freshness::Fresh,
+            activity: Activity::Idle,
+            problem: Problem::None,
+            recovery: Recovery::None,
+            last_success_at_ms: None,
+            origin: DataOrigin::Unknown,
+            message_key: state_message,
         },
         Ok(None) => QueryState {
             data: None,
-            status: Status::Empty,
-            refreshing: false,
-            error: None,
-            message: state_message,
-            can_retry: false,
+            availability: Availability::Empty,
+            freshness: Freshness::Unknown,
+            activity: Activity::Idle,
+            problem: Problem::None,
+            recovery: Recovery::None,
+            last_success_at_ms: None,
+            origin: DataOrigin::Unknown,
+            message_key: state_message,
         },
-        Err(msg) => QueryState {
-            data: prev.data.clone(),
-            status: status_after_error(prev),
-            refreshing: false,
-            error: Some(msg),
-            message: if status_after_error(prev) == Status::Empty {
-                prev.message.clone()
+        Err(_raw) => {
+            // Raw error is intentionally dropped (no dev-facing leak).
+            if prev.has_usable_data() {
+                QueryState {
+                    data: prev.data.clone(),
+                    availability: prev.availability,
+                    freshness: Freshness::Stale,
+                    activity: Activity::Idle,
+                    problem: Problem::RefreshDeferred,
+                    recovery: Recovery::AutoWhenOnline,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: prev.message_key.clone(),
+                }
+            } else if matches!(prev.availability, Availability::Empty) {
+                QueryState {
+                    data: None,
+                    availability: Availability::Empty,
+                    freshness: Freshness::Unknown,
+                    activity: Activity::Idle,
+                    problem: Problem::None,
+                    recovery: Recovery::None,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: prev.message_key.clone(),
+                }
             } else {
-                None
-            },
-            can_retry: prev.data.is_none() && status_after_error(prev) == Status::Error,
-        },
+                QueryState {
+                    data: None,
+                    availability: Availability::None,
+                    freshness: Freshness::Unknown,
+                    activity: Activity::Idle,
+                    problem: Problem::LoadDeferred,
+                    recovery: Recovery::AutoWhenOnline,
+                    last_success_at_ms: None,
+                    origin: DataOrigin::Unknown,
+                    message_key: None,
+                }
+            }
+        }
     }
 }
 
@@ -920,30 +994,50 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         }
     }
 
-    /// Begin a background refresh. Prior `Ready`/`Empty` status (and
-    /// data) is preserved; otherwise the query enters `Loading`.
-    /// Returns the generation token for `fail_refresh`; a superseding
-    /// reload makes a late failure from this token a no-op.
-    pub fn begin_refresh(&self) -> u64 {
+    /// Begin a background refresh. Preserves usable data and marks
+    /// activity as refreshing/loading. Returns a generation token.
+    pub(crate) fn begin_refresh(&self) -> u64 {
         let (token, next) = {
             let mut inner = lock(&self.inner);
             inner.generation += 1;
             let token = inner.generation;
             let prev = &inner.state;
-            let next = QueryState {
-                data: prev.data.clone(),
-                status: match prev.status {
-                    Status::Ready | Status::Empty => prev.status,
-                    _ => Status::Loading,
-                },
-                refreshing: true,
-                error: None,
-                message: match prev.status {
-                    Status::Empty => prev.message.clone(),
-                    Status::Ready => Some("Refreshing".to_string()),
-                    _ => Some("Loading".to_string()),
-                },
-                can_retry: false,
+            let next = if prev.has_usable_data() {
+                QueryState {
+                    data: prev.data.clone(),
+                    availability: prev.availability,
+                    freshness: Freshness::Stale,
+                    activity: Activity::Refreshing,
+                    problem: Problem::None,
+                    recovery: Recovery::None,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: prev.message_key.clone(),
+                }
+            } else if matches!(prev.availability, Availability::Empty) {
+                QueryState {
+                    data: None,
+                    availability: Availability::Empty,
+                    freshness: Freshness::Unknown,
+                    activity: Activity::Refreshing,
+                    problem: Problem::None,
+                    recovery: Recovery::None,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: prev.message_key.clone(),
+                }
+            } else {
+                QueryState {
+                    data: None,
+                    availability: Availability::None,
+                    freshness: Freshness::Unknown,
+                    activity: Activity::LoadingInitial,
+                    problem: Problem::None,
+                    recovery: Recovery::None,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: None,
+                }
             };
             (token, next)
         };
@@ -951,42 +1045,58 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         token
     }
 
-    pub fn fail_refresh(&self, token: u64, message: String) {
-        self.fail_refresh_inner(token, message, None);
-    }
-
-    /// As `fail_refresh`, but suppresses the manual-retry offer for
-    /// failures that auto-recover (e.g. offline-gated refreshes).
-    ///
-    /// Intentionally public in app-model (sample-core keeps it
-    /// crate-internal): generic hosts own connectivity gating outside
-    /// this crate and need the same suppression path.
-    pub fn fail_refresh_no_retry(&self, token: u64, message: String) {
-        self.fail_refresh_inner(token, message, Some(false));
-    }
-
-    fn fail_refresh_inner(&self, token: u64, message: String, can_retry: Option<bool>) {
-        let next = {
-            let inner = lock(&self.inner);
+    /// Typed, non-bypass refresh failure. No raw error string.
+    /// Keeps usable data; degrades calmly.
+    pub(crate) fn defer_refresh(&self, token: u64, problem: Problem, recovery: Recovery) {
+        let notification = {
+            let mut inner = lock(&self.inner);
             if token != inner.generation {
                 return;
             }
-            let prev = &inner.state;
-            QueryState {
-                data: prev.data.clone(),
-                status: status_after_error(prev),
-                refreshing: false,
-                error: Some(message),
-                message: if status_after_error(prev) == Status::Empty {
-                    prev.message.clone()
-                } else {
-                    None
-                },
-                can_retry: can_retry
-                    .unwrap_or(prev.data.is_none() && status_after_error(prev) == Status::Error),
-            }
+            let prev = inner.state.clone();
+            let next = if prev.has_usable_data() {
+                QueryState {
+                    data: prev.data.clone(),
+                    availability: prev.availability,
+                    freshness: Freshness::Stale,
+                    activity: Activity::Idle,
+                    problem,
+                    recovery,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: prev.message_key.clone(),
+                }
+            } else if matches!(prev.availability, Availability::Empty) {
+                QueryState {
+                    data: None,
+                    availability: Availability::Empty,
+                    freshness: Freshness::Unknown,
+                    activity: Activity::Idle,
+                    problem: Problem::None,
+                    recovery: Recovery::None,
+                    last_success_at_ms: prev.last_success_at_ms,
+                    origin: prev.origin,
+                    message_key: prev.message_key.clone(),
+                }
+            } else {
+                QueryState {
+                    data: None,
+                    availability: Availability::None,
+                    freshness: Freshness::Unknown,
+                    activity: Activity::Idle,
+                    problem,
+                    recovery,
+                    last_success_at_ms: None,
+                    origin: prev.origin,
+                    message_key: None,
+                }
+            };
+            swap_locked(&mut inner, next, None)
         };
-        self.swap_and_notify(next);
+        if let Some(notification) = notification {
+            self.mirror_watch(&notification.1);
+            self.dispatch(notification);
+        }
     }
 }
 
@@ -1506,63 +1616,6 @@ where
         }
     }
 
-    /// Background refresh in full: mark refreshing, run `fetch`, on
-    /// success commit through the source (host commit should publish
-    /// change keys; this reloads once more regardless), on failure
-    /// record the message on this query only. `Err` only when the
-    /// commit failed; fetch failure is reported via the snapshot.
-    ///
-    /// Hosts that know they are offline should gate before calling
-    /// this (or use `begin_refresh` + `fail_refresh_no_retry`), so an
-    /// auto-recovered failure does not incorrectly offer manual retry.
-    ///
-    /// Migration note (M8 fetch-timing contract v0): this is a
-    /// direct fetch trigger outside M8 admission/budget/episode/
-    /// single-authority. Product fetch orchestration must enter via
-    /// Module 8; keep this for tests/migration only, not new product
-    /// paths. Prefer M8-driven arm execution + M1 state primitives.
-    #[deprecated(note = "migration-only: route product fetch through M8; use begin_refresh/fail_refresh or M8 arm execution")]
-    pub fn refresh<T, F, C>(
-        &self,
-        query: &ObservableQuery<T>,
-        fetch: F,
-        commit: C,
-    ) -> Result<(), String>
-    where
-        T: Clone + PartialEq + Send + Sync + 'static,
-        F: FnOnce() -> Result<T, String>,
-        C: FnOnce(&S, &T) -> Result<(), String>,
-    {
-        let token = query.begin_refresh();
-        let fetched = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(fetch)) {
-            Ok(r) => r,
-            Err(p) => Err(format!("refresh fetch panicked: {}", panic_message(&p))),
-        };
-        match fetched {
-            Ok(value) => {
-                let committed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    commit(&self.inner.source, &value)
-                })) {
-                    Ok(r) => r,
-                    Err(p) => Err(format!("commit panicked: {}", panic_message(&p))),
-                };
-                match committed {
-                    Ok(()) => {
-                        self.reload_one(query.id());
-                        Ok(())
-                    }
-                    Err(message) => {
-                        query.fail_refresh(token, message.clone());
-                        Err(message)
-                    }
-                }
-            }
-            Err(message) => {
-                query.fail_refresh(token, message);
-                Ok(())
-            }
-        }
-    }
 }
 
 #[cfg(test)]

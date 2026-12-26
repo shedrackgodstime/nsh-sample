@@ -1105,85 +1105,6 @@ fn probe01_scope_race_guard_rejects_stale_command() {
 
 // Probe 6 (stale bootstrap dropped) + probe 8 (account mismatch).
 #[test]
-fn probe06_08_bootstrap_drops_stale_and_mismatch() {
-    let (f, path) = fixture("p06", "tenant-a");
-    // Wrong namespace snapshot -> mismatch, nothing applied.
-    let out = f.composition.bootstrap(
-        &f.handle,
-        &["profile"],
-        &mapper_present,
-        || {
-            Some(RemoteSnapshot {
-                namespace: "tenant-b".into(),
-                generation: f.handle.durable_generation(),
-                revision: 1,
-                sections: vec![("profile".into(), vec![("k".into(), "v".into())])],
-            })
-        },
-        |_| {},
-    );
-    assert_eq!(out, BootstrapOutcome::DroppedMismatch);
-    assert_eq!(f.store.snapshot_section("profile").len(), 0);
-    // Stale generation snapshot -> dropped stale.
-    let out2 = f.composition.bootstrap(
-        &f.handle,
-        &["profile"],
-        &mapper_present,
-        || {
-            Some(RemoteSnapshot {
-                namespace: "tenant-a".into(),
-                generation: f.handle.durable_generation() + 99,
-                revision: 2,
-                sections: vec![("profile".into(), vec![("k".into(), "v".into())])],
-            })
-        },
-        |_| {},
-    );
-    assert_eq!(out2, BootstrapOutcome::DroppedStale);
-    assert_eq!(f.store.snapshot_section("profile").len(), 0);
-    cleanup(&path);
-}
-
-// Probe 7 (torn bootstrap: apply failure rolls back everything).
-#[test]
-fn probe07_torn_bootstrap_rolls_back() {
-    let (f, path) = fixture("p07", "tenant-a");
-    f.store.fail_next_commit();
-    let out = f.composition.bootstrap(
-        &f.handle,
-        &["profile"],
-        &mapper_present,
-        || {
-            Some(RemoteSnapshot {
-                namespace: "tenant-a".into(),
-                generation: f.handle.durable_generation(),
-                revision: 1,
-                sections: vec![("profile".into(), vec![("k".into(), "v".into())])],
-            })
-        },
-        |_| {},
-    );
-    assert_eq!(out, BootstrapOutcome::Failed);
-    assert_eq!(f.store.snapshot_section("profile").len(), 0, "nothing applied");
-    cleanup(&path);
-}
-
-// Probe 9 (offline bootstrap): no baseline -> Blocked; baseline -> Degraded.
-#[test]
-fn probe09_offline_bootstrap_degrades_not_empty() {
-    let (f, path) = fixture("p09", "tenant-a");
-    // No local data, offline fetch -> Blocked (unknown, not empty).
-    let out = f.composition.bootstrap(&f.handle, &["profile"], &mapper_unknown, || None, |_| {});
-    assert_eq!(out, BootstrapOutcome::Blocked);
-    // Seed local baseline, offline -> Degraded with usable data.
-    assert!(save(&f, "seed", "1", "fp-seed", 10).is_committed());
-    let out2 = f.composition.bootstrap(&f.handle, &["profile"], &mapper_present, || None, |_| {});
-    assert_eq!(out2, BootstrapOutcome::Degraded);
-    cleanup(&path);
-}
-
-// Probe 10 (switch retention) + probe 13a/b (claim/initiation guards).
-#[test]
 fn probe10_13_switch_retention_and_guards() {
     let (f, path) = fixture("p10", "tenant-a");
     assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
@@ -1409,31 +1330,6 @@ fn probe13c_initiation_linearization() {
 
 // Probe A2: bootstrap success path reaches Ready with post-apply state.
 #[test]
-fn probe_bootstrap_success_reaches_ready() {
-    let (f, path) = fixture("pbootok", "tenant-a");
-    let out = f.composition.bootstrap(
-        &f.handle,
-        &["profile"],
-        &mapper_present,
-        || {
-            Some(RemoteSnapshot {
-                namespace: "tenant-a".into(),
-                generation: f.handle.durable_generation(),
-                revision: 7,
-                sections: vec![("profile".into(), vec![("name".into(), "amai".into())])],
-            })
-        },
-        |_| {},
-    );
-    assert_eq!(out, BootstrapOutcome::Ready);
-    let rows = f.store.snapshot_section("profile");
-    assert_eq!(rows, vec![("name".to_string(), "amai".to_string())]);
-    assert_eq!(f.composition.readiness_snapshot().phase, app_model::readiness::ReadinessPhase::Ready);
-    cleanup(&path);
-}
-
-// Probe B5: restart rehydration adopts persisted generation without advancing.
-#[test]
 fn probe_rehydration_adopts_persisted_generation() {
     let (f, path) = fixture("p11b", "tenant-a");
     let generation0 = f.handle.durable_generation();
@@ -1522,44 +1418,6 @@ fn repair_b1_nested_transition_rejected_no_deadlock() {
 // lifecycle progress; begin_scope same-namespace after restart is
 // adoption (no advance, records claimable).
 #[test]
-fn repair_b2_rehydration_idempotent_and_adoption() {
-    let (f, path) = fixture("rb2", "tenant-a");
-    let generation0 = f.handle.durable_generation();
-    assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
-    drop(f);
-    let store2 = SqlStore::open(&path);
-    let bus2 = ChangeBus::<Key>::new();
-    let source2 = Arc::new(ProfileSource { store: store2.clone() });
-    let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
-    let _p2 = queries2.observe(ProfileQuery);
-    let comp2 = Composition::new(Arc::new(store2.clone()), queries2, bus2, DeliveryPolicy { max_attempts: 5 });
-    let h1 = comp2.rehydrated_handle().expect("adopt 1");
-    let h2 = comp2.rehydrated_handle().expect("adopt 2 (idempotent)");
-    assert_eq!(h1, h2, "repeated adoption is idempotent");
-    assert_eq!(h1.durable_generation(), generation0);
-    // Lifecycle progress preserved across repeated adoption:
-    // drive bootstrap offline first, then adopt again.
-    let out = comp2.bootstrap(&h1, &["profile"], &mapper_present, || None, |_| {});
-    assert_eq!(out, BootstrapOutcome::Degraded);
-    let _h3 = comp2.rehydrated_handle().expect("adopt 3");
-    assert_eq!(
-        comp2.readiness_snapshot().phase,
-        app_model::readiness::ReadinessPhase::Degraded,
-        "adoption must not erase lifecycle progress"
-    );
-    // begin_scope same namespace = adoption, generation unchanged.
-    let hb = comp2.begin_scope("tenant-a").expect("adopt via begin");
-    assert_eq!(hb.durable_generation(), generation0, "same-namespace begin after restart adopts, never advances");
-    // Pre-restart delivery record still claimable.
-    let claim = comp2.claim_next_guarded(&hb, "w1", 100, 10_000).unwrap().expect("claim");
-    assert!(claim.operation_id.contains("item:x"));
-    cleanup(&path);
-}
-
-// B-3: barrier-synchronized switch between spine pre-check window and
-// claim transaction: stale claim surfaces ScopeStale (not Store),
-// no claim committed.
-#[test]
 fn repair_b3_claim_guard_typed_stale() {
     let (f, path) = fixture("rb3", "tenant-a");
     assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
@@ -1616,33 +1474,6 @@ fn repair_b1_gate_panic_and_concurrent_transitions() {
 }
 
 // Probe 3 strengthened: full restart replay through a fresh manager.
-#[test]
-fn probe03_restart_replay_through_fresh_manager() {
-    let (f, path) = fixture("p03b", "tenant-a");
-    assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
-    drop(f);
-    let store2 = SqlStore::open(&path);
-    let bus2 = ChangeBus::<Key>::new();
-    let source2 = Arc::new(ProfileSource { store: store2.clone() });
-    let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
-    let profile2 = queries2.observe(ProfileQuery);
-    let comp2 = Composition::new(Arc::new(store2.clone()), queries2.clone(), bus2, DeliveryPolicy { max_attempts: 5 });
-    let h = comp2.rehydrated_handle().expect("adopt");
-    // Stamp the adopted generation into this manager's queries so
-    // scoped loads are not suppressed as stale (probe premise fix).
-    comp2.begin_scope("tenant-a").expect("adopt via begin");
-    comp2.bootstrap(&h, &["profile"], &mapper_present, || None, |_| {});
-    let snap = profile2.snapshot();
-    assert!(
-        snap.data.as_ref().map(|v| v.contains(&"x".to_string())).unwrap_or(false),
-        "restart replay must surface committed row: {snap:?}"
-    );
-    cleanup(&path);
-}
-
-// Probe 15/16 constructed races (audit M-4 residue): a bootstrap
-// load and a command publish that BEGIN under gen N but COMPLETE
-// after the switch to N+1 must never become visible.
 #[test]
 fn probe15_16_constructed_publication_races() {
     let (f, path) = fixture("p1516", "tenant-a");
@@ -1810,106 +1641,6 @@ fn mapper_present_or_unknown(outcomes: &[(String, bool)]) -> app_model::readines
 // its records stay claimable. Clearing + re-begin across instances
 // advances monotonically.
 #[test]
-fn repair_r2b2_cross_instance_fencing() {
-    let (f, path) = fixture("rr2b2", "tenant-a");
-    let gen0 = f.handle.durable_generation();
-    assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
-    // Independent second instance: own store handle/connections,
-    // own query manager, same file.
-    let store_b = SqlStore::open(&path);
-    let bus_b = ChangeBus::<Key>::new();
-    let source_b = Arc::new(ProfileSource { store: store_b.clone() });
-    let queries_b = Arc::new(QueryManager::new(source_b, bus_b.clone()));
-    let _pb = queries_b.observe(ProfileQuery);
-    let comp_b = Arc::new(Composition::new(
-        Arc::new(store_b.clone()),
-        queries_b,
-        bus_b,
-        DeliveryPolicy { max_attempts: 5 },
-    ));
-    assert!(comp_b.owner_epoch() > f.composition.owner_epoch(), "B claimed a newer epoch");
-    // A is fenced: adoption refuses.
-    assert!(f.composition.rehydrated_handle().is_none(), "fenced instance cannot adopt");
-    // A execute: typed stale_scope, zero writes.
-    let out_a = f.composition.execute(
-        &SaveItem { id: "z".into(), value: "9".into() },
-        &(),
-        "fp-z",
-        &f.handle,
-        20,
-        vec![Key::Values],
-        None,
-    );
-    assert_eq!(
-        out_a,
-        CommandOutcome::Rejected(Rejection::precondition(CommandId("save_item"), "stale_scope"))
-    );
-    assert_eq!(f.store.value("z"), None);
-    assert_eq!(f.store.receipt_count(), 1);
-    // A claim: typed ScopeStale, no attempt consumed.
-    assert_eq!(
-        f.composition.claim_next_guarded(&f.handle, "wa", 100, 10_000),
-        Err(app_model::delivery::DeliveryError::ScopeStale)
-    );
-    // A bootstrap: dropped before fetch.
-    let fetched = Arc::new(AtomicBool::new(false));
-    let fetched2 = fetched.clone();
-    let out_boot = f.composition.bootstrap(&f.handle, &["profile"], &mapper_present, move || {
-        fetched2.store(true, Ordering::SeqCst);
-        None
-    }, |_| {});
-    assert_eq!(out_boot, BootstrapOutcome::DroppedStale);
-    assert!(!fetched.load(Ordering::SeqCst), "fenced bootstrap must not fetch");
-    // B adopts the SAME generation (no advance) and stamps its
-    // fresh manager: spine-derived baseline sees the record.
-    let hb = comp_b.begin_scope("tenant-a").expect("B adoption");
-    assert_eq!(hb.durable_generation(), gen0, "adoption does not advance");
-    let out_b = comp_b.bootstrap(&hb, &["profile"], &mapper_present_or_unknown, || None, |_| {});
-    assert_eq!(out_b, BootstrapOutcome::Degraded, "B baseline present via stamped manager");
-    // B claims; A cannot initiate the send; B completes it.
-    let claim_b = comp_b
-        .claim_next_guarded(&hb, "wb", 100, 10_000)
-        .unwrap()
-        .expect("B claim after adoption");
-    let a_sent = Arc::new(AtomicBool::new(false));
-    let a_sent2 = a_sent.clone();
-    let attempt_a = f.composition.attempt_guarded(&claim_b, 100, move |_| {
-        a_sent2.store(true, Ordering::SeqCst);
-        TransportOutcome::Applied
-    });
-    assert_eq!(attempt_a.unwrap(), AttemptOutcome::ScopeStale);
-    assert!(!a_sent.load(Ordering::SeqCst), "fenced initiation must not invoke transport");
-    let b_sent = Arc::new(AtomicBool::new(false));
-    let b_sent2 = b_sent.clone();
-    let attempt_b = comp_b.attempt_guarded(&claim_b, 100, move |_| {
-        b_sent2.store(true, Ordering::SeqCst);
-        TransportOutcome::Applied
-    });
-    assert_eq!(attempt_b.unwrap(), AttemptOutcome::Completed);
-    assert!(b_sent.load(Ordering::SeqCst));
-    // B clears; A re-begins: cleared head never re-adopts, generation
-    // advances monotonically and A (now latest switcher) owns it.
-    comp_b.clear_scope().expect("B clear");
-    assert!(comp_b.rehydrated_handle().is_none(), "cleared head has no adoption");
-    let ha2 = f.composition.begin_scope("tenant-a").expect("A re-begin after clear");
-    assert_eq!(ha2.durable_generation(), gen0 + 2, "clear + re-begin advanced exactly twice");
-    let stale_b = comp_b.execute(
-        &SaveItem { id: "y".into(), value: "1".into() },
-        &(),
-        "fp-y",
-        &hb,
-        30,
-        vec![Key::Values],
-        None,
-    );
-    assert!(matches!(stale_b, CommandOutcome::Rejected(_)), "B fenced after A switch: {stale_b:?}");
-    cleanup(&path);
-}
-
-// R2-B2 race: concurrent construction + adoption across instances.
-// Schedule-independent invariants: generations monotonic, exactly
-// one handle (latest epoch+generation) can execute.
-#[test]
 fn repair_r2b2_concurrent_construction_race() {
     let (f, path) = fixture("rr2b2race", "tenant-a");
     let gen0 = f.handle.durable_generation();
@@ -2041,101 +1772,6 @@ impl app_model::query::Query<ProfileSource, Key> for MarkS2 {
     }
 }
 
-#[test]
-fn repair_r2m2_bootstrap_epoch_coherent() {
-    let path = temp_db("rr2m2");
-    let store = SqlStore::open(&path);
-    {
-        let conn = reopen(&path);
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        for section in ["s1", "s2"] {
-            conn.execute(
-                "INSERT INTO sections(section,k,v) VALUES(?1,'gen','1')",
-                params![section],
-            )
-            .unwrap();
-        }
-        conn.execute_batch("COMMIT").unwrap();
-    }
-    let bus = ChangeBus::<Key>::new();
-    let source = Arc::new(ProfileSource { store: store.clone() });
-    let queries = Arc::new(QueryManager::new(source, bus.clone()));
-    let m1 = queries.observe(MarkS1);
-    let m2 = queries.observe(MarkS2);
-    let composition = Arc::new(Composition::new(
-        Arc::new(store.clone()),
-        queries.clone(),
-        bus.clone(),
-        DeliveryPolicy { max_attempts: 5 },
-    ));
-    let handle = composition.begin_scope("tenant-a").expect("begin");
-    // Listener flips both markers and republishes during the
-    // baseline load's dispatch — after activation, before any
-    // post-dispatch outcome re-read could occur.
-    let flipped = Arc::new(AtomicBool::new(false));
-    let flipped2 = flipped.clone();
-    let path_l = path.clone();
-    let bus_l = bus.clone();
-    let _sub = m1.subscribe(move |_| {
-        if flipped2.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let conn = reopen(&path_l);
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        for section in ["s1", "s2"] {
-            conn.execute(
-                "UPDATE sections SET v='2' WHERE section=?1 AND k='gen'",
-                params![section],
-            )
-            .unwrap();
-        }
-        conn.execute_batch("COMMIT").unwrap();
-        bus_l.publish(vec![Key::Profile]);
-    });
-    // Start listener disarmed for replay: subscribe replays the
-    // initial state immediately, which would flip early. Reset the
-    // once-flag so the flip happens during bootstrap dispatch, and
-    // pre-flip guard: replay flip already made markers '2' — flip
-    // back to '1' first in that case.
-    {
-        let conn = reopen(&path);
-        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
-        for section in ["s1", "s2"] {
-            conn.execute(
-                "UPDATE sections SET v='1' WHERE section=?1 AND k='gen'",
-                params![section],
-            )
-            .unwrap();
-        }
-        conn.execute_batch("COMMIT").unwrap();
-        flipped.store(false, Ordering::SeqCst);
-    }
-    let seen: Arc<Mutex<Vec<Vec<(String, bool)>>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen2 = seen.clone();
-    let mapper = move |outcomes: &[(String, bool)]| {
-        seen2.lock().unwrap().push(outcomes.to_vec());
-        mapper_present(outcomes)
-    };
-    let out = composition.bootstrap(&handle, &["s1", "s2"], &mapper, || None, |_| {});
-    assert_eq!(out, BootstrapOutcome::Degraded);
-    assert!(flipped.load(Ordering::SeqCst), "listener flip interceded during baseline dispatch");
-    let calls = seen.lock().unwrap();
-    assert!(!calls.is_empty());
-    assert_eq!(
-        calls[0],
-        vec![("s1".to_string(), false), ("s2".to_string(), false)],
-        "baseline outcomes describe the activated epoch, not post-dispatch state"
-    );
-    // The republish reload of m2 did land during dispatch
-    // (markers flipped), proving the intercession was real.
-    assert!(m2.snapshot().data.is_some(), "m2 reload after flip visible: {:?}", m2.snapshot());
-    drop(calls);
-    cleanup(&path);
-}
-
-// R2-M5: a token minted by a foreign coordinator with equal
-// (namespace, generation) is a different token (issuer-bound) and
-// cannot drive the spine's readiness.
 #[test]
 fn repair_r2m5_token_forgery_isolated() {
     let (f, path) = fixture("rr2m5", "tenant-a");

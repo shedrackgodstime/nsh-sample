@@ -52,3 +52,6 @@ mod store;
 
 pub use spine::{BootstrapOutcome, Composition, RemoteSnapshot, ScopeHandle, TransitionError};
 pub use store::{ComposedTx, CompositionStore, Receipt, ScopeHead};
+
+#[cfg(test)]
+mod bootstrap_contract_tests;

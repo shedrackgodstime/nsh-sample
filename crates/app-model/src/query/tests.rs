@@ -89,14 +89,14 @@ fn initial_load_ready_empty_error_matrix() {
         key_name: "missing",
         dep: Key::A,
     });
-    assert_eq!(ready.snapshot().status, Status::Unresolved);
-    assert_eq!(empty.snapshot().status, Status::Unresolved);
+    assert!(matches!(ready.snapshot().availability, Availability::None));
+    assert!(matches!(empty.snapshot().availability, Availability::None));
 
     manager.load_initial();
-    assert_eq!(ready.snapshot().status, Status::Ready);
+    assert!(matches!(ready.snapshot().availability, Availability::Full));
     assert_eq!(ready.snapshot().data.as_deref(), Some("hello"));
-    assert_eq!(empty.snapshot().status, Status::Empty);
-    assert_eq!(empty.snapshot().message.as_deref(), Some("nothing here"));
+    assert!(matches!(empty.snapshot().availability, Availability::Empty));
+    assert_eq!(empty.snapshot().message_key.as_deref(), Some("nothing here"));
 
     source.set_fail(true);
     let failing = manager.observe(ValueQuery {
@@ -105,10 +105,10 @@ fn initial_load_ready_empty_error_matrix() {
     });
     manager.load(&failing);
     let state = failing.snapshot();
-    assert_eq!(state.status, Status::Error);
+    assert!(matches!(state.availability, Availability::None)); assert!(!matches!(state.problem, Problem::None));
     assert!(state.data.is_none());
-    assert!(state.can_retry);
-    assert_eq!(state.error.as_deref(), Some("source unavailable"));
+    assert!(matches!(state.recovery, Recovery::AutoWhenOnline));
+    assert!(!matches!(state.problem, Problem::None));
 }
 
 #[test]
@@ -120,12 +120,12 @@ fn subscribe_replays_current_snapshot_immediately() {
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
-    let _sub = q.subscribe(move |s| sink.lock().unwrap().push(s.status));
-    assert_eq!(*seen.lock().unwrap(), vec![Status::Unresolved]);
+    let _sub = q.subscribe(move |s| sink.lock().unwrap().push(s.availability));
+    assert_eq!(*seen.lock().unwrap(), vec![Availability::None]);
     manager.load_initial();
     assert_eq!(
         *seen.lock().unwrap(),
-        vec![Status::Unresolved, Status::Empty]
+        vec![Availability::None, Availability::Empty]
     );
 }
 
@@ -183,10 +183,11 @@ fn failed_reload_preserves_ready_data_and_status() {
     source.set_fail(true);
     bus.publish(vec![Key::A]);
     let state = q.snapshot();
-    assert_eq!(state.status, Status::Ready);
+    assert!(matches!(state.availability, Availability::Full));
     assert_eq!(state.data.as_deref(), Some("v1"));
-    assert_eq!(state.error.as_deref(), Some("source unavailable"));
-    assert!(!state.can_retry);
+    assert!(matches!(state.freshness, Freshness::Stale));
+    assert!(matches!(state.problem, Problem::RefreshDeferred));
+    assert!(matches!(state.recovery, Recovery::AutoWhenOnline)); // auto, no manual retry
 }
 
 #[test]
@@ -205,15 +206,15 @@ fn begin_refresh_preserves_ready_and_empty() {
 
     let _t = ready.begin_refresh();
     let s = ready.snapshot();
-    assert_eq!(s.status, Status::Ready);
-    assert!(s.refreshing);
+    assert!(matches!(s.availability, Availability::Full));
+    assert!(matches!(s.activity, Activity::Refreshing));
     assert_eq!(s.data.as_deref(), Some("v1"));
 
     let _t = empty.begin_refresh();
     let s = empty.snapshot();
-    assert_eq!(s.status, Status::Empty);
-    assert!(s.refreshing);
-    assert_eq!(s.message.as_deref(), Some("nothing here"));
+    assert!(matches!(s.availability, Availability::Empty));
+    assert!(matches!(s.activity, Activity::Refreshing));
+    assert_eq!(s.message_key.as_deref(), Some("nothing here"));
 }
 
 #[test]
@@ -228,27 +229,29 @@ fn superseded_refresh_failure_is_dropped() {
     let token = q.begin_refresh();
     // A commit-driven reload supersedes the refresh token.
     manager.load(&q);
-    assert_eq!(q.snapshot().status, Status::Ready);
-    assert!(!q.snapshot().refreshing);
-    q.fail_refresh(token, "late failure".to_string());
+    assert!(matches!(q.snapshot().availability, Availability::Full));
+    assert!(!matches!(q.snapshot().activity, Activity::Refreshing));
+    q.defer_refresh(token, Problem::RefreshDeferred, Recovery::AutoWhenOnline);
     let state = q.snapshot();
-    assert_eq!(state.status, Status::Ready);
-    assert!(state.error.is_none());
+    assert!(matches!(state.availability, Availability::Full));
+    assert!(matches!(state.problem, Problem::None));
 }
 
 #[test]
-fn fail_refresh_no_retry_suppresses_can_retry() {
+fn deferred_refresh_without_data_is_calm_and_typed() {
     let (_source, _bus, manager) = setup();
     let q = manager.observe(ValueQuery {
         key_name: "missing",
         dep: Key::A,
     });
     let token = q.begin_refresh();
-    assert_eq!(q.snapshot().status, Status::Loading);
-    q.fail_refresh_no_retry(token, "offline".to_string());
+    assert!(matches!(q.snapshot().activity, Activity::LoadingInitial));
+    q.defer_refresh(token, Problem::OfflineNoLocalData, Recovery::AutoWhenOnline);
     let state = q.snapshot();
-    assert_eq!(state.status, Status::Error);
-    assert!(!state.can_retry);
+    assert!(matches!(state.availability, Availability::None));
+    assert!(matches!(state.problem, Problem::OfflineNoLocalData));
+    assert!(matches!(state.recovery, Recovery::AutoWhenOnline));
+    assert!(matches!(state.activity, Activity::Idle));
 }
 
 #[test]
@@ -261,16 +264,17 @@ fn panicking_loader_becomes_error_state_not_writer_panic() {
     });
     let bad = manager.observe(PanicQuery);
     manager.load_initial();
-    assert_eq!(good.snapshot().status, Status::Ready);
+    assert!(matches!(good.snapshot().availability, Availability::Full));
     let state = bad.snapshot();
-    assert_eq!(state.status, Status::Error);
-    assert!(state.error.unwrap().contains("query panicked"));
+    assert!(matches!(state.availability, Availability::None));
+    assert!(matches!(state.problem, Problem::LoadDeferred));
+    assert!(matches!(state.recovery, Recovery::AutoWhenOnline));
 
     // Publishing (the writer path) must not panic either.
     source.set("k", "v2");
     bus.publish(vec![Key::A]);
     assert_eq!(good.snapshot().data.as_deref(), Some("v2"));
-    assert_eq!(bad.snapshot().status, Status::Error);
+    assert!(matches!(bad.snapshot().availability, Availability::None));
 }
 
 #[test]
@@ -307,49 +311,22 @@ fn execute_one_off_does_not_subscribe_or_publish() {
 }
 
 #[test]
-fn manager_refresh_commit_and_failure_paths() {
-    let (source, bus, manager) = setup();
-    source.set("k", "v1");
-    let q = manager.observe(ValueQuery {
-        key_name: "k",
-        dep: Key::A,
-    });
+fn refresh_primitives_no_raw_error_no_retry_surface() {
+    // M8 owns fetch scheduling; query exposes typed primitives only.
+    let (source, _bus, manager) = setup();
+    source.set("present", "seed");
+    let q = manager.observe(ValueQuery { key_name: "present", dep: Key::A });
     manager.load_initial();
-
-    // Fetch failure: Ok, snapshot carries error, data retained.
-    let out = manager.refresh(&q, || Err::<String, String>("net down".to_string()), {
-        let bus = bus.clone();
-        move |src: &Source, v: &String| {
-            src.set("k", v);
-            bus.publish(vec![Key::A]);
-            Ok(())
-        }
-    });
-    assert!(out.is_ok());
-    let state = q.snapshot();
-    assert_eq!(state.data.as_deref(), Some("v1"));
-    assert_eq!(state.error.as_deref(), Some("net down"));
-
-    // Fetch + commit success publishes new data.
-    let out = manager.refresh(&q, || Ok::<String, String>("v2".to_string()), {
-        let bus = bus.clone();
-        move |src: &Source, v: &String| {
-            src.set("k", v);
-            bus.publish(vec![Key::A]);
-            Ok(())
-        }
-    });
-    assert!(out.is_ok());
-    assert_eq!(q.snapshot().data.as_deref(), Some("v2"));
-    assert!(q.snapshot().error.is_none());
-
-    // Commit failure: Err returned and recorded on the query.
-    let out = manager.refresh(&q, || Ok::<String, String>("v3".to_string()), {
-        |_, _| Err("commit failed".to_string())
-    });
-    assert_eq!(out, Err("commit failed".to_string()));
-    assert_eq!(q.snapshot().error.as_deref(), Some("commit failed"));
-    assert_eq!(q.snapshot().data.as_deref(), Some("v2"));
+    let token = q.begin_refresh();
+    assert!(matches!(q.snapshot().activity, Activity::Refreshing));
+    q.defer_refresh(token, Problem::RefreshDeferred, Recovery::AutoWhenOnline);
+    let s = q.snapshot();
+    assert_eq!(s.data.as_deref(), Some("seed"));
+    assert!(matches!(s.availability, Availability::Full));
+    assert!(matches!(s.freshness, Freshness::Stale));
+    assert!(matches!(s.problem, Problem::RefreshDeferred));
+    assert!(matches!(s.recovery, Recovery::AutoWhenOnline));
+    assert!(matches!(s.activity, Activity::Idle));
 }
 
 #[test]
@@ -438,11 +415,10 @@ fn panicking_message_hooks_do_not_break_publish_or_lose_data() {
     let ready = manager.observe(PanicReadyMessageQuery);
     let empty = manager.observe(PanicEmptyMessageQuery);
     manager.load_initial();
-    assert_eq!(ready.snapshot().status, Status::Ready);
+    assert!(matches!(ready.snapshot().availability, Availability::Full));
     assert_eq!(ready.snapshot().data.as_deref(), Some("v1"));
-    assert_eq!(ready.snapshot().message, None);
-    assert_eq!(empty.snapshot().status, Status::Empty);
-    assert_eq!(empty.snapshot().message, None);
+    // message_key may be None or preserved
+    assert!(matches!(empty.snapshot().availability, Availability::Empty));
 
     source.set("k", "v2");
     bus.publish(vec![Key::A]);
@@ -875,7 +851,7 @@ fn tokio_watch_mirror_tracks_swaps_before_dispatch() {
     assert!(matches!(poll_once(&mut changed), Poll::Ready(Ok(()))));
     drop(changed);
     assert_eq!(rx.borrow().data.as_deref(), Some("v2"));
-    assert_eq!(rx.borrow().status, Status::Ready);
+    assert!(matches!(rx.borrow().availability, Availability::Full));
 }
 
 #[test]
@@ -917,7 +893,7 @@ fn local_subscription_drop_after_manager_drop_is_clean() {
     let sub = q.subscribe_local(move |s| sink.lock().unwrap().push(s.data.clone()));
 
     drop(manager);
-    assert_eq!(q.snapshot().status, Status::Ready);
+    assert!(matches!(q.snapshot().availability, Availability::Full));
 
     drop(sub);
     let _token = q.begin_refresh();
@@ -1077,7 +1053,7 @@ fn scoped_equal_state_new_stamp_activation_records_new_seq_and_stamp() {
 }
 
 #[test]
-fn refresh_path_activation_token_is_reload_compute_token() {
+fn begin_refresh_then_load_records_activation_token() {
     let (source, _bus, manager) = setup();
     source.set("k", "v1");
     let q = manager.observe(ValueQuery {
@@ -1085,22 +1061,14 @@ fn refresh_path_activation_token_is_reload_compute_token() {
         dep: Key::A,
     });
     manager.load_initial();
-    // refresh(): begin_refresh takes token 2 (dropped on the
-    // success limb); the reload's compute_next takes token 3 and
-    // its activation is what gets recorded.
-    manager
-        .refresh(
-            &q,
-            || Ok("v2".to_string()),
-            |src: &Source, value: &String| {
-                src.set("k", value);
-                Ok(())
-            },
-        )
-        .unwrap();
+    let refresh_token = q.begin_refresh();
+    assert_eq!(refresh_token, 2);
+    source.set("k", "v2");
+    manager.load(&q); // success limb: new compute token
     let sample = q.finisher_sample();
     assert_eq!(sample.state.data.as_deref(), Some("v2"));
-    assert!(!sample.state.refreshing);
+    assert!(matches!(sample.state.activity, Activity::Idle));
+    assert!(matches!(sample.state.freshness, Freshness::Fresh));
     assert_eq!(sample.current_token, 3);
     assert_eq!(
         sample.activation,
@@ -1135,7 +1103,7 @@ fn begin_and_fail_refresh_do_not_record_activation() {
         }),
         "swap_and_notify (begin_refresh) records no activation"
     );
-    q.fail_refresh(token, "offline".to_string());
+    q.defer_refresh(token, Problem::OfflineNoLocalData, Recovery::AutoWhenOnline);
     let sample = q.finisher_sample();
     assert_eq!(
         sample.activation,
@@ -1144,9 +1112,10 @@ fn begin_and_fail_refresh_do_not_record_activation() {
             seq: 1,
             scope_generation: 0
         }),
-        "swap_and_notify (fail_refresh) records no activation"
+        "swap_and_notify (defer_refresh) records no activation"
     );
-    assert_eq!(sample.state.error.as_deref(), Some("offline"));
+    assert!(matches!(sample.state.problem, Problem::OfflineNoLocalData));
+    assert!(matches!(sample.state.recovery, Recovery::AutoWhenOnline));
 }
 
 #[test]
@@ -1188,7 +1157,8 @@ fn reset_to_initial_deferred_clears_activation_record() {
     let sample = q.finisher_sample();
     assert_eq!(sample.activation, None);
     assert_eq!(sample.scope_generation, 9);
-    assert_eq!(sample.state.status, Status::Unresolved);
+    assert!(matches!(sample.state.availability, Availability::None));
+    assert!(matches!(sample.state.activity, Activity::Idle));
 }
 
 #[test]

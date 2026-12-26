@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::composition::ScopeHandle;
 use crate::lifecycle::WorkDefinition;
-use crate::query::{ActivationRecord, ObservableQuery, Status};
+use crate::query::{ActivationRecord, Activity, Availability, ObservableQuery};
 
 use super::plan_store::PlanError;
 
@@ -626,6 +626,9 @@ pub enum CancelReason {
     Revocation,
     PlannerTerminalize,
     WaitExpired,
+    /// Lower-priority speculative occupant yielded to higher-priority
+    /// admission pressure (general scheduler preemption).
+    Preempted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -640,6 +643,7 @@ pub enum CancelOutcome {
 pub struct TurnReport {
     pub terminalized_wait_expired: Vec<RegistrationId>,
     pub violations_recorded: usize,
+    pub preemptions_issued: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -943,10 +947,10 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> QueryProbe for ObservableQuer
         };
         FinishSample {
             status_ready_or_empty: matches!(
-                sample.state.status,
-                Status::Ready | Status::Empty
+                sample.state.availability,
+                Availability::Full | Availability::Empty | Availability::Partial
             ),
-            refreshing: sample.state.refreshing,
+            refreshing: matches!(sample.state.activity, Activity::Refreshing),
             scope_generation: sample.scope_generation,
             declared_stamp,
             seq: sample.seq,
@@ -959,6 +963,12 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> QueryProbe for ObservableQuer
 // ---------------------------------------------------------------------
 // Entitlement / bridge ports (design §12/§10 declarations)
 // ---------------------------------------------------------------------
+
+/// Host-declared fetch policy gate (general, no device taxonomy).
+/// Returning false defers admission; it is not a fetch error.
+pub trait FetchPolicy: Send + Sync {
+    fn allows_class(&self, class: FetchClass) -> bool;
+}
 
 pub trait EntitlementProbe: Send + Sync {
     fn probe(&self, subset: &str) -> ProbeOutcome;

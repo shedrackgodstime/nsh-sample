@@ -599,6 +599,7 @@ fn planner_config(budget: BudgetDecl) -> PlannerConfig {
         },
         blob_store: None,
         host_finisher: None,
+        fetch_policy: None,
     }
 }
 
@@ -1307,7 +1308,7 @@ impl FakeExecutor {
             FakeMode::CancelRefresh => {
                 let query = lock(&self.query).clone().expect("query wired");
                 let token = query.begin_refresh();
-                query.fail_refresh_no_retry(token, ctx.cancellation_message.clone());
+                query.defer_refresh(token, crate::query::Problem::RefreshDeferred, crate::query::Recovery::AutoWhenOnline);
                 ExecutorOutcome::Abandoned
             }
             FakeMode::OverrunLease => {
@@ -4479,11 +4480,10 @@ fn suspended_recover_deferred_expiry_continues() {
 }
 
 #[test]
-fn cancelled_refresh_exits_fail_refresh_no_retry() {
-    // FakeMode::CancelRefresh (previously dead): the executor
-    // performs the M1 no-retry exit with the arm's cancellation
-    // message; the query reports can_retry=false and the
-    // episode still has retries (Abandoned limb d, no count).
+fn cancelled_refresh_exits_as_typed_deferred_no_retry_surface() {
+    // FakeMode::CancelRefresh: executor exits via typed defer (no raw
+    // error, no retry affordance). Episode still has retries (Abandoned
+    // limb d, no count).
     let identity = handle_identity("k1");
     let probe = ScriptedProbe::new(5, 10);
     let query = Arc::new(ObservableQuery::<String>::new());
@@ -4495,11 +4495,12 @@ fn cancelled_refresh_exits_fail_refresh_no_retry() {
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     let snap = query.snapshot();
-    assert!(!snap.can_retry, "fail_refresh_no_retry suppresses the manual-retry offer");
-    assert_eq!(snap.status, crate::query::Status::Error);
+    assert!(matches!(snap.problem, crate::query::Problem::RefreshDeferred));
+    assert!(matches!(snap.recovery, crate::query::Recovery::AutoWhenOnline));
+    assert!(matches!(snap.availability, crate::query::Availability::None));
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 0, "abandon limb consumes nothing");
     assert_eq!(h.planner.episode_state(&identity), Some(EpisodeState::RetriesRemain),
-        "can_retry coupling: retries remain, caller must not suppress manual retry there");
+        "episode retries remain independent of query presentation");
 }
 
 #[test]
@@ -4575,6 +4576,410 @@ fn invalidate_scope_zombie_expire_before_unblock() {
     // Unblocked: cancel now terminalizes the work.
     h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
     assert_eq!(work_state(&h.coord, &work_id), WorkState::ResolvedCancelled);
+}
+
+#[test]
+fn navigation_promotion_does_not_duplicate_inflight_attempt() {
+    // C6/R2/R4: B is already in-flight (claimed) when navigation
+    // promotes it; planner turn must not mint a second attempt.
+    let a = handle_identity("screen-a");
+    let b = handle_identity("screen-b");
+    let probe_a = ScriptedProbe::new(1, 1);
+    let probe_b = ScriptedProbe::new(2, 2);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_a.clone()));
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget_decl());
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (a.clone(), probe_a as Arc<dyn QueryProbe>),
+        (b.clone(), probe_b as Arc<dyn QueryProbe>),
+    ];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.engagement.arm_policy.max_arms_per_turn = 2;
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(a.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &a);
+
+    let work_b = deterministic_work_id(&b, 1);
+    h.coord.claim_attempt(&work_b, "load-1", "att-b-inflight", 50_000).unwrap();
+    h.plan.transact(|tx| {
+        tx.put_attempt_ledger(&AttemptLedgerEntry {
+            attempt_id: "att-b-inflight".to_string(),
+            work_id: work_b.clone(),
+            consumed: false,
+        }).map_err(|_| PlanError::Store)?;
+        tx.put_claim_sample(&ClaimSample {
+            attempt_id: "att-b-inflight".to_string(),
+            work_id: work_b.clone(),
+            token_at_claim: 2,
+            seq_at_claim: 2,
+            claimed_at_virtual_ms: 0,
+            charged_class: FetchClass::Bulk,
+        }).map_err(|_| PlanError::Store)?;
+        let mut c = tx.counters();
+        c.slots_in_use[FetchClass::Bulk.index()] = 1;
+        tx.put_counters(&c).map_err(|_| PlanError::Store)
+    }).unwrap();
+
+    h.planner.promote_navigation(&b, FetchClass::Critical).unwrap();
+    h.clock.set_mono(100);
+    h.planner.turn().unwrap();
+
+    let b_attempts = h
+        .plan
+        .transact(|tx| {
+            let ledger = tx.attempt_ledger();
+            Ok::<_, PlanError>(ledger.iter().filter(|e| e.work_id == work_b).count())
+        })
+        .unwrap();
+    assert_eq!(b_attempts, 1, "promotion must not mint a duplicate in-flight attempt");
+}
+
+#[test]
+fn host_policy_gate_defers_speculative_without_blocking_critical() {
+    // W4/W5 contract: host policy may defer Bulk/Background; W0-W3 unaffected.
+    struct DenySpeculative;
+    impl crate::fetch_orchestration::types::FetchPolicy for DenySpeculative {
+        fn allows_class(&self, class: FetchClass) -> bool {
+            matches!(class, FetchClass::Critical | FetchClass::Foreground)
+        }
+    }
+    let critical = handle_identity("k-critical");
+    let bulk = handle_identity("k-bulk");
+    let probe_c = ScriptedProbe::new(1, 1);
+    let probe_b = ScriptedProbe::new(2, 2);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_c.clone()));
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget_decl());
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (critical.clone(), probe_c.clone() as Arc<dyn QueryProbe>),
+        (bulk.clone(), probe_b.clone() as Arc<dyn QueryProbe>),
+    ];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.fetch_policy = Some(Arc::new(DenySpeculative));
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner.register(reg_with(critical.clone(), 1, FetchClass::Critical, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &bulk);
+    fire_manual(&h, &critical);
+    h.planner.turn().unwrap();
+
+    let work_critical = deterministic_work_id(&critical, 1);
+    let work_bulk = deterministic_work_id(&bulk, 1);
+    let (critical_attempts, bulk_attempts) = h.plan.transact(|tx| {
+        let ledger = tx.attempt_ledger();
+        let c = ledger.iter().filter(|e| e.work_id == work_critical).count();
+        let b = ledger.iter().filter(|e| e.work_id == work_bulk).count();
+        Ok::<_, PlanError>((c, b))
+    }).unwrap();
+    assert_eq!(critical_attempts, 1, "critical must not be blocked by speculative policy gate");
+    assert_eq!(bulk_attempts, 0, "bulk must be deferred by host policy gate");
+}
+
+#[test]
+fn w0_bootstrap_remote_fetch_is_m8_scheduled_not_direct() {
+    // 1A/W0: local seed happens outside (composition.begin_bootstrap).
+    // Remote fetch is scheduled via M8 and admitted by planner only.
+    let id = handle_identity("bootstrap-profile");
+    let probe = ScriptedProbe::new(1, 1);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let mut config = planner_config(budget_decl());
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![(id.clone(), probe.clone() as Arc<dyn QueryProbe>)];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+    h.planner.register(reg_with(id.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+
+    // W0: schedule remote fetch via M8 (not direct fetch).
+    let scheduled = h.planner.schedule_bootstrap_remote_fetch(&id, FetchClass::Critical).unwrap();
+    assert!(scheduled);
+    h.planner.turn().unwrap();
+
+    let work = deterministic_work_id(&id, 1);
+    let attempts = h.plan.transact(|tx| Ok::<_, PlanError>(tx.attempt_ledger().iter().filter(|e| e.work_id == work).count())).unwrap();
+    assert_eq!(attempts, 1, "remote fetch runs only after M8 admission/scheduling");
+}
+
+#[test]
+fn c10_policy_defers_speculative_but_nav_promoted_critical_wins() {
+    struct DenySpeculative;
+    impl crate::fetch_orchestration::types::FetchPolicy for DenySpeculative {
+        fn allows_class(&self, class: FetchClass) -> bool {
+            matches!(class, FetchClass::Critical | FetchClass::Foreground)
+        }
+    }
+    let bulk = handle_identity("k-bulk");
+    let nav = handle_identity("k-nav");
+    let probe_b = ScriptedProbe::new(1, 1);
+    let probe_n = ScriptedProbe::new(2, 2);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_b.clone()));
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget_decl());
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (bulk.clone(), probe_b.clone() as Arc<dyn QueryProbe>),
+        (nav.clone(), probe_n.clone() as Arc<dyn QueryProbe>),
+    ];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.fetch_policy = Some(Arc::new(DenySpeculative));
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner.register(reg_with(nav.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &bulk);
+    fire_manual(&h, &nav);
+    h.planner.promote_navigation(&nav, FetchClass::Critical).unwrap();
+    h.planner.turn().unwrap();
+
+    let work_bulk = deterministic_work_id(&bulk, 1);
+    let work_nav = deterministic_work_id(&nav, 1);
+    let (bulk_attempts, nav_attempts) = h.plan.transact(|tx| {
+        let ledger = tx.attempt_ledger();
+        let b = ledger.iter().filter(|e| e.work_id == work_bulk).count();
+        let n = ledger.iter().filter(|e| e.work_id == work_nav).count();
+        Ok::<_, PlanError>((b, n))
+    }).unwrap();
+    assert_eq!(bulk_attempts, 0, "speculative deferred by policy");
+    assert_eq!(nav_attempts, 1, "nav-promoted critical still admitted");
+}
+
+#[test]
+fn host_policy_gate_is_deferral_not_terminal() {
+    // C10: restricted policy defers speculative work; when policy allows,
+    // the same work can be admitted (no terminal denial/no manual retry loop).
+    use std::sync::atomic::{AtomicBool, Ordering as AO};
+    struct TogglePolicy(Arc<AtomicBool>);
+    impl crate::fetch_orchestration::types::FetchPolicy for TogglePolicy {
+        fn allows_class(&self, class: FetchClass) -> bool {
+            matches!(class, FetchClass::Critical | FetchClass::Foreground) || self.0.load(AO::SeqCst)
+        }
+    }
+    let bulk = handle_identity("k-bulk");
+    let probe_b = ScriptedProbe::new(1, 1);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_b.clone()));
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let allow = Arc::new(AtomicBool::new(false));
+    let mut config = planner_config(budget_decl());
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![(bulk.clone(), probe_b.clone() as Arc<dyn QueryProbe>)];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.fetch_policy = Some(Arc::new(TogglePolicy(allow.clone())));
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &bulk);
+    h.planner.turn().unwrap();
+
+    let work_bulk = deterministic_work_id(&bulk, 1);
+    let before = h.plan.transact(|tx| Ok::<_, PlanError>(tx.attempt_ledger().iter().filter(|e| e.work_id == work_bulk).count())).unwrap();
+    assert_eq!(before, 0, "deferred while restricted");
+
+    allow.store(true, AO::SeqCst);
+    h.clock.set_mono(100);
+    h.planner.turn().unwrap();
+    let after = h.plan.transact(|tx| Ok::<_, PlanError>(tx.attempt_ledger().iter().filter(|e| e.work_id == work_bulk).count())).unwrap();
+    assert_eq!(after, 1, "same work admitted after policy allows (defer, not terminal)");
+}
+
+#[test]
+fn navigation_promotion_preempt_fallback_requests_cancel_without_slot_steal() {
+    // R3 fallback: if lifecycle finish cannot complete safely, preemption
+    // must not ad-hoc steal slots/counters; it requests cancellation and
+    // leaves release to normal reconciliation/expiry.
+    let a = handle_identity("screen-a-critical");
+    let b = handle_identity("screen-b-bulk-inflight");
+    let probe_a = ScriptedProbe::new(1, 1);
+    let probe_b = ScriptedProbe::new(2, 2);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_a.clone()));
+    let mut budget = budget_decl();
+    budget.global_cap = 1;
+    budget.per_class_caps = [None; 4];
+    budget.reserved_floors = ReservedFloors { critical: 0, foreground: 0 };
+    budget.bulk_floor = Floor::Slot(0);
+    budget.background_floor = Floor::Slot(0);
+    budget.bootstrap_b_charges = vec![];
+    budget.probe_cost_bound = ProbeCost { max_probe_calls_per_turn: 0, cost_units_per_call: 0 };
+    budget.max_wait_ms = [None; 4];
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget);
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (a.clone(), probe_a as Arc<dyn QueryProbe>),
+        (b.clone(), probe_b as Arc<dyn QueryProbe>),
+    ];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.engagement.arm_policy.max_arms_per_turn = 2;
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(a.clone(), 1, FetchClass::Critical, vec![manual_spec(None)])).unwrap();
+    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+
+    let work_b = deterministic_work_id(&b, 1);
+    h.coord.claim_attempt(&work_b, "load-1", "att-b-bulk", 50_000).unwrap();
+    h.plan.transact(|tx| {
+        tx.put_attempt_ledger(&AttemptLedgerEntry {
+            attempt_id: "att-b-bulk".to_string(),
+            work_id: work_b.clone(),
+            consumed: false,
+        }).map_err(|_| PlanError::Store)?;
+        tx.put_claim_sample(&ClaimSample {
+            attempt_id: "att-b-bulk".to_string(),
+            work_id: work_b.clone(),
+            token_at_claim: 2, seq_at_claim: 2, claimed_at_virtual_ms: 0,
+            charged_class: FetchClass::Bulk,
+        }).map_err(|_| PlanError::Store)?;
+        let mut c = tx.counters();
+        c.slots_in_use[FetchClass::Bulk.index()] = 1;
+        tx.put_counters(&c).map_err(|_| PlanError::Store)
+    }).unwrap();
+
+    // Make lifecycle finish unsafe (stale validity fence).
+    h.coord.advance_validity_generation("scope-a").unwrap();
+
+    fire_manual(&h, &a);
+    h.planner.promote_navigation(&a, FetchClass::Critical).unwrap();
+    h.clock.set_mono(100);
+    h.planner.turn().unwrap();
+
+    let work_a = deterministic_work_id(&a, 1);
+    let (a_attempts, b_attempts) = h.plan.transact(|tx| {
+        let ledger = tx.attempt_ledger();
+        let a = ledger.iter().filter(|e| e.work_id == work_a).count();
+        let b = ledger.iter().filter(|e| e.work_id == work_b).count();
+        Ok::<_, PlanError>((a, b))
+    }).unwrap();
+    let tombstones = h.plan.transact(|tx| Ok::<_, PlanError>(tx.tombstones())).unwrap();
+    assert!(tombstones.iter().any(|t| t.reason == CancelReason::Preempted), "cancel requested");
+    assert_eq!(b_attempts, 1, "no ad-hoc M8 slot steal/consume on unsafe finish");
+    assert_eq!(a_attempts, 0, "A waits for normal reconciliation/expiry; no unsafe same-turn steal");
+}
+
+#[test]
+fn navigation_promotion_preempts_lower_class_when_slot_starved() {
+    // C6/R3: W1 promoted candidate must not starve behind a W5/Bulk
+    // occupant when policy allows preemption.
+    let a = handle_identity("screen-a-critical");
+    let b = handle_identity("screen-b-bulk-inflight");
+    let probe_a = ScriptedProbe::new(1, 1);
+    let probe_b = ScriptedProbe::new(2, 2);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_a.clone()));
+    let mut budget = budget_decl();
+    budget.global_cap = 1;
+    budget.per_class_caps = [None; 4];
+    budget.reserved_floors = ReservedFloors { critical: 0, foreground: 0 };
+    budget.bulk_floor = Floor::Slot(0);
+    budget.background_floor = Floor::Slot(0);
+    budget.bootstrap_b_charges = vec![];
+    budget.probe_cost_bound = ProbeCost { max_probe_calls_per_turn: 0, cost_units_per_call: 0 };
+    budget.max_wait_ms = [None; 4];
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget);
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (a.clone(), probe_a as Arc<dyn QueryProbe>),
+        (b.clone(), probe_b as Arc<dyn QueryProbe>),
+    ];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.engagement.arm_policy.max_arms_per_turn = 2;
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(a.clone(), 1, FetchClass::Critical, vec![manual_spec(None)])).unwrap();
+    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+
+    // Bulk B occupies the only slot in-flight.
+    let work_b = deterministic_work_id(&b, 1);
+    h.coord.claim_attempt(&work_b, "load-1", "att-b-bulk", 50_000).unwrap();
+    h.plan.transact(|tx| {
+        tx.put_attempt_ledger(&AttemptLedgerEntry {
+            attempt_id: "att-b-bulk".to_string(),
+            work_id: work_b.clone(),
+            consumed: false,
+        }).map_err(|_| PlanError::Store)?;
+        tx.put_claim_sample(&ClaimSample {
+            attempt_id: "att-b-bulk".to_string(),
+            work_id: work_b.clone(),
+            token_at_claim: 2, seq_at_claim: 2, claimed_at_virtual_ms: 0,
+            charged_class: FetchClass::Bulk,
+        }).map_err(|_| PlanError::Store)?;
+        let mut c = tx.counters();
+        c.slots_in_use[FetchClass::Bulk.index()] = 1;
+        tx.put_counters(&c).map_err(|_| PlanError::Store)
+    }).unwrap();
+
+    fire_manual(&h, &a);
+    h.planner.promote_navigation(&a, FetchClass::Critical).unwrap();
+    h.clock.set_mono(100);
+    h.planner.turn().unwrap();
+
+    let work_a = deterministic_work_id(&a, 1);
+    let a_attempts = h.plan.transact(|tx| {
+        let ledger = tx.attempt_ledger();
+        Ok::<_, PlanError>(ledger.iter().filter(|e| e.work_id == work_a).count())
+    }).unwrap();
+    assert_eq!(a_attempts, 1, "W1 must not starve behind speculative W5 occupant");
+    let tombstones = h.plan.transact(|tx| Ok::<_, PlanError>(tx.tombstones())).unwrap();
+    assert!(tombstones.iter().any(|t| t.reason == CancelReason::Preempted), "preempted occupant must be tombstoned with Preempted reason");
 }
 
 #[test]

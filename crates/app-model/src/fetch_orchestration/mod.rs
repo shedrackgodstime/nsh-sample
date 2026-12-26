@@ -114,6 +114,8 @@ pub struct PlannerConfig {
     /// field): named by `RegistrationRecord.finisher ==
     /// HostExecutor`; the planner finisher is the default.
     pub host_finisher: Option<Arc<dyn Finisher>>,
+    /// Host-declared policy gate (general). None = allow all classes.
+    pub fetch_policy: Option<Arc<dyn types::FetchPolicy>>,
 }
 
 /// Fetch-orchestration planner over a plan store `S` and the

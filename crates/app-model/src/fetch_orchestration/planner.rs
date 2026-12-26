@@ -3261,6 +3261,77 @@ pub(crate) fn tombstone_and_request(
 }
 
 impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
+    /// R3 (fetch-timing v0): yield one lower-class slot occupant to
+    /// higher-priority admission pressure. General rule: only preempt
+    /// Bulk/Background occupants for Critical/Foreground candidates.
+    /// Uses existing cancellation+finish paths (no ad-hoc slot counter
+    /// mutation). Returns true if a preemption was completed.
+    fn preempt_lower_slot_occupant(
+        &self,
+        candidate_effective: FetchClass,
+        now: i64,
+    ) -> bool {
+        if !matches!(candidate_effective, FetchClass::Critical | FetchClass::Foreground) {
+            return false;
+        }
+        let regs = self.registrations();
+        let attempts = self.attempts();
+        let ledger = self
+            .fenced_store
+            .transact(|tx| Ok(tx.attempt_ledger()))
+            .unwrap_or_default();
+        let mut best: Option<(FetchClass, u64, RegistrationRecord, String, crate::lifecycle::AttemptRecord)> = None;
+        for att in attempts.iter().filter(|a| a.outcome.is_none()) {
+            let Some(entry) = ledger.iter().find(|e| e.attempt_id == att.attempt_id) else { continue; };
+            let Some(reg) = regs.iter().find(|r| deterministic_work_id(&r.identity, r.episode_nonce) == entry.work_id) else { continue; };
+            let charged = self.fenced_store.transact(|tx| {
+                Ok(tx.claim_samples().into_iter().find(|s| s.attempt_id == att.attempt_id).map(|s| s.charged_class))
+            }).ok().flatten().unwrap_or(reg.declared_class);
+            if !matches!(charged, FetchClass::Bulk | FetchClass::Background) { continue; }
+            if charged.index() <= candidate_effective.index() { continue; }
+            let dominated = match &best {
+                None => true,
+                Some((bc, bseq, _, _, _)) => charged.index() > bc.index() || (charged == *bc && reg.seq < *bseq),
+            };
+            if dominated {
+                best = Some((charged, reg.seq, reg.clone(), entry.work_id.clone(), att.clone()));
+            }
+        }
+        let Some((_class, _seq, reg, work_id, attempt)) = best else { return false; };
+
+        // Durable tombstone + cancellation request (existing path).
+        self.tombstone_and_request(&reg, CancelReason::Preempted, now);
+        self.request_arm_cancellation(&reg, &work_id);
+
+        // Finish lifecycle attempt as Interrupted so normal M8
+        // record_attempt_outcome can release slot/counters.
+        let finished = self.coordinator.finish_attempt_at(
+            &attempt.attempt_id,
+            &attempt.executor_id,
+            attempt.ownership_generation,
+            crate::lifecycle::AttemptOutcome::Interrupted,
+            false,
+            now,
+        );
+        match finished {
+            Ok(_) => {
+                let recorded = self.record_attempt_outcome(&attempt.attempt_id, &work_id, true);
+                self.mark_episode_terminal(&reg);
+                self.consume_triggers(&reg.identity);
+                eprintln!("PREEMPT ok recorded={recorded}");
+                true
+            }
+            Err(crate::lifecycle::LifecycleError::OutcomeAlreadyRecorded) => {
+                let _ = self.record_attempt_outcome(&attempt.attempt_id, &work_id, false);
+                true
+            }
+            Err(e) => {
+                self.record_violation(ViolationKind::FenceRejected, Some(reg.identity.clone()), &format!("preempt finish failed: {e:?}"));
+                false
+            }
+        }
+    }
+
     /// §14 step (0)/(0b) reconciliation: every tombstoned
     /// non-terminal work is `cancel_work`ed or confirmed
     /// terminal. Fallbacks: live-claimed in the window
@@ -5450,6 +5521,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             return Err(PlanError::NotEngaged);
         }
         let mut report = TurnReport::default();
+        let preempted_before = self.fenced_store.transact(|tx| Ok(tx.tombstones().iter().filter(|t| matches!(t.reason, CancelReason::Preempted)).count())).unwrap_or(0);
         { lock_state(self).bytes_this_turn = 0; }
         let now = self.advance_virtual();
         let violations_before = self
@@ -5516,6 +5588,11 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             .transact(|tx| Ok(tx.violations().len()))
             .unwrap_or(violations_before)
             .saturating_sub(violations_before);
+        report.preemptions_issued = self
+            .fenced_store
+            .transact(|tx| Ok(tx.tombstones().iter().filter(|t| matches!(t.reason, CancelReason::Preempted)).count()))
+            .unwrap_or(preempted_before)
+            .saturating_sub(preempted_before);
         // Turn-end virtual-clock persistence (folded here and
         // into the engage re-anchor tx; errors propagate).
         self.persist_virtual_now(now)?;
@@ -5775,11 +5852,19 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             // class is force-admitted (consuming its floor slot
             // ahead of lower classes); a floorless class is
             // terminalized typed. Waiting never promotes class.
+            // W4/W5 host-policy gate (general): speculative classes defer.
+            if matches!(candidate.effective, FetchClass::Bulk | FetchClass::Background) {
+                if let Some(policy) = &self.config.fetch_policy {
+                    if !policy.allows_class(candidate.effective) {
+                        continue;
+                    }
+                }
+            }
             let counters_now = self
                 .fenced_store
                 .transact(|tx| Ok(tx.counters()))
                 .unwrap_or_default();
-            let slot_ok = slot_available(&counters_now, candidate.effective, &self.config.budget);
+            let mut slot_ok = slot_available(&counters_now, candidate.effective, &self.config.budget);
             let byte_ok = match reserved_byte_share(candidate.effective, &self.config.budget) {
                 Some(b) => bucket_available(
                     &counters_now,
@@ -5799,6 +5884,16 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 });
             let force_admit = max_wait_expired
                 && class_has_floor(candidate.effective, &self.config.budget);
+            if !force_admit && !slot_ok {
+                // R3: yield one lower-class speculative occupant to W1/W2 pressure.
+                if self.preempt_lower_slot_occupant(candidate.effective, now) {
+                    let counters2 = self
+                        .fenced_store
+                        .transact(|tx| Ok(tx.counters()))
+                        .unwrap_or_default();
+                    slot_ok = slot_available(&counters2, candidate.effective, &self.config.budget);
+                }
+            }
             if !force_admit && (!slot_ok || !byte_ok) {
                 if max_wait_expired {
                     {
@@ -5867,6 +5962,18 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         kind: &TriggerKind,
     ) -> Result<bool, PlanError> {
         self.inner.notify_trigger_inner(identity, kind)
+    }
+
+    /// 1A/W0 convenience: schedule remote fetch as M8-admitted work.
+    /// Local seed must already be done by composition `begin_bootstrap`;
+    /// this only schedules/admission-gates the remote fetch.
+    pub fn schedule_bootstrap_remote_fetch(
+        &self,
+        identity: &FetchIdentity,
+        class: FetchClass,
+    ) -> Result<bool, PlanError> {
+        self.promote_navigation(identity, class)?;
+        self.notify_trigger(identity, &TriggerKind::Manual)
     }
 
     /// §2 waiter API.

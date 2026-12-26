@@ -84,7 +84,7 @@ C4. Cold miss offline shows calm OfflineNoLocalData (no scary error, no retry lo
 C5. Cold miss online shows skeleton/layout, not blank.
 C6. Navigate-to-B last-queued (contract v0): B promoted to W1, local/skeleton immediate, no W5 starvation, no duplicate.
 C7. W0 seed after bootstrap => core surfaces open without network.
-C8. Data-saver/metered profile: W4/W5 suppressed; W1/W2 still work.
+C8. Constrained host policy profile: W4/W5 suppressed; W1/W2 still work.
 C9. Connectivity prompt only for ActionNeedsConnectivity-gated actions.
 C10. Pull-to-refresh/manual action never causes duplicate side effect (idempotent).
 

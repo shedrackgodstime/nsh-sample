@@ -25,8 +25,8 @@ Offline-first in app-model is **local-first, scheduler-fed**. The UI reads local
 | W1 Visible revalidate | screen/viewport is active; data missing or stale | keep visible content correct | Critical/Foreground (promoted) | always |
 | W2 Navigation intent | press-in / route intent / explicit open | make destination instant | Foreground | always (small) |
 | W3 Near viewport | next page/items near fold; next N likely items | prevent scroll-wait | Background-high | any network, small cap; off in data-saver |
-| W4 Between-session warm | app background/idle/reconnect/next-session heuristic | TikTok/IG-style "already there" | Background | Wi‑Fi/charging/idle by default; metered only if policy allows small cap |
-| W5 Speculative | low-confidence opportunity | optional | Bulk | off on metered/data-saver; only with spare budget |
+| W4 Between-session warm | app background/idle/reconnect/next-session heuristic | TikTok/IG-style "already there" | Background | host-allows-opportunistic by default; disabled when host policy is constrained |
+| W5 Speculative | low-confidence opportunity | optional | Bulk | off under constrained host policy; only with spare budget |
 
 Notes:
 - W0 produces durable warm cache (seed). A normal session should not cold-miss core surfaces.
@@ -44,7 +44,7 @@ Rules:
 - **R4 Don't abort reusable work.** If in-flight prefetch would satisfy promoted screen B, keep it. Abort only irrelevant speculative work or work B cannot use.
 - **R5 Visible content first.** No prefetch may starve active-screen W1 requests.
 - **R6 Bounded.** Every window has count/byte/concurrency/storage/TTL caps. No unbounded queue growth.
-- **R7 Network/battery policy.** W4/W5 respect metered/data-saver/low-battery/thermal policy. W1/W2 still run on metered networks (user intent) but remain byte-capped and calm on failure.
+- **R7 Host policy gate.** W4/W5 are subject to host-declared environment/resource policy (abstract constraint signal). W1/W2 honor user intent even under constrained policy but remain byte-capped and calm on failure. The model consumes policy signals; it does not define device-specific meanings.
 - **R8 Freshness gate.** Do not refetch fresh data. Use stale-while-revalidate only when stale/missing/forced.
 
 ## Normative scenario: B is last in queue, user navigates to B
@@ -99,19 +99,13 @@ Must be locally available after successful login/bootstrap for active scope (siz
 
 (Exact per-scope list is a follow-up matrix item; this is the minimum contract.)
 
-## Budget profile defaults (v0)
+## Budget profile defaults (v0, abstract)
 
-Metered / unknown network (default mobile-safe):
-- W0/W1/W2: allowed (byte-capped).
-- W3: allowed, small cap.
-- W4: only on Wi‑Fi + charging/idle (or explicit product override).
-- W5: disabled.
+The model defines **profile slots**, not device/network taxonomy. Host maps its environment to a profile.
 
-Unmetered / Wi‑Fi:
-- W4 enabled (bounded). W5 small cap.
-
-Data saver / low battery:
-- disable W4/W5; shrink W3; keep W1/W2.
+- **Constrained profile (default-safe):** W0/W1/W2 allowed (byte-capped). W3 small cap. W4/W5 disabled unless host explicitly allows.
+- **Permissive profile:** W4 enabled (bounded). W5 small cap.
+- **Restricted profile:** disable W4/W5; shrink W3; keep W1/W2.
 
 All profiles: dedupe, TTL, storage cap, eviction, cancel on irrelevance.
 

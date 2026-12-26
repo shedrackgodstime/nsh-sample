@@ -195,6 +195,16 @@ pub enum BootstrapOutcome {
     Failed,
 }
 
+/// Opaque token proving `begin_bootstrap` ran. Prevents skipping the
+/// local-baseline/reconcile-start step. Not constructable outside.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct BootstrapArm {
+    pub(crate) handle: ScopeHandle,
+    pub(crate) sections: Vec<String>,
+    pub(crate) baseline_has_data: bool,
+}
+
 /// The sealed composition. `S` must implement `CompositionStore`
 /// AND `DeliveryStore` over the same transaction domain.
 pub struct Composition<S, Q, K>
@@ -755,25 +765,20 @@ where
     /// closure that could observe a different instant. Outcome
     /// names are the `sections` names positionally when counts
     /// match, else `query#<index>` in registration order.
-    pub fn bootstrap(
+    /// M8-owned bootstrap step 1: local baseline load + reconcile start.
+    /// No fetch happens here. Returns an opaque arm token for step 2.
+    pub fn begin_bootstrap(
         &self,
         handle: &ScopeHandle,
         sections: &[&str],
         mapper: &dyn Fn(&[(String, bool)]) -> DataAvailability,
-        fetch_remote: impl FnOnce() -> Option<RemoteSnapshot>,
-        publish: impl FnOnce(&RemoteSnapshot),
-    ) -> BootstrapOutcome {
-        // Fenced instance (newer owner epoch exists): drop before
-        // any load/fetch (§5.3 epoch conjunct, fast path — the
-        // apply guard below remains authoritative for races).
+    ) -> Result<BootstrapArm, BootstrapOutcome> {
         if handle.owner_epoch > 0 {
             match self.store.scope_head() {
                 Ok(h) if h.owner_epoch == handle.owner_epoch => {}
-                _ => return BootstrapOutcome::DroppedStale,
+                _ => return Err(BootstrapOutcome::DroppedStale),
             }
         }
-        // Step 2/3 (§6.4): ONE scoped load epoch; baseline
-        // availability derives from its activated snapshots.
         let epoch_outcomes = self.queries.load_initial_scoped_epoch(
             handle.durable_generation,
             handle.durable_generation,
@@ -781,30 +786,46 @@ where
         let outcomes = named_outcomes(&epoch_outcomes, sections, handle.durable_generation);
         let baseline = mapper(&outcomes);
         if !lock(&self.readiness).baseline_loaded(&handle.readiness_token, baseline) {
-            return BootstrapOutcome::DroppedStale;
+            return Err(BootstrapOutcome::DroppedStale);
         }
         lock(&self.readiness).reconcile_started(&handle.readiness_token);
+        Ok(BootstrapArm {
+            handle: handle.clone(),
+            sections: sections.iter().map(|s| s.to_string()).collect(),
+            baseline_has_data: baseline.has_available_data(),
+        })
+    }
 
-        let Some(snapshot) = fetch_remote() else {
-            lock(&self.readiness).reconcile_failed(&handle.readiness_token);
-            return if baseline.has_available_data() {
-                BootstrapOutcome::Degraded
-            } else {
-                BootstrapOutcome::Blocked
-            };
-        };
-        if snapshot.namespace != handle.namespace {
-            lock(&self.readiness).reconcile_failed(&handle.readiness_token);
+    /// M8-owned bootstrap step 2 (no remote snapshot): degrade/blocked.
+    pub fn finish_bootstrap_without_remote(&self, arm: BootstrapArm) -> BootstrapOutcome {
+        lock(&self.readiness).reconcile_failed(&arm.handle.readiness_token);
+        if arm.baseline_has_data {
+            BootstrapOutcome::Degraded
+        } else {
+            BootstrapOutcome::Blocked
+        }
+    }
+
+    /// M8-owned bootstrap step 2 (remote snapshot obtained by M8): guarded apply.
+    pub fn finish_bootstrap_with_remote(
+        &self,
+        arm: BootstrapArm,
+        snapshot: RemoteSnapshot,
+        mapper: &dyn Fn(&[(String, bool)]) -> DataAvailability,
+        publish: impl FnOnce(&RemoteSnapshot),
+    ) -> BootstrapOutcome {
+        if snapshot.namespace != arm.handle.namespace {
+            lock(&self.readiness).reconcile_failed(&arm.handle.readiness_token);
             return BootstrapOutcome::DroppedMismatch;
         }
-        if snapshot.generation != handle.durable_generation {
-            lock(&self.readiness).reconcile_failed(&handle.readiness_token);
+        if snapshot.generation != arm.handle.durable_generation {
+            lock(&self.readiness).reconcile_failed(&arm.handle.readiness_token);
             return BootstrapOutcome::DroppedStale;
         }
         let pair = (
-            handle.namespace.clone(),
-            handle.durable_generation,
-            handle.owner_epoch,
+            arm.handle.namespace.clone(),
+            arm.handle.durable_generation,
+            arm.handle.owner_epoch,
         );
         let applied = CompositionStore::transact(&*self.store, |tx| {
             match tx.guard_scope_typed(Some(&pair))? {
@@ -819,26 +840,25 @@ where
         match applied {
             Ok(true) => {}
             Ok(false) => {
-                lock(&self.readiness).reconcile_failed(&handle.readiness_token);
+                lock(&self.readiness).reconcile_failed(&arm.handle.readiness_token);
                 return BootstrapOutcome::DroppedStale;
             }
             Err(()) => {
-                lock(&self.readiness).reconcile_failed(&handle.readiness_token);
+                lock(&self.readiness).reconcile_failed(&arm.handle.readiness_token);
                 return BootstrapOutcome::Failed;
             }
         }
-        if self.head_is_handle(handle) {
+        if self.head_is_handle(&arm.handle) {
             publish(&snapshot);
         }
-        // Step 8 (A2 + R2-M2): re-derive from post-apply outcomes of
-        // a fresh scoped load epoch (same derivation, new epoch).
+        let section_refs: Vec<&str> = arm.sections.iter().map(|s| s.as_str()).collect();
         let post_epoch = self.queries.load_initial_scoped_epoch(
-            handle.durable_generation,
-            handle.durable_generation,
+            arm.handle.durable_generation,
+            arm.handle.durable_generation,
         );
-        let post_outcomes = named_outcomes(&post_epoch, sections, handle.durable_generation);
+        let post_outcomes = named_outcomes(&post_epoch, &section_refs, arm.handle.durable_generation);
         let auth = mapper(&post_outcomes);
-        if lock(&self.readiness).reconcile_succeeded(&handle.readiness_token, auth) {
+        if lock(&self.readiness).reconcile_succeeded(&arm.handle.readiness_token, auth) {
             BootstrapOutcome::Ready
         } else {
             BootstrapOutcome::DroppedStale

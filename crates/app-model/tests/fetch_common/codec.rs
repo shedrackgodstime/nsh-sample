@@ -870,6 +870,7 @@ pub fn enc_cancel_reason(w: &mut W, v: CancelReason) {
         CancelReason::Revocation => 4,
         CancelReason::PlannerTerminalize => 5,
         CancelReason::WaitExpired => 6,
+        CancelReason::Preempted => 7,
     });
 }
 pub fn dec_cancel_reason(r: &mut R) -> Result<CancelReason, ()> {
@@ -881,6 +882,7 @@ pub fn dec_cancel_reason(r: &mut R) -> Result<CancelReason, ()> {
         4 => CancelReason::Revocation,
         5 => CancelReason::PlannerTerminalize,
         6 => CancelReason::WaitExpired,
+        7 => CancelReason::Preempted,
         _ => return Err(()),
     })
 }
