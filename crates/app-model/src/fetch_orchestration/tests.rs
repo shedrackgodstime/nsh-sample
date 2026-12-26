@@ -4578,6 +4578,58 @@ fn invalidate_scope_zombie_expire_before_unblock() {
 }
 
 #[test]
+fn navigation_promotion_reorders_admission_before_lower_class() {
+    // C6 (partial): B queued behind A (same trigger, later seq) but
+    // navigation promotes B => B admitted first by effective class.
+    let a = handle_identity("screen-a");
+    let b = handle_identity("screen-b");
+    let probe_a = ScriptedProbe::new(1, 1);
+    let probe_b = ScriptedProbe::new(2, 2);
+    let exec = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe_a.clone()));
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget_decl());
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(exec.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (a.clone(), probe_a as Arc<dyn QueryProbe>),
+        (b.clone(), probe_b as Arc<dyn QueryProbe>),
+    ];
+    config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
+    config.engagement.arm_policy.max_arms_per_turn = 1;
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let h = Harness { planner, plan, coord, clock, life };
+
+    h.planner.register(reg_with(a.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &a);
+    fire_manual(&h, &b);
+
+    h.planner.promote_navigation(&b, FetchClass::Critical).unwrap();
+    h.clock.set_mono(100);
+    h.planner.turn().unwrap();
+
+    let work_a = deterministic_work_id(&a, 1);
+    let work_b = deterministic_work_id(&b, 1);
+    let (a_attempts, b_attempts) = h
+        .plan
+        .transact(|tx| {
+            let ledger = tx.attempt_ledger();
+            let a = ledger.iter().filter(|e| e.work_id == work_a).count();
+            let b = ledger.iter().filter(|e| e.work_id == work_b).count();
+            Ok::<_, PlanError>((a, b))
+        })
+        .unwrap();
+    assert_eq!(b_attempts, 1, "promoted B should be admitted first");
+    assert_eq!(a_attempts, 0, "A should wait behind promoted B this turn");
+}
+
+#[test]
 fn navigation_promotion_raises_effective_class_and_replaces() {
     let identity = handle_identity("screen-b");
     let probe = ScriptedProbe::new(1, 1);
