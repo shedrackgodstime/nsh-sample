@@ -6058,5 +6058,52 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             tx.put_counters(&counters).map_err(|_| PlanError::Store)
         });
     }
+
+    /// Navigation-intent promotion (fetch-timing contract v0 R1/R2):
+    /// durable waiter raising `identity` effective class to `class`
+    /// (max(declared, waiters)), so admission orders it as visible.
+    /// Replaces any existing nav promotion for the same identity.
+    pub fn promote_navigation(
+        &self,
+        identity: &FetchIdentity,
+        class: FetchClass,
+    ) -> Result<String, PlanError> {
+        let waiter_id = format!(
+            "nav:{}:{}:{}",
+            identity.validity_scope(),
+            identity.data_key,
+            identity.freshness.0
+        );
+        self.inner.fenced_store.transact(|tx| {
+            for w in tx.waiters() {
+                if w.waiter_id.0.starts_with("nav:")
+                    && &w.identity == identity
+                    && w.waiter_id.0 != waiter_id
+                {
+                    let _ = tx.remove_waiter(&w.waiter_id);
+                }
+            }
+            tx.put_waiter(&WaiterRecord {
+                waiter_id: WaiterId(waiter_id.clone()),
+                identity: identity.clone(),
+                class,
+                durability_durable: true,
+            })
+            .map_err(|_| PlanError::Store)?;
+            Ok::<(), PlanError>(())
+        })?;
+        Ok(waiter_id)
+    }
+
+    /// Clears a navigation-intent promotion waiter (R1/R4).
+    pub fn clear_navigation_promotion(
+        &self,
+        waiter_id: &str,
+    ) -> Result<(), PlanError> {
+        self.inner.fenced_store.transact(|tx| {
+            tx.remove_waiter(&WaiterId(waiter_id.to_string()))
+                .map_err(|_| PlanError::Store)
+        })
+    }
 }
 

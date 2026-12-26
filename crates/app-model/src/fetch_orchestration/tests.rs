@@ -4576,3 +4576,52 @@ fn invalidate_scope_zombie_expire_before_unblock() {
     h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
     assert_eq!(work_state(&h.coord, &work_id), WorkState::ResolvedCancelled);
 }
+
+#[test]
+fn navigation_promotion_raises_effective_class_and_replaces() {
+    let identity = handle_identity("screen-b");
+    let probe = ScriptedProbe::new(1, 1);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe, executor);
+    let reg_id = h
+        .planner
+        .register(reg_with(identity.clone(), 1, FetchClass::Bulk, vec![]))
+        .unwrap();
+
+    let before = h.planner.inner.effective_class_for(&reg_id).unwrap();
+    assert_eq!(before, FetchClass::Bulk);
+
+    // R1: navigation promotion raises effective admission class.
+    let wid = h
+        .planner
+        .promote_navigation(&identity, FetchClass::Critical)
+        .unwrap();
+    let promoted = h.planner.inner.effective_class_for(&reg_id).unwrap();
+    assert_eq!(promoted, FetchClass::Critical);
+
+    // R2: replace same-identity promotion (no duplicate waiter pile).
+    let wid2 = h
+        .planner
+        .promote_navigation(&identity, FetchClass::Foreground)
+        .unwrap();
+    let promoted2 = h.planner.inner.effective_class_for(&reg_id).unwrap();
+    assert_eq!(promoted2, FetchClass::Foreground);
+    let nav_waiters: Vec<_> = h
+        .plan
+        .transact(|tx| {
+            Ok(tx
+                .waiters()
+                .into_iter()
+                .filter(|w| w.waiter_id.0.starts_with("nav:") && w.identity == identity)
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(nav_waiters.len(), 1);
+    assert_eq!(nav_waiters[0].class, FetchClass::Foreground);
+
+    // R4: clear when navigation leaves.
+    assert_eq!(wid, wid2, "same identity uses stable waiter id");
+    h.planner.clear_navigation_promotion(&wid2).unwrap();
+    let after = h.planner.inner.effective_class_for(&reg_id).unwrap();
+    assert_eq!(after, FetchClass::Bulk);
+}
