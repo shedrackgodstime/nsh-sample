@@ -14,6 +14,11 @@
 //! the Delivery/Composition snapshot-transaction pattern. No
 //! scheduler, timer, or transport lives here.
 
+use crate::diagnostics::{
+    Consistency, DiagnosticsHandle, EntityRef, EvidenceDetail, EvidenceKind, EvidenceRecord,
+    InspectionError, InspectionResult, Level, LifecycleEvidence, LifecyclePhase,
+    Module as DiagnosticModule, Outcome as DiagnosticOutcome, SourceEventEntity,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -58,6 +63,16 @@ pub enum FailureAction {
     FailWork,
     /// Automated execution cannot safely continue.
     RequireIntervention,
+}
+
+impl FailureAction {
+    pub fn code(self) -> &'static str {
+        match self {
+            FailureAction::StayWaiting => "stay_waiting",
+            FailureAction::FailWork => "fail_work",
+            FailureAction::RequireIntervention => "require_intervention",
+        }
+    }
 }
 
 /// Dependency-failure policy (contract §9.3): what happens when a
@@ -219,6 +234,18 @@ pub enum WaitingReason {
     Intervention,
 }
 
+impl WaitingReason {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(self) -> &'static str {
+        match self {
+            WaitingReason::Dependency => "dependency",
+            WaitingReason::UncertainOutcome => "uncertain_outcome",
+            WaitingReason::RetryDelay => "retry_delay",
+            WaitingReason::Intervention => "intervention",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkState {
     Registered,
@@ -230,6 +257,22 @@ pub enum WorkState {
     ResolvedCancelled,
     ResolvedSuperseded,
     RequiresIntervention,
+}
+
+impl WorkState {
+    pub fn code(self) -> &'static str {
+        match self {
+            WorkState::Registered => "registered",
+            WorkState::Waiting => "waiting",
+            WorkState::Eligible => "eligible",
+            WorkState::InProgress => "in_progress",
+            WorkState::ResolvedCompleted => "resolved_completed",
+            WorkState::ResolvedFailed => "resolved_failed",
+            WorkState::ResolvedCancelled => "resolved_cancelled",
+            WorkState::ResolvedSuperseded => "resolved_superseded",
+            WorkState::RequiresIntervention => "requires_intervention",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -298,6 +341,116 @@ pub struct WorkRecord {
     pub data_revision: u64,
 }
 
+/// Transfer metadata exposed by redacted inspection (successor
+/// owner identity is an internal reference and never projects).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifecycleTransferInspection {
+    pub stage: TransferStage,
+    pub generation: u64,
+}
+
+/// Redacted inspection projection of a `WorkRecord` (Module 9
+/// §7.2.2): operational state and gate inputs only. Never
+/// carries `payload_ref`, `forwarded_from`,
+/// `delegated_operation_id`, `delegated_claim_token`, or
+/// `scheduling_request_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleWorkInspection {
+    pub work_id: String,
+    pub definition_id: String,
+    pub definition_version: u32,
+    pub durability: Durability,
+    pub state: WorkState,
+    pub waiting_reason: Option<WaitingReason>,
+    pub dependencies: Vec<String>,
+    pub source_event: Option<SourceEventKey>,
+    pub declaration_generation: u64,
+    pub ownership_generation: u64,
+    pub execution_scope: Option<String>,
+    pub obligation_owner: String,
+    pub validity_scope: Option<String>,
+    pub validity_generation: u64,
+    pub delegated_module: Option<String>,
+    pub delegated_worker_id: Option<String>,
+    pub delegation_declaration_generation: Option<u64>,
+    pub detached: bool,
+    pub transfer: Option<LifecycleTransferInspection>,
+    pub scheduling_status: SchedulingStatus,
+    pub scheduling_generation: u64,
+    pub is_periodic_anchor: bool,
+    pub next_due_ms: i64,
+    pub retry_not_before_ms: Option<i64>,
+    pub data_revision: u64,
+}
+
+impl LifecycleWorkInspection {
+    pub(crate) fn project(record: WorkRecord) -> Self {
+        LifecycleWorkInspection {
+            work_id: record.work_id.clone(),
+            definition_id: record.definition_id.clone(),
+            definition_version: record.definition_version,
+            durability: record.durability,
+            state: record.state,
+            waiting_reason: record.waiting_reason,
+            dependencies: record.dependencies.clone(),
+            source_event: record.source_event.clone(),
+            declaration_generation: record.declaration_generation,
+            ownership_generation: record.ownership_generation,
+            execution_scope: record.execution_scope.clone(),
+            obligation_owner: record.obligation_owner.clone(),
+            validity_scope: record.validity_scope.clone(),
+            validity_generation: record.validity_generation,
+            delegated_module: record.delegated_module.clone(),
+            delegated_worker_id: record.delegated_worker_id.clone(),
+            delegation_declaration_generation: record.delegation_declaration_generation,
+            detached: record.detached,
+            transfer: record
+                .transfer
+                .as_ref()
+                .map(|transfer| LifecycleTransferInspection {
+                    stage: transfer.stage,
+                    generation: transfer.generation,
+                }),
+            scheduling_status: record.scheduling_status,
+            scheduling_generation: record.scheduling_generation,
+            is_periodic_anchor: record.is_periodic_anchor,
+            next_due_ms: record.next_due_ms,
+            retry_not_before_ms: record.retry_not_before_ms,
+            data_revision: record.data_revision,
+        }
+    }
+}
+
+/// Redacted inspection projection of an `AttemptRecord`:
+/// identity, fencing generation, state/outcome, lease expiry,
+/// and claiming instance — no other record fields exist to leak.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LifecycleAttemptInspection {
+    pub attempt_id: String,
+    pub work_id: String,
+    pub executor_id: String,
+    pub ownership_generation: u64,
+    pub state: AttemptState,
+    pub outcome: Option<AttemptOutcome>,
+    pub claim_expires_at_ms: i64,
+    pub claim_instance: String,
+}
+
+impl LifecycleAttemptInspection {
+    pub(crate) fn project(record: AttemptRecord) -> Self {
+        LifecycleAttemptInspection {
+            attempt_id: record.attempt_id.clone(),
+            work_id: record.work_id.clone(),
+            executor_id: record.executor_id.clone(),
+            ownership_generation: record.ownership_generation,
+            state: record.state,
+            outcome: record.outcome,
+            claim_expires_at_ms: record.claim_expires_at_ms,
+            claim_instance: record.claim_instance.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttemptState {
     Claimed,
@@ -315,6 +468,17 @@ pub enum AttemptOutcome {
     Failed,
     Interrupted,
     Abandoned,
+}
+
+impl AttemptOutcome {
+    pub fn code(self) -> &'static str {
+        match self {
+            AttemptOutcome::Succeeded => "succeeded",
+            AttemptOutcome::Failed => "failed",
+            AttemptOutcome::Interrupted => "interrupted",
+            AttemptOutcome::Abandoned => "abandoned",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,6 +516,28 @@ pub enum LifecycleError {
     StaleData,
 }
 
+impl LifecycleError {
+    pub fn code(self) -> &'static str {
+        match self {
+            LifecycleError::Store => "store",
+            LifecycleError::DuplicateWorkId => "duplicate_work_id",
+            LifecycleError::NotFound => "not_found",
+            LifecycleError::NotEligible(_) => "not_eligible",
+            LifecycleError::ClaimConflict => "claim_conflict",
+            LifecycleError::StaleExecutor => "stale_executor",
+            LifecycleError::StaleGeneration => "stale_generation",
+            LifecycleError::StaleValidity => "stale_validity",
+            LifecycleError::OutcomeAlreadyRecorded => "outcome_already_recorded",
+            LifecycleError::InvalidTransition => "invalid_transition",
+            LifecycleError::UnknownDefinition => "unknown_definition",
+            LifecycleError::Delegated => "delegated",
+            LifecycleError::DelegatedOutcomeConflict => "delegated_outcome_conflict",
+            LifecycleError::ScopeClosing => "scope_closing",
+            LifecycleError::StaleData => "stale_data",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registration {
     pub work_id: String,
@@ -374,6 +560,20 @@ pub enum RecoveryDecision {
     Supersede,
     /// Resolved completed on recovery evidence.
     ResolveCompleted,
+}
+
+impl RecoveryDecision {
+    pub fn code(&self) -> &'static str {
+        match self {
+            RecoveryDecision::Resume => "resume",
+            RecoveryDecision::Wait(_) => "wait",
+            RecoveryDecision::RequireIntervention => "require_intervention",
+            RecoveryDecision::Invalidate => "invalidate",
+            RecoveryDecision::ResolveFailed => "resolve_failed",
+            RecoveryDecision::Supersede => "supersede",
+            RecoveryDecision::ResolveCompleted => "resolve_completed",
+        }
+    }
 }
 
 /// Authoritative execution state reported by a delegated owning
@@ -505,7 +705,7 @@ impl<S: crate::delivery::DeliveryStore + Sync> DelegatedExecutor
     fn state(&self, work: &WorkRecord) -> Result<DelegationState, LifecycleError> {
         let record = self
             .coordinator
-            .inspect(&work.payload_ref, &self.scope)
+            .inspect_full(&work.payload_ref, &self.scope)
             .map_err(|_| LifecycleError::Store)?;
         Ok(match record {
             // Absent record we previously claimed: purged after
@@ -544,7 +744,7 @@ impl<S: crate::delivery::DeliveryStore + Sync> DelegatedExecutor
         }
         match self
             .coordinator
-            .inspect(&work.payload_ref, &self.scope)
+            .inspect_full(&work.payload_ref, &self.scope)
         {
             Ok(Some(rec)) => Ok(rec.claim.is_none()),
             Ok(None) => Ok(true),
@@ -567,7 +767,9 @@ impl<S: crate::delivery::DeliveryStore + Sync> DelegatedExecutor
     }
 
     fn claimed_token(&self, work: &WorkRecord) -> Option<String> {
-        lock(&self.claims).get(&work.work_id).map(|c| c.claim_token.clone())
+        lock(&self.claims)
+            .get(&work.work_id)
+            .map(|c| c.claim_token.clone())
     }
 
     fn intent_policy(
@@ -576,7 +778,7 @@ impl<S: crate::delivery::DeliveryStore + Sync> DelegatedExecutor
     ) -> Result<crate::delivery::StartedReclaimPolicy, LifecycleError> {
         let record = self
             .coordinator
-            .inspect(&work.payload_ref, &self.scope)
+            .inspect_full(&work.payload_ref, &self.scope)
             .map_err(|_| LifecycleError::Store)?;
         match record {
             Some(rec) => Ok(rec.intent.started_reclaim.clone()),
@@ -651,6 +853,7 @@ pub struct LifecycleCoordinator<S: LifecycleStore> {
     definitions: Mutex<HashMap<String, WorkDefinition>>,
     instance_id: String,
     runtime: Mutex<RuntimeState>,
+    diagnostic_handle: Option<DiagnosticsHandle>,
 }
 
 /// Runtime subject state (contract §5). In-memory process state;
@@ -678,6 +881,113 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
             definitions: Mutex::new(HashMap::new()),
             instance_id: format!("{}:{}:{}", std::process::id(), seq, nanos),
             runtime: Mutex::new(RuntimeState::Created),
+            diagnostic_handle: None,
+        }
+    }
+
+    /// Supply an explicit coordinator instance ID (additive
+    /// builder; default minting in `new()` unchanged). The ID
+    /// is used only as an equality discriminator — stamped on
+    /// claims as `claim_instance` and compared in
+    /// own-vs-foreign recovery/suspension checks — never
+    /// parsed or ordered. Uniqueness requirement: supplied IDs
+    /// must be unique among simultaneously active coordinators
+    /// sharing an identity domain (e.g. one store); reusing an
+    /// ID across co-active coordinators merges their
+    /// own/foreign discrimination exactly as a mint collision
+    /// would. Intended for deterministic hosts (simulation,
+    /// tests); production hosts should keep the default.
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        self.instance_id = instance_id.into();
+        self
+    }
+
+    /// Attach the Module 9 diagnostic handle (additive builder).
+    /// Emission is post-transaction at every instrumented
+    /// boundary; sink failures are isolated by the handle.
+    pub fn with_diagnostic_handle(mut self, handle: DiagnosticsHandle) -> Self {
+        self.diagnostic_handle = Some(handle);
+        self
+    }
+
+    fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic_handle
+            .as_ref()
+            .is_some_and(|handle| handle.enabled_for(Level::Light))
+    }
+
+    fn emit_lifecycle(
+        &self,
+        kind: EvidenceKind,
+        reason_code: &'static str,
+        outcome: Option<DiagnosticOutcome>,
+        detail: LifecycleEvidence,
+        entity: EntityRef,
+    ) {
+        if let Some(handle) = &self.diagnostic_handle {
+            let mut record = EvidenceRecord::new(
+                DiagnosticModule::Lifecycle,
+                kind,
+                reason_code,
+                EvidenceDetail::Lifecycle(detail),
+            )
+            .with_entity(entity);
+            if let Some(outcome) = outcome {
+                record = record.with_outcome(outcome);
+            }
+            handle.record(record);
+        }
+    }
+
+    fn emit_error(
+        &self,
+        phase: LifecyclePhase,
+        work_id: Option<&str>,
+        attempt_id: Option<&str>,
+        error: LifecycleError,
+    ) {
+        if !self.diagnostic_enabled() {
+            return;
+        }
+        let (kind, outcome) = match error {
+            LifecycleError::Store => (EvidenceKind::Outcome, DiagnosticOutcome::Failed),
+            _ => (EvidenceKind::GateRejected, DiagnosticOutcome::Rejected),
+        };
+        self.emit_lifecycle(
+            kind,
+            error.code(),
+            Some(outcome),
+            LifecycleEvidence {
+                phase,
+                work_state: None,
+                waiting_reason: None,
+                supervision: None,
+                attempt_outcome: None,
+                recovery: None,
+            },
+            EntityRef {
+                operation_id: work_id.map(|w| w.to_string()),
+                attempt_id: attempt_id.map(|a| a.to_string()),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn lifecycle_entity(
+        work_id: Option<&str>,
+        attempt_id: Option<&str>,
+        worker_id: Option<String>,
+        source_event: Option<&SourceEventKey>,
+    ) -> EntityRef {
+        EntityRef {
+            operation_id: work_id.map(|w| w.to_string()),
+            attempt_id: attempt_id.map(|a| a.to_string()),
+            worker_id,
+            source_event: source_event.map(|key| SourceEventEntity {
+                source: key.source.clone(),
+                event_id: key.event_id.clone(),
+            }),
+            ..Default::default()
         }
     }
 
@@ -780,10 +1090,19 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         obligation_owner: &str,
         validity_scope: Option<String>,
     ) -> Result<Registration, LifecycleError> {
-        let definition = lock(&self.definitions)
-            .get(definition_id)
-            .cloned()
-            .ok_or(LifecycleError::UnknownDefinition)?;
+        let enabled = self.diagnostic_enabled();
+        let definition = match lock(&self.definitions).get(definition_id).cloned() {
+            Some(definition) => definition,
+            None => {
+                self.emit_error(
+                    LifecyclePhase::Registered,
+                    Some(work_id),
+                    None,
+                    LifecycleError::UnknownDefinition,
+                );
+                return Err(LifecycleError::UnknownDefinition);
+            }
+        };
         let validity_generation = 0; // stamped inside the registration tx below
         let record = WorkRecord {
             work_id: work_id.to_string(),
@@ -883,7 +1202,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                 }
             }
         });
-        match result {
+        let output = match result {
             Ok(r) => Ok(r),
             Err(e @ LifecycleError::Store) => {
                 let _ = e;
@@ -899,16 +1218,54 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                 }
             }
             Err(e) => Err(e),
+        };
+        if enabled {
+            match &output {
+                Ok(registration) if registration.created => {
+                    self.emit_lifecycle(
+                        EvidenceKind::Transition,
+                        "registered",
+                        Some(DiagnosticOutcome::Succeeded),
+                        LifecycleEvidence {
+                            phase: LifecyclePhase::Registered,
+                            work_state: Some(WorkState::Registered),
+                            waiting_reason: None,
+                            supervision: None,
+                            attempt_outcome: None,
+                            recovery: None,
+                        },
+                        Self::lifecycle_entity(
+                            Some(&registration.work_id),
+                            None,
+                            None,
+                            source_event.as_ref(),
+                        ),
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.emit_error(LifecyclePhase::Registered, Some(work_id), None, *error)
+                }
+            }
         }
+        output
     }
 
-    pub fn work(&self, work_id: &str) -> Result<Option<WorkRecord>, LifecycleError> {
+    /// Trusted full-record read for Lifecycle/Fetch internal
+    /// paths only (Phase 12c Option-3 pattern, as in delivery).
+    /// Not a diagnostic surface: exposes `payload_ref` and other
+    /// internal references; never feed presentation from it.
+    pub(crate) fn work_full(&self, work_id: &str) -> Result<Option<WorkRecord>, LifecycleError> {
         self.store
             .transact(|tx| Ok(tx.works().into_iter().find(|w| w.work_id == work_id)))
             .map_err(|_| LifecycleError::Store)
     }
 
-    pub fn attempt(&self, attempt_id: &str) -> Result<Option<AttemptRecord>, LifecycleError> {
+    /// Trusted full-record attempt read (see `work_full`).
+    pub(crate) fn attempt_full(
+        &self,
+        attempt_id: &str,
+    ) -> Result<Option<AttemptRecord>, LifecycleError> {
         self.store
             .transact(|tx| {
                 Ok(tx
@@ -917,6 +1274,99 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                     .find(|a| a.attempt_id == attempt_id))
             })
             .map_err(|_| LifecycleError::Store)
+    }
+
+    /// Redacted work inspection (Module 9 §7): one store
+    /// transaction read (`WithinTx`), watermark captured before
+    /// the read, missing work is a successful `Ok(None)`, store
+    /// failure is a typed `InspectionError`. Pull-only; emits
+    /// no evidence. Single-record by identity, so inherently
+    /// bounded (`limit: None`).
+    pub fn inspect_work(
+        &self,
+        work_id: &str,
+    ) -> Result<InspectionResult<Option<LifecycleWorkInspection>>, InspectionError> {
+        let watermark = self.diagnostic_handle.as_ref().map(|h| h.watermark());
+        match self.work_full(work_id) {
+            Ok(Some(record)) => Ok(InspectionResult::new(
+                Some(LifecycleWorkInspection::project(record)),
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Ok(None) => Ok(InspectionResult::new(
+                None,
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Err(error) => Err(InspectionError::new(
+                DiagnosticModule::Lifecycle,
+                error.code(),
+            )),
+        }
+    }
+
+    /// Redacted attempt inspection (see `inspect_work`).
+    pub fn inspect_attempt(
+        &self,
+        attempt_id: &str,
+    ) -> Result<InspectionResult<Option<LifecycleAttemptInspection>>, InspectionError> {
+        let watermark = self.diagnostic_handle.as_ref().map(|h| h.watermark());
+        match self.attempt_full(attempt_id) {
+            Ok(Some(record)) => Ok(InspectionResult::new(
+                Some(LifecycleAttemptInspection::project(record)),
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Ok(None) => Ok(InspectionResult::new(
+                None,
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Err(error) => Err(InspectionError::new(
+                DiagnosticModule::Lifecycle,
+                error.code(),
+            )),
+        }
+    }
+
+    /// Labelled dependency-status inspection: the existing
+    /// redacted-by-design `(work_id, DependencyOutcome)` pairs,
+    /// bounded by the work’s declared dependency count.
+    pub fn inspect_dependency_status(
+        &self,
+        work_id: &str,
+    ) -> Result<InspectionResult<Vec<(String, DependencyOutcome)>>, InspectionError> {
+        let watermark = self.diagnostic_handle.as_ref().map(|h| h.watermark());
+        match self.dependency_status(work_id) {
+            Ok(status) => Ok(InspectionResult::new(
+                status,
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Err(error) => Err(InspectionError::new(
+                DiagnosticModule::Lifecycle,
+                error.code(),
+            )),
+        }
+    }
+
+    /// Labelled scope-state inspection.
+    pub fn inspect_scope_state(
+        &self,
+        scope: &str,
+    ) -> Result<InspectionResult<ScopeLifecycle>, InspectionError> {
+        let watermark = self.diagnostic_handle.as_ref().map(|h| h.watermark());
+        match self.scope_state(scope) {
+            Ok(state) => Ok(InspectionResult::new(
+                state,
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Err(error) => Err(InspectionError::new(
+                DiagnosticModule::Lifecycle,
+                error.code(),
+            )),
+        }
     }
 
     /// Advance a validity scope's generation (scope switch):
@@ -955,7 +1405,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         &self,
         work_id: &str,
     ) -> Result<Vec<(String, DependencyOutcome)>, LifecycleError> {
-        let record = self.work(work_id)?.ok_or(LifecycleError::NotFound)?;
+        let record = self.work_full(work_id)?.ok_or(LifecycleError::NotFound)?;
         let works = self.store.transact(|tx| Ok(tx.works())).map_err(|e| e)?;
         Ok(record
             .dependencies
@@ -1048,13 +1498,22 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
 
     /// Evaluate and persist eligibility (ALL dependencies, core tier).
     pub fn evaluate(&self, work_id: &str) -> Result<bool, LifecycleError> {
+        let enabled = self.diagnostic_enabled();
         if matches!(
             *lock(&self.runtime),
             RuntimeState::Suspended | RuntimeState::Terminated
         ) {
+            self.emit_error(
+                LifecyclePhase::Evaluated,
+                Some(work_id),
+                None,
+                LifecycleError::InvalidTransition,
+            );
             return Err(LifecycleError::InvalidTransition);
         }
-        self.store
+        let mut transition: Option<(WorkState, Option<WaitingReason>)> = None;
+        let result = self
+            .store
             .transact(|tx| {
                 let works = tx.works();
                 let Some(record) = works.iter().find(|w| w.work_id == work_id).cloned() else {
@@ -1116,12 +1575,46 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                     }
                 }
                 if next.state != record.state || next.waiting_reason != record.waiting_reason {
+                    transition = Some((next.state, next.waiting_reason));
                     tx.replace_work(&next, record.declaration_generation)
                         .map_err(|_| LifecycleError::StaleGeneration)?;
                 }
                 Ok(next.state == WorkState::Eligible)
             })
-            .map_err(|e| e)
+            .map_err(|e| e);
+        if enabled {
+            match &result {
+                Ok(_) => {
+                    if let Some((state, waiting_reason)) = transition {
+                        let outcome = match state {
+                            WorkState::ResolvedFailed => DiagnosticOutcome::Failed,
+                            WorkState::Waiting | WorkState::RequiresIntervention => {
+                                DiagnosticOutcome::Deferred
+                            }
+                            _ => DiagnosticOutcome::Succeeded,
+                        };
+                        self.emit_lifecycle(
+                            EvidenceKind::Transition,
+                            state.code(),
+                            Some(outcome),
+                            LifecycleEvidence {
+                                phase: LifecyclePhase::Evaluated,
+                                work_state: Some(state),
+                                waiting_reason,
+                                supervision: None,
+                                attempt_outcome: None,
+                                recovery: None,
+                            },
+                            Self::lifecycle_entity(Some(work_id), None, None, None),
+                        );
+                    }
+                }
+                Err(error) => {
+                    self.emit_error(LifecyclePhase::Evaluated, Some(work_id), None, *error)
+                }
+            }
+        }
+        result
     }
 
     /// Claim the next attempt for eligible work. Exactly one
@@ -1133,7 +1626,9 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         attempt_id: &str,
         lease_expires_at_ms: i64,
     ) -> Result<AttemptRecord, LifecycleError> {
-        self.store
+        let enabled = self.diagnostic_enabled();
+        let result = self
+            .store
             .transact(|tx| {
                 let works = tx.works();
                 let Some(record) = works.iter().find(|w| w.work_id == work_id).cloned() else {
@@ -1262,7 +1757,37 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                     .map_err(|_| LifecycleError::Store)?;
                 Ok(attempt)
             })
-            .map_err(|e| e)
+            .map_err(|e| e);
+        if enabled {
+            match &result {
+                Ok(attempt) => self.emit_lifecycle(
+                    EvidenceKind::Transition,
+                    "claimed",
+                    None,
+                    LifecycleEvidence {
+                        phase: LifecyclePhase::Claimed,
+                        work_state: Some(WorkState::InProgress),
+                        waiting_reason: None,
+                        supervision: None,
+                        attempt_outcome: None,
+                        recovery: None,
+                    },
+                    Self::lifecycle_entity(
+                        Some(work_id),
+                        Some(&attempt.attempt_id),
+                        Some(executor_id.to_string()),
+                        None,
+                    ),
+                ),
+                Err(error) => self.emit_error(
+                    LifecyclePhase::Claimed,
+                    Some(work_id),
+                    Some(attempt_id),
+                    *error,
+                ),
+            }
+        }
+        result
     }
 
     fn transition_attempt(
@@ -1312,13 +1837,40 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         executor_id: &str,
         ownership_generation: u64,
     ) -> Result<AttemptRecord, LifecycleError> {
-        self.transition_attempt(
+        let result = self.transition_attempt(
             attempt_id,
             executor_id,
             ownership_generation,
             &[AttemptState::Claimed],
             AttemptState::Running,
-        )
+        );
+        if self.diagnostic_enabled() {
+            match &result {
+                Ok(attempt) => self.emit_lifecycle(
+                    EvidenceKind::Transition,
+                    "running",
+                    None,
+                    LifecycleEvidence {
+                        phase: LifecyclePhase::Running,
+                        work_state: Some(WorkState::InProgress),
+                        waiting_reason: None,
+                        supervision: None,
+                        attempt_outcome: None,
+                        recovery: None,
+                    },
+                    Self::lifecycle_entity(
+                        Some(&attempt.work_id),
+                        Some(attempt_id),
+                        Some(executor_id.to_string()),
+                        None,
+                    ),
+                ),
+                Err(error) => {
+                    self.emit_error(LifecyclePhase::Running, None, Some(attempt_id), *error)
+                }
+            }
+        }
+        result
     }
 
     pub fn request_cancellation(
@@ -1381,7 +1933,9 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         completion_evidence_met: bool,
         now_ms: i64,
     ) -> Result<WorkRecord, LifecycleError> {
-        self.store
+        let enabled = self.diagnostic_enabled();
+        let result = self
+            .store
             .transact(|tx| {
                 let works = tx.works();
                 let Some(mut attempt) = tx
@@ -1469,7 +2023,67 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                     .map_err(|_| LifecycleError::Store)?;
                 Ok(next)
             })
-            .map_err(|e| e)
+            .map_err(|e| e);
+        if enabled {
+            match &result {
+                Ok(record) => {
+                    let (reason_code, diag_outcome, supervision) = match outcome {
+                        AttemptOutcome::Succeeded
+                            if record.state == WorkState::ResolvedCompleted =>
+                        {
+                            ("completed", DiagnosticOutcome::Succeeded, None)
+                        }
+                        AttemptOutcome::Succeeded => {
+                            ("evidence_required", DiagnosticOutcome::Deferred, None)
+                        }
+                        AttemptOutcome::Failed => match record.state {
+                            WorkState::Waiting => (
+                                "retry_scheduled",
+                                DiagnosticOutcome::Deferred,
+                                Some(FailureAction::StayWaiting),
+                            ),
+                            WorkState::ResolvedFailed => (
+                                "failed",
+                                DiagnosticOutcome::Failed,
+                                Some(FailureAction::FailWork),
+                            ),
+                            WorkState::RequiresIntervention => (
+                                "requires_intervention",
+                                DiagnosticOutcome::Deferred,
+                                Some(FailureAction::RequireIntervention),
+                            ),
+                            _ => ("failed", DiagnosticOutcome::Failed, None),
+                        },
+                        AttemptOutcome::Interrupted | AttemptOutcome::Abandoned => {
+                            ("uncertain_outcome", DiagnosticOutcome::Deferred, None)
+                        }
+                    };
+                    self.emit_lifecycle(
+                        EvidenceKind::Outcome,
+                        reason_code,
+                        Some(diag_outcome),
+                        LifecycleEvidence {
+                            phase: LifecyclePhase::Finished,
+                            work_state: Some(record.state),
+                            waiting_reason: record.waiting_reason,
+                            supervision,
+                            attempt_outcome: Some(outcome),
+                            recovery: None,
+                        },
+                        Self::lifecycle_entity(
+                            Some(&record.work_id),
+                            Some(attempt_id),
+                            Some(executor_id.to_string()),
+                            None,
+                        ),
+                    );
+                }
+                Err(error) => {
+                    self.emit_error(LifecyclePhase::Finished, None, Some(attempt_id), *error)
+                }
+            }
+        }
+        result
     }
 
     /// Expire leases: each expired live attempt is Interrupted
@@ -1540,7 +2154,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         work_id: &str,
         executor: &dyn DelegatedExecutor,
     ) -> Result<WorkRecord, LifecycleError> {
-        let record = self.work(work_id)?.ok_or(LifecycleError::NotFound)?;
+        let record = self.work_full(work_id)?.ok_or(LifecycleError::NotFound)?;
         if record.delegated_operation_id.is_none() {
             return Ok(record);
         }
@@ -1637,7 +2251,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         work_id: &str,
         executor: &dyn DelegatedExecutor,
     ) -> Result<WorkRecord, LifecycleError> {
-        let record = self.work(work_id)?.ok_or(LifecycleError::NotFound)?;
+        let record = self.work_full(work_id)?.ok_or(LifecycleError::NotFound)?;
         if record.delegated_module.is_none() {
             return Err(LifecycleError::InvalidTransition);
         }
@@ -1763,8 +2377,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                 }
                 if let Some(existing_op) = &current.delegated_operation_id {
                     let same_intent = existing_op == &current.payload_ref
-                        && current.delegated_worker_id.as_deref()
-                            == Some(executor.worker_id());
+                        && current.delegated_worker_id.as_deref() == Some(executor.worker_id());
                     if !same_intent {
                         return Err(LifecycleError::ClaimConflict);
                     }
@@ -1786,7 +2399,8 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
             executor.claim(&record)?;
         }
         let claimed_token = executor.claimed_token(&record);
-        let final_result = self.store
+        let final_result = self
+            .store
             .transact(|tx| {
                 if matches!(
                     *lock(&self.runtime),
@@ -1882,7 +2496,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
             // Pass the freshest record (intent persisted by now),
             // not the stale pre-intent snapshot (audit m5).
             let fresh = self
-                .work(work_id)
+                .work_full(work_id)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| record.clone());
@@ -1902,7 +2516,7 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
         work_id: &str,
         executor: &dyn DelegatedExecutor,
     ) -> Result<WorkRecord, LifecycleError> {
-        let record = self.work(work_id)?.ok_or(LifecycleError::NotFound)?;
+        let record = self.work_full(work_id)?.ok_or(LifecycleError::NotFound)?;
         if record.delegated_module.is_none() {
             return Err(LifecycleError::InvalidTransition);
         }
@@ -2782,13 +3396,21 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
     /// work item and disposition interrupted attempts left by a
     /// previous coordinator. Idempotent; safe to re-run.
     pub fn recover(&self) -> Result<Vec<(String, RecoveryDecision)>, LifecycleError> {
+        let enabled = self.diagnostic_enabled();
         if matches!(
             *lock(&self.runtime),
             RuntimeState::Suspended | RuntimeState::Terminated
         ) {
+            self.emit_error(
+                LifecyclePhase::Recovered,
+                None,
+                None,
+                LifecycleError::InvalidTransition,
+            );
             return Err(LifecycleError::InvalidTransition);
         }
-        self.store
+        let result = self
+            .store
             .transact(|tx| {
                 let mut decisions = Vec::new();
                 let works = tx.works();
@@ -3297,7 +3919,47 @@ impl<S: LifecycleStore> LifecycleCoordinator<S> {
                 }
                 Ok(decisions)
             })
-            .map_err(|e| e)
+            .map_err(|e| e);
+        if enabled {
+            match &result {
+                Ok(decisions) => {
+                    for (work_id, decision) in decisions {
+                        let (outcome, waiting_reason) = match decision {
+                            RecoveryDecision::Resume => (DiagnosticOutcome::Succeeded, None),
+                            RecoveryDecision::Wait(reason) => {
+                                (DiagnosticOutcome::Deferred, *reason)
+                            }
+                            RecoveryDecision::RequireIntervention => (
+                                DiagnosticOutcome::Deferred,
+                                Some(WaitingReason::Intervention),
+                            ),
+                            RecoveryDecision::Invalidate => (DiagnosticOutcome::Failed, None),
+                            RecoveryDecision::ResolveFailed => (DiagnosticOutcome::Failed, None),
+                            RecoveryDecision::Supersede => (DiagnosticOutcome::StaleIgnored, None),
+                            RecoveryDecision::ResolveCompleted => {
+                                (DiagnosticOutcome::Succeeded, None)
+                            }
+                        };
+                        self.emit_lifecycle(
+                            EvidenceKind::Decision,
+                            decision.code(),
+                            Some(outcome),
+                            LifecycleEvidence {
+                                phase: LifecyclePhase::Recovered,
+                                work_state: None,
+                                waiting_reason,
+                                supervision: None,
+                                attempt_outcome: None,
+                                recovery: Some(decision.clone()),
+                            },
+                            Self::lifecycle_entity(Some(work_id), None, None, None),
+                        );
+                    }
+                }
+                Err(error) => self.emit_error(LifecyclePhase::Recovered, None, None, *error),
+            }
+        }
+        result
     }
 }
 

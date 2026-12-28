@@ -115,6 +115,15 @@ impl FetchClass {
             _ => None,
         }
     }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            FetchClass::Critical => "critical",
+            FetchClass::Foreground => "foreground",
+            FetchClass::Background => "background",
+            FetchClass::Bulk => "bulk",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -629,6 +638,21 @@ pub enum CancelReason {
     /// Lower-priority speculative occupant yielded to higher-priority
     /// admission pressure (general scheduler preemption).
     Preempted,
+}
+
+impl CancelReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            CancelReason::WaiterClose => "waiter_close",
+            CancelReason::Supersede => "supersede",
+            CancelReason::ScopeClose => "scope_close",
+            CancelReason::HostAbandonment => "host_abandonment",
+            CancelReason::Revocation => "revocation",
+            CancelReason::PlannerTerminalize => "planner_terminalize",
+            CancelReason::WaitExpired => "wait_expired",
+            CancelReason::Preempted => "preempted",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

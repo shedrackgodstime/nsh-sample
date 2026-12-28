@@ -23,7 +23,14 @@
 //! it travels in [`Envelope`], built by the host/command layer at
 //! local commit and carried beside the intent (spec Q4).
 
-use crate::delivery::{DeliveryIntent, ExternalOutcome, RecordScope, StartedEvidence, TransportOutcome};
+use crate::delivery::{
+    DeliveryIntent, ExternalOutcome, RecordScope, StartedEvidence, TransportOutcome,
+};
+use crate::diagnostics::{
+    Consistency, DiagnosticsHandle, EntityRef, EvidenceDetail, EvidenceKind, EvidenceRecord,
+    InspectionError, InspectionResult, Level, Module as DiagnosticModule,
+    Outcome as DiagnosticOutcome, ScopeEntity, ServerTruthEvidence, ServerTruthPhase,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
@@ -150,7 +157,10 @@ pub fn call_validator(vf: Validator, kind: &MutationKind, payload: &str) -> Vali
 
 fn scope_key(scope: &RecordScope) -> String {
     match scope {
-        RecordScope::Namespace { namespace, generation } => format!("ns:{namespace}:{generation}"),
+        RecordScope::Namespace {
+            namespace,
+            generation,
+        } => format!("ns:{namespace}:{generation}"),
         RecordScope::Background { lane } => format!("bg:{lane}"),
     }
 }
@@ -217,24 +227,84 @@ pub struct EntityState {
     pub last_seq: Option<u64>,
 }
 
+/// Coarse server operation state for redacted inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerOpStateKind {
+    Accepted,
+    Suspended,
+    Applied,
+    Terminal,
+    Quarantined,
+}
+
+/// Redacted per-operation authority projection (Module 9 §7):
+/// binding/class/state facts only — never envelope payloads,
+/// fingerprints, challenges, or nonces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerTruthOperationInspection {
+    pub operation_id: String,
+    pub scope: RecordScope,
+    pub fact_class: Option<String>,
+    pub conflict_class: Option<ConflictClass>,
+    pub state: ServerOpStateKind,
+    pub capable: Option<bool>,
+    pub art_issued: Option<bool>,
+    pub revision: Option<u64>,
+    pub reduced: bool,
+    pub definitive: Option<bool>,
+    pub server_code: Option<String>,
+}
+
+/// Redacted per-entity projection: version/tombstone facts
+/// only — domain `fields`/`facts` never project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerTruthEntityInspection {
+    pub fact_class: String,
+    pub entity_id: String,
+    pub version: u64,
+    pub tombstone: bool,
+    pub last_seq: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiveOutcome {
-    Applied { canonical: EntityState, revision: u64, duplicate: bool },
+    Applied {
+        canonical: EntityState,
+        revision: u64,
+        duplicate: bool,
+    },
     /// Minimal-tombstone tier: canonical payload purged; host must
     /// fetch canonical state before presenting (fetch-before-completion).
-    ReducedApplied { revision: u64 },
-    Accepted { art_issued: bool },
-    Terminal { code: String, definitive: bool },
-    UserActionable { code: String },
+    ReducedApplied {
+        revision: u64,
+    },
+    Accepted {
+        art_issued: bool,
+    },
+    Terminal {
+        code: String,
+        definitive: bool,
+    },
+    UserActionable {
+        code: String,
+    },
     FutureGeneration,
     Quarantined,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecuteOutcome {
-    Applied { canonical: EntityState, revision: u64 },
-    Terminal { code: String, definitive: bool },
-    Suspended { code: String },
+    Applied {
+        canonical: EntityState,
+        revision: u64,
+    },
+    Terminal {
+        code: String,
+        definitive: bool,
+    },
+    Suspended {
+        code: String,
+    },
     Quarantined,
     NotFound,
     NotCapable,
@@ -243,18 +313,49 @@ pub enum ExecuteOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusOutcome {
     Unknown,
-    Accepted { art_issued: bool },
-    Suspended { code: String, guarantee: UaGuarantee },
-    Applied { canonical: Option<EntityState>, revision: u64, reduced: bool },
-    Terminal { code: String, definitive: bool },
-    Presentation { code: String, definitive: bool },
+    Accepted {
+        art_issued: bool,
+    },
+    Suspended {
+        code: String,
+        guarantee: UaGuarantee,
+    },
+    Applied {
+        canonical: Option<EntityState>,
+        revision: u64,
+        reduced: bool,
+    },
+    Terminal {
+        code: String,
+        definitive: bool,
+    },
+    Presentation {
+        code: String,
+        definitive: bool,
+    },
     Quarantined,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandshakeError {
-    MajorMismatch { server: ContractVersion, client: ContractVersion },
-    UnsupportedMinor { server: ContractVersion, client: ContractVersion },
+    MajorMismatch {
+        server: ContractVersion,
+        client: ContractVersion,
+    },
+    UnsupportedMinor {
+        server: ContractVersion,
+        client: ContractVersion,
+    },
+}
+
+impl HandshakeError {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(&self) -> &'static str {
+        match self {
+            HandshakeError::MajorMismatch { .. } => "major_mismatch",
+            HandshakeError::UnsupportedMinor { .. } => "unsupported_minor",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +363,16 @@ pub enum AccessError {
     Revoked,
     NeedsSnapshot,
     FutureRevision,
+}
+
+impl AccessError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            AccessError::Revoked => "revoked",
+            AccessError::NeedsSnapshot => "needs_snapshot",
+            AccessError::FutureRevision => "future_revision",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,9 +412,17 @@ pub struct Signal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResumeOutcome {
     Resumed,
-    StillSuspended { code: String },
-    Applied { canonical: EntityState, revision: u64 },
-    Terminal { code: String, definitive: bool },
+    StillSuspended {
+        code: String,
+    },
+    Applied {
+        canonical: EntityState,
+        revision: u64,
+    },
+    Terminal {
+        code: String,
+        definitive: bool,
+    },
     InvalidSignal,
     NotSuspended,
 }
@@ -314,9 +433,20 @@ type ScopedId = (String, String); // (scope_key, operation_id)
 
 #[derive(Clone, Debug)]
 enum OpState {
-    Accepted { capable: bool, fence: u64, art_issued: bool, suspended_code: Option<String> },
-    Applied { canonical: EntityState, revision: u64 },
-    Terminal { code: String, definitive: bool },
+    Accepted {
+        capable: bool,
+        fence: u64,
+        art_issued: bool,
+        suspended_code: Option<String>,
+    },
+    Applied {
+        canonical: EntityState,
+        revision: u64,
+    },
+    Terminal {
+        code: String,
+        definitive: bool,
+    },
     Quarantined,
 }
 
@@ -406,7 +536,6 @@ impl Inner {
         }
     }
 
-
     fn incarnation_for(g: &mut Inner, key: &ScopedId) -> u64 {
         if let Some(v) = g.incarnation_of.get(key) {
             *v
@@ -436,11 +565,91 @@ pub const FINGERPRINT_ALG: &str = "exact-v1";
 /// every public method is one serialised transaction (spec I1.4).
 pub struct ServerTruth {
     inner: Mutex<Inner>,
+    diagnostics: Mutex<Option<DiagnosticsHandle>>,
 }
 
 impl ServerTruth {
     pub fn new(authority_id: &str) -> Self {
-        Self { inner: Mutex::new(Inner::new(authority_id.to_string())) }
+        Self {
+            inner: Mutex::new(Inner::new(authority_id.to_string())),
+            diagnostics: Mutex::new(None),
+        }
+    }
+
+    /// Attach the shared Module 9 diagnostic handle (additive).
+    /// Wrappers emit only after the inner transaction method has
+    /// returned and released the serialization lock; sink
+    /// failures are isolated by the handle.
+    pub fn set_diagnostics(&self, handle: DiagnosticsHandle) {
+        *self.diagnostics.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    fn diagnostic_handle(&self) -> Option<DiagnosticsHandle> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic_handle()
+            .is_some_and(|handle| handle.enabled_for(Level::Light))
+    }
+
+    fn emit_record(&self, record: EvidenceRecord) {
+        if let Some(handle) = self.diagnostic_handle() {
+            if handle.enabled_for(Level::Light) {
+                handle.record(record);
+            }
+        }
+    }
+
+    fn emit_server_truth(
+        &self,
+        kind: EvidenceKind,
+        reason_code: &'static str,
+        outcome: Option<DiagnosticOutcome>,
+        evidence: ServerTruthEvidence,
+        entity: EntityRef,
+    ) {
+        let mut record = EvidenceRecord::new(
+            DiagnosticModule::ServerTruth,
+            kind,
+            reason_code,
+            EvidenceDetail::ServerTruth(evidence),
+        )
+        .with_entity(entity);
+        if let Some(outcome) = outcome {
+            record = record.with_outcome(outcome);
+        }
+        self.emit_record(record);
+    }
+
+    fn scope_entity(scope: &RecordScope) -> Option<ScopeEntity> {
+        match scope {
+            RecordScope::Namespace {
+                namespace,
+                generation,
+            } => Some(ScopeEntity {
+                namespace: namespace.clone(),
+                generation: *generation,
+            }),
+            RecordScope::Background { .. } => None,
+        }
+    }
+
+    fn scope_generation(scope: &RecordScope) -> Option<u64> {
+        match scope {
+            RecordScope::Namespace { generation, .. } => Some(*generation),
+            RecordScope::Background { .. } => None,
+        }
+    }
+
+    fn conflict_class_of(&self, fact_class: &str) -> Option<ConflictClass> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.classes
+            .get(fact_class)
+            .map(|(record, _)| record.conflict_class)
     }
 
     pub fn authority_id(&self) -> String {
@@ -471,7 +680,8 @@ impl ServerTruth {
 
     pub fn set_eligibility_enabled(&self, fact_class: &str, enabled: bool) {
         let mut g = self.inner.lock().unwrap();
-        g.eligibility_enabled.insert(fact_class.to_string(), enabled);
+        g.eligibility_enabled
+            .insert(fact_class.to_string(), enabled);
         g.touch();
     }
 
@@ -490,6 +700,29 @@ impl ServerTruth {
     }
 
     pub fn handshake(&self, client: ContractVersion) -> Result<ContractVersion, HandshakeError> {
+        let result = self.handshake_inner(client);
+        if self.diagnostic_enabled() {
+            match &result {
+                Ok(_) => self.emit_server_truth(
+                    EvidenceKind::Transition,
+                    "handshake",
+                    Some(DiagnosticOutcome::Succeeded),
+                    ServerTruthEvidence::new(ServerTruthPhase::Handshake),
+                    EntityRef::default(),
+                ),
+                Err(error) => self.emit_server_truth(
+                    EvidenceKind::GateRejected,
+                    error.code(),
+                    Some(DiagnosticOutcome::Rejected),
+                    ServerTruthEvidence::new(ServerTruthPhase::Handshake),
+                    EntityRef::default(),
+                ),
+            }
+        }
+        result
+    }
+
+    fn handshake_inner(&self, client: ContractVersion) -> Result<ContractVersion, HandshakeError> {
         let server = self.inner.lock().unwrap().contract;
         if client.major != server.major {
             return Err(HandshakeError::MajorMismatch { server, client });
@@ -502,7 +735,10 @@ impl ServerTruth {
 
     pub fn grant(&self, principal: &str, scope: RecordScope) {
         let mut g = self.inner.lock().unwrap();
-        g.grants.entry(principal.to_string()).or_default().insert(scope_key(&scope));
+        g.grants
+            .entry(principal.to_string())
+            .or_default()
+            .insert(scope_key(&scope));
         g.touch();
     }
 
@@ -515,16 +751,176 @@ impl ServerTruth {
     }
 
     fn has_grant(g: &Inner, principal: &str, scope: &RecordScope) -> bool {
-        g.grants.get(principal).is_some_and(|s| s.contains(&scope_key(scope)))
+        g.grants
+            .get(principal)
+            .is_some_and(|s| s.contains(&scope_key(scope)))
     }
 
-    pub fn entity(&self, scope: &RecordScope, fact_class: &str, entity_id: &str) -> Option<EntityState> {
+    pub fn entity(
+        &self,
+        scope: &RecordScope,
+        fact_class: &str,
+        entity_id: &str,
+    ) -> Option<EntityState> {
         self.inner
             .lock()
             .unwrap()
             .entities
-            .get(&(scope_key(scope), fact_class.to_string(), entity_id.to_string()))
+            .get(&(
+                scope_key(scope),
+                fact_class.to_string(),
+                entity_id.to_string(),
+            ))
             .cloned()
+    }
+
+    /// Redacted per-operation inspection (Module 9 §7): the
+    /// caller must hold a grant for `scope` — ungranted reads
+    /// are typed `revoked` errors, never empty successes, and
+    /// no state is projected. One inner-lock read
+    /// (`PerModuleAtomic`); watermark captured before it.
+    /// Missing operations are successful `Ok(None)`.
+    pub fn inspect_operation(
+        &self,
+        principal: &str,
+        scope: &RecordScope,
+        operation_id: &str,
+    ) -> Result<InspectionResult<Option<ServerTruthOperationInspection>>, InspectionError> {
+        let watermark = self.diagnostic_handle().map(|h| h.watermark());
+        let value = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !Self::has_grant(&g, principal, scope) {
+                return Err(InspectionError::new(
+                    DiagnosticModule::ServerTruth,
+                    AccessError::Revoked.code(),
+                ));
+            }
+            let key: ScopedId = (scope_key(scope), operation_id.to_string());
+            let fact_class = g
+                .envelopes
+                .get(&key)
+                .map(|(env, _, _)| env.fact_class.clone());
+            let conflict_class = fact_class
+                .as_deref()
+                .and_then(|fc| g.classes.get(fc))
+                .map(|(record, _)| record.conflict_class);
+            let base = ServerTruthOperationInspection {
+                operation_id: operation_id.to_string(),
+                scope: scope.clone(),
+                fact_class,
+                conflict_class,
+                state: ServerOpStateKind::Accepted,
+                capable: None,
+                art_issued: None,
+                revision: None,
+                reduced: false,
+                definitive: None,
+                server_code: None,
+            };
+            if let Some(rec) = g.dedupe.get(&key) {
+                Some(match &rec.state {
+                    OpState::Accepted {
+                        capable,
+                        art_issued,
+                        suspended_code,
+                        ..
+                    } => ServerTruthOperationInspection {
+                        state: if *capable {
+                            ServerOpStateKind::Accepted
+                        } else {
+                            ServerOpStateKind::Suspended
+                        },
+                        capable: Some(*capable),
+                        art_issued: Some(*art_issued),
+                        server_code: suspended_code.clone(),
+                        ..base
+                    },
+                    OpState::Applied { revision, .. } => ServerTruthOperationInspection {
+                        state: ServerOpStateKind::Applied,
+                        revision: Some(*revision),
+                        definitive: Some(true),
+                        ..base
+                    },
+                    OpState::Terminal {
+                        code, definitive, ..
+                    } => ServerTruthOperationInspection {
+                        state: ServerOpStateKind::Terminal,
+                        definitive: Some(*definitive),
+                        server_code: Some(code.clone()),
+                        ..base
+                    },
+                    OpState::Quarantined => ServerTruthOperationInspection {
+                        state: ServerOpStateKind::Quarantined,
+                        ..base
+                    },
+                })
+            } else if let Some(min) = g.minimal.get(&key) {
+                Some(match &min.outcome {
+                    MinimalOutcome::Applied { revision } => ServerTruthOperationInspection {
+                        state: ServerOpStateKind::Applied,
+                        revision: Some(*revision),
+                        reduced: true,
+                        definitive: Some(true),
+                        ..base
+                    },
+                    MinimalOutcome::Terminal { code, definitive } => {
+                        ServerTruthOperationInspection {
+                            state: ServerOpStateKind::Terminal,
+                            definitive: Some(*definitive),
+                            server_code: Some(code.clone()),
+                            ..base
+                        }
+                    }
+                })
+            } else {
+                None
+            }
+        };
+        Ok(InspectionResult::new(
+            value,
+            Consistency::PerModuleAtomic,
+            watermark,
+        ))
+    }
+
+    /// Redacted per-entity inspection: version/tombstone facts
+    /// only, behind the same grant check as `inspect_operation`.
+    /// Domain fields/facts never project.
+    pub fn inspect_entity(
+        &self,
+        principal: &str,
+        scope: &RecordScope,
+        fact_class: &str,
+        entity_id: &str,
+    ) -> Result<InspectionResult<Option<ServerTruthEntityInspection>>, InspectionError> {
+        let watermark = self.diagnostic_handle().map(|h| h.watermark());
+        let value = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !Self::has_grant(&g, principal, scope) {
+                return Err(InspectionError::new(
+                    DiagnosticModule::ServerTruth,
+                    AccessError::Revoked.code(),
+                ));
+            }
+            g.entities
+                .get(&(
+                    scope_key(scope),
+                    fact_class.to_string(),
+                    entity_id.to_string(),
+                ))
+                .map(|state| ServerTruthEntityInspection {
+                    fact_class: fact_class.to_string(),
+                    entity_id: entity_id.to_string(),
+                    version: state.version,
+                    tombstone: state.tombstone,
+                    last_seq: state.last_seq,
+                })
+        };
+        Ok(InspectionResult::new(
+            value,
+            Consistency::PerModuleAtomic,
+            watermark,
+        ))
     }
 
     fn current_entity(g: &Inner, key: &(String, String, String)) -> EntityState {
@@ -533,11 +929,7 @@ impl ServerTruth {
 
     /// Classify + apply a mutation against committed entity state.
     /// Returns Err(terminal_code) for deterministic rejections.
-    fn classify_apply(
-        g: &mut Inner,
-        env: &Envelope,
-        payload: &str,
-    ) -> Result<EntityState, String> {
+    fn classify_apply(g: &mut Inner, env: &Envelope, payload: &str) -> Result<EntityState, String> {
         let (record, validator) = match g.classes.get(&env.fact_class) {
             Some(v) => v.clone(),
             None => return Err("unknown_fact_class".into()),
@@ -549,12 +941,20 @@ impl ServerTruth {
                 Validation::Ok => {}
             }
         }
-        let ekey = (scope_key(&env.scope), env.fact_class.clone(), env.entity_id.clone());
+        let ekey = (
+            scope_key(&env.scope),
+            env.fact_class.clone(),
+            env.entity_id.clone(),
+        );
         let current = Self::current_entity(g, &ekey);
         match record.conflict_class {
             ConflictClass::ServerOrdered => {}
             ConflictClass::RejectOnConflict => {
-                let expected = if current.version == 0 && !current.tombstone && current.fields.is_empty() && current.facts.is_empty() {
+                let expected = if current.version == 0
+                    && !current.tombstone
+                    && current.fields.is_empty()
+                    && current.facts.is_empty()
+                {
                     // Entity never existed in this incarnation of the log.
                     match env.base_version {
                         None | Some(0) => {}
@@ -624,7 +1024,11 @@ impl ServerTruth {
         }
         match &env.kind {
             MutationKind::Append { fact } => {
-                let ekey = (scope_key(&env.scope), env.fact_class.clone(), env.entity_id.clone());
+                let ekey = (
+                    scope_key(&env.scope),
+                    env.fact_class.clone(),
+                    env.entity_id.clone(),
+                );
                 let mut next = Self::current_entity(g, &ekey);
                 next.facts.push(fact.clone());
                 next.tombstone = false;
@@ -638,7 +1042,11 @@ impl ServerTruth {
     fn commit_apply(g: &mut Inner, env: &Envelope, mut next: EntityState) -> (EntityState, u64) {
         g.revision += 1;
         next.version = g.revision;
-        let ekey = (scope_key(&env.scope), env.fact_class.clone(), env.entity_id.clone());
+        let ekey = (
+            scope_key(&env.scope),
+            env.fact_class.clone(),
+            env.entity_id.clone(),
+        );
         let deleted = next.tombstone;
         g.entities.insert(ekey, next.clone());
         g.log.push(LogEntry {
@@ -666,12 +1074,18 @@ impl ServerTruth {
             DedupeRecord {
                 fingerprint,
                 incarnation,
-                state: OpState::Terminal { code: code.to_string(), definitive, },
+                state: OpState::Terminal {
+                    code: code.to_string(),
+                    definitive,
+                },
                 created_seq: g.commit_seq,
                 finished_seq: g.commit_seq,
             },
         );
-        ReceiveOutcome::Terminal { code: code.to_string(), definitive }
+        ReceiveOutcome::Terminal {
+            code: code.to_string(),
+            definitive,
+        }
     }
 
     fn mismatch_outcome(
@@ -692,7 +1106,10 @@ impl ServerTruth {
         let count = g.presentations.keys().filter(|(k, _)| k == key).count();
         if count >= PRESENTATION_BOUND {
             // Beyond bound: non-recorded plain terminal (never definitive).
-            return ReceiveOutcome::Terminal { code: "fingerprint_mismatch".into(), definitive: false };
+            return ReceiveOutcome::Terminal {
+                code: "fingerprint_mismatch".into(),
+                definitive: false,
+            };
         }
         g.touch();
         g.presentations.insert(
@@ -703,11 +1120,88 @@ impl ServerTruth {
                 alg_id: FINGERPRINT_ALG.to_string(),
             },
         );
-        ReceiveOutcome::Terminal { code: "fingerprint_mismatch".into(), definitive: basis_definitive }
+        ReceiveOutcome::Terminal {
+            code: "fingerprint_mismatch".into(),
+            definitive: basis_definitive,
+        }
     }
 
     /// The acceptance transaction (spec Q1/Q2/Q6/Q9).
     pub fn receive(&self, intent: &DeliveryIntent, env: &Envelope) -> ReceiveOutcome {
+        let outcome = self.receive_inner(intent, env);
+        if self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::Received);
+            evidence.conflict_class = self.conflict_class_of(&env.fact_class);
+            evidence.generation = Self::scope_generation(&env.scope);
+            let (reason_code, kind, diag_outcome) = match &outcome {
+                ReceiveOutcome::Applied {
+                    revision,
+                    duplicate,
+                    ..
+                } => {
+                    evidence.duplicate = *duplicate;
+                    evidence.revision = Some(*revision);
+                    evidence.definitive = Some(true);
+                    (
+                        if *duplicate { "duplicate" } else { "applied" },
+                        EvidenceKind::Outcome,
+                        DiagnosticOutcome::Succeeded,
+                    )
+                }
+                ReceiveOutcome::ReducedApplied { revision } => {
+                    evidence.revision = Some(*revision);
+                    evidence.definitive = Some(true);
+                    (
+                        "reduced_applied",
+                        EvidenceKind::Outcome,
+                        DiagnosticOutcome::Succeeded,
+                    )
+                }
+                ReceiveOutcome::Accepted { .. } => (
+                    "accepted",
+                    EvidenceKind::Decision,
+                    DiagnosticOutcome::Deferred,
+                ),
+                ReceiveOutcome::Terminal { code, definitive } => {
+                    evidence.server_code = Some(code.clone());
+                    evidence.definitive = Some(*definitive);
+                    ("terminal", EvidenceKind::Outcome, DiagnosticOutcome::Failed)
+                }
+                ReceiveOutcome::UserActionable { code } => {
+                    evidence.server_code = Some(code.clone());
+                    (
+                        "user_actionable",
+                        EvidenceKind::Decision,
+                        DiagnosticOutcome::Deferred,
+                    )
+                }
+                ReceiveOutcome::FutureGeneration => (
+                    "future_generation",
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                ),
+                ReceiveOutcome::Quarantined => (
+                    "quarantined",
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                ),
+            };
+            self.emit_server_truth(
+                kind,
+                reason_code,
+                Some(diag_outcome),
+                evidence,
+                EntityRef {
+                    operation_id: Some(env.operation_id.clone()),
+                    scope: Self::scope_entity(&env.scope),
+                    ..Default::default()
+                },
+            );
+        }
+        outcome
+    }
+
+    fn receive_inner(&self, intent: &DeliveryIntent, env: &Envelope) -> ReceiveOutcome {
         let mut g = self.inner.lock().unwrap();
         let key: ScopedId = (scope_key(&env.scope), env.operation_id.clone());
         let fp = env.fingerprint(&intent.command, &intent.payload);
@@ -722,22 +1216,34 @@ impl ServerTruth {
                 return Self::mismatch_outcome(&mut g, &key, &fp, basis_def, rec.incarnation);
             }
             return match &rec.state {
-                OpState::Applied { canonical, revision } => ReceiveOutcome::Applied {
+                OpState::Applied {
+                    canonical,
+                    revision,
+                } => ReceiveOutcome::Applied {
                     canonical: canonical.clone(),
                     revision: *revision,
                     duplicate: true,
                 },
-                OpState::Terminal { code, definitive, .. } => ReceiveOutcome::Terminal {
+                OpState::Terminal {
+                    code, definitive, ..
+                } => ReceiveOutcome::Terminal {
                     code: code.clone(),
                     definitive: *definitive,
                 },
-                OpState::Accepted { capable, art_issued, suspended_code, .. } => {
+                OpState::Accepted {
+                    capable,
+                    art_issued,
+                    suspended_code,
+                    ..
+                } => {
                     if !*capable {
                         if let Some(code) = suspended_code {
                             return ReceiveOutcome::UserActionable { code: code.clone() };
                         }
                     }
-                    ReceiveOutcome::Accepted { art_issued: *art_issued }
+                    ReceiveOutcome::Accepted {
+                        art_issued: *art_issued,
+                    }
                 }
                 OpState::Quarantined => ReceiveOutcome::Quarantined,
             };
@@ -752,9 +1258,9 @@ impl ServerTruth {
                 return Self::mismatch_outcome(&mut g, &key, &fp, basis_def, min.incarnation);
             }
             return match &min.outcome {
-                MinimalOutcome::Applied { revision } => {
-                    ReceiveOutcome::ReducedApplied { revision: *revision }
-                }
+                MinimalOutcome::Applied { revision } => ReceiveOutcome::ReducedApplied {
+                    revision: *revision,
+                },
                 MinimalOutcome::Terminal { code, definitive } => ReceiveOutcome::Terminal {
                     code: code.clone(),
                     definitive: *definitive,
@@ -763,7 +1269,11 @@ impl ServerTruth {
         }
 
         // (3) New operation: generation validation (I9.1/I9.2).
-        if let RecordScope::Namespace { namespace, generation } = &env.scope {
+        if let RecordScope::Namespace {
+            namespace,
+            generation,
+        } = &env.scope
+        {
             // Unseeded namespaces adopt the first presented generation as
             // head (deployments seed authoritative heads via
             // `seed_generation_head`); thereafter I9.1/I9.2 apply.
@@ -806,7 +1316,9 @@ impl ServerTruth {
                         // Envelope side-table was written above: a domain
                         // commit for watermark purposes.
                         g.touch();
-                        return ReceiveOutcome::UserActionable { code: code.to_string() };
+                        return ReceiveOutcome::UserActionable {
+                            code: code.to_string(),
+                        };
                     }
                     // Strong: capture directly to UA-suspended (declared initial fence = 1).
                     let incarnation = Inner::incarnation_for(&mut *g, &key);
@@ -830,7 +1342,9 @@ impl ServerTruth {
                     );
                     let challenge = format!("ua-{}-{}-1", scope_key(&env.scope), env.operation_id);
                     g.suspended_challenges.insert(key.clone(), challenge);
-                    return ReceiveOutcome::UserActionable { code: code.to_string() };
+                    return ReceiveOutcome::UserActionable {
+                        code: code.to_string(),
+                    };
                 }
                 Validation::Ok => {}
             }
@@ -858,7 +1372,9 @@ impl ServerTruth {
                             // step-(4) weak path (envelope side-table was
                             // already written: a domain commit).
                             g.touch();
-                            return ReceiveOutcome::UserActionable { code: ua_code.to_string() };
+                            return ReceiveOutcome::UserActionable {
+                                code: ua_code.to_string(),
+                            };
                         }
                         let incarnation = Inner::incarnation_for(&mut *g, &key);
                         g.touch();
@@ -878,13 +1394,17 @@ impl ServerTruth {
                                 finished_seq: seq,
                             },
                         );
-                        let challenge = format!("ua-{}-{}-1", scope_key(&env.scope), env.operation_id);
+                        let challenge =
+                            format!("ua-{}-{}-1", scope_key(&env.scope), env.operation_id);
                         g.suspended_challenges.insert(key.clone(), challenge);
-                        return ReceiveOutcome::UserActionable { code: ua_code.to_string() };
+                        return ReceiveOutcome::UserActionable {
+                            code: ua_code.to_string(),
+                        };
                     }
                     return Self::insert_terminal(&mut g, &key, fp, &code, true);
                 }
-                let art_issued = record.art_eligible && Self::class_art_enabled(&g, &env.fact_class);
+                let art_issued =
+                    record.art_eligible && Self::class_art_enabled(&g, &env.fact_class);
                 let incarnation = Inner::incarnation_for(&mut *g, &key);
                 g.touch();
                 let seq = g.commit_seq;
@@ -893,7 +1413,12 @@ impl ServerTruth {
                     DedupeRecord {
                         fingerprint: fp,
                         incarnation,
-                        state: OpState::Accepted { capable: true, fence: 0, art_issued, suspended_code: None },
+                        state: OpState::Accepted {
+                            capable: true,
+                            fence: 0,
+                            art_issued,
+                            suspended_code: None,
+                        },
                         created_seq: seq,
                         finished_seq: seq,
                     },
@@ -903,7 +1428,13 @@ impl ServerTruth {
         }
     }
 
-    fn apply_now(&self, g: &mut Inner, intent: &DeliveryIntent, env: &Envelope, fp: String) -> ReceiveOutcome {
+    fn apply_now(
+        &self,
+        g: &mut Inner,
+        intent: &DeliveryIntent,
+        env: &Envelope,
+        fp: String,
+    ) -> ReceiveOutcome {
         let record = g.classes.get(&env.fact_class).unwrap().0.clone();
         let next_res = if record.conflict_class == ConflictClass::AppendOnlyUnion {
             Self::append_apply(g, env, &intent.payload)
@@ -921,7 +1452,9 @@ impl ServerTruth {
                     // the internal prefix (C1/DD1).
                     if record.ua_guarantee == UaGuarantee::Weak {
                         g.touch();
-                        return ReceiveOutcome::UserActionable { code: ua_code.to_string() };
+                        return ReceiveOutcome::UserActionable {
+                            code: ua_code.to_string(),
+                        };
                     }
                     let incarnation = Inner::incarnation_for(&mut *g, &key);
                     g.touch();
@@ -941,10 +1474,11 @@ impl ServerTruth {
                             finished_seq: seq,
                         },
                     );
-                    let challenge =
-                        format!("ua-{}-{}-1", scope_key(&env.scope), env.operation_id);
+                    let challenge = format!("ua-{}-{}-1", scope_key(&env.scope), env.operation_id);
                     g.suspended_challenges.insert(key.clone(), challenge);
-                    return ReceiveOutcome::UserActionable { code: ua_code.to_string() };
+                    return ReceiveOutcome::UserActionable {
+                        code: ua_code.to_string(),
+                    };
                 }
                 Self::insert_terminal(g, &key, fp, &code, true)
             }
@@ -957,12 +1491,19 @@ impl ServerTruth {
                     DedupeRecord {
                         fingerprint: fp,
                         incarnation,
-                        state: OpState::Applied { canonical: canonical.clone(), revision },
+                        state: OpState::Applied {
+                            canonical: canonical.clone(),
+                            revision,
+                        },
                         created_seq: g.commit_seq,
                         finished_seq: g.commit_seq,
                     },
                 );
-                ReceiveOutcome::Applied { canonical, revision, duplicate: false }
+                ReceiveOutcome::Applied {
+                    canonical,
+                    revision,
+                    duplicate: false,
+                }
             }
         }
     }
@@ -971,6 +1512,65 @@ impl ServerTruth {
     /// revalidation (R4-2): failure terminalizes (non-ART) or
     /// quarantines + incident flag (ART).
     pub fn execute(&self, scope: &RecordScope, operation_id: &str) -> ExecuteOutcome {
+        let outcome = self.execute_inner(scope, operation_id);
+        if self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::Executed);
+            evidence.generation = Self::scope_generation(scope);
+            let (reason_code, kind, diag_outcome) = match &outcome {
+                ExecuteOutcome::Applied { revision, .. } => {
+                    evidence.revision = Some(*revision);
+                    evidence.definitive = Some(true);
+                    (
+                        "applied",
+                        EvidenceKind::Outcome,
+                        DiagnosticOutcome::Succeeded,
+                    )
+                }
+                ExecuteOutcome::Terminal { code, definitive } => {
+                    evidence.server_code = Some(code.clone());
+                    evidence.definitive = Some(*definitive);
+                    ("terminal", EvidenceKind::Outcome, DiagnosticOutcome::Failed)
+                }
+                ExecuteOutcome::Suspended { code } => {
+                    evidence.server_code = Some(code.clone());
+                    (
+                        "suspended",
+                        EvidenceKind::Decision,
+                        DiagnosticOutcome::Deferred,
+                    )
+                }
+                ExecuteOutcome::Quarantined => (
+                    "quarantined",
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                ),
+                ExecuteOutcome::NotFound => (
+                    "not_found",
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                ),
+                ExecuteOutcome::NotCapable => (
+                    "not_capable",
+                    EvidenceKind::Decision,
+                    DiagnosticOutcome::Deferred,
+                ),
+            };
+            self.emit_server_truth(
+                kind,
+                reason_code,
+                Some(diag_outcome),
+                evidence,
+                EntityRef {
+                    operation_id: Some(operation_id.to_string()),
+                    scope: Self::scope_entity(scope),
+                    ..Default::default()
+                },
+            );
+        }
+        outcome
+    }
+
+    fn execute_inner(&self, scope: &RecordScope, operation_id: &str) -> ExecuteOutcome {
         let mut g = self.inner.lock().unwrap();
         let key: ScopedId = (scope_key(scope), operation_id.to_string());
         let (state, fp, env_hint) = match g.dedupe.get(&key) {
@@ -991,10 +1591,19 @@ impl ServerTruth {
         };
         let _ = env_hint;
         let (capable, art_issued) = match &state {
-            OpState::Accepted { capable, art_issued, .. } => (*capable, *art_issued),
+            OpState::Accepted {
+                capable,
+                art_issued,
+                ..
+            } => (*capable, *art_issued),
             OpState::Applied { .. } => return ExecuteOutcome::NotCapable,
-            OpState::Terminal { code, definitive, .. } => {
-                return ExecuteOutcome::Terminal { code: code.clone(), definitive: *definitive }
+            OpState::Terminal {
+                code, definitive, ..
+            } => {
+                return ExecuteOutcome::Terminal {
+                    code: code.clone(),
+                    definitive: *definitive,
+                };
             }
             OpState::Quarantined => return ExecuteOutcome::Quarantined,
         };
@@ -1039,37 +1648,51 @@ impl ServerTruth {
                     if let OpState::Accepted { fence, .. } = &mut rec.state {
                         *fence += 1;
                     }
-                    rec.state = OpState::Applied { canonical: canonical.clone(), revision };
+                    rec.state = OpState::Applied {
+                        canonical: canonical.clone(),
+                        revision,
+                    };
                     rec.finished_seq = seq;
                 }
                 g.suspended_challenges.remove(key);
-                ExecuteOutcome::Applied { canonical, revision }
+                ExecuteOutcome::Applied {
+                    canonical,
+                    revision,
+                }
             }
             Err(code) => {
                 if !art_issued {
                     if let Some(ua_code) = code.strip_prefix("ua:") {
-                    // Still needs remedy: suspend (capability withdrawn),
-                    // never terminalize a still-UA situation.
-                    let mut new_fence = 0u64;
-                    if let Some(rec) = g.dedupe.get_mut(key) {
-                        if let OpState::Accepted { capable, fence, suspended_code, .. } = &mut rec.state {
-                            *capable = false;
-                            *fence += 1;
-                            new_fence = *fence;
-                            *suspended_code = Some(ua_code.to_string());
+                        // Still needs remedy: suspend (capability withdrawn),
+                        // never terminalize a still-UA situation.
+                        let mut new_fence = 0u64;
+                        if let Some(rec) = g.dedupe.get_mut(key) {
+                            if let OpState::Accepted {
+                                capable,
+                                fence,
+                                suspended_code,
+                                ..
+                            } = &mut rec.state
+                            {
+                                *capable = false;
+                                *fence += 1;
+                                new_fence = *fence;
+                                *suspended_code = Some(ua_code.to_string());
+                            }
                         }
-                    }
-                    g.touch();
-                    let seq = g.commit_seq;
-                    let challenge = format!(
-                        "ua-{}-{}-{}-{}",
-                        scope_key(&env.scope),
-                        env.operation_id,
-                        new_fence,
-                        seq
-                    );
-                    g.suspended_challenges.insert(key.clone(), challenge);
-                    return ExecuteOutcome::Suspended { code: ua_code.to_string() };
+                        g.touch();
+                        let seq = g.commit_seq;
+                        let challenge = format!(
+                            "ua-{}-{}-{}-{}",
+                            scope_key(&env.scope),
+                            env.operation_id,
+                            new_fence,
+                            seq
+                        );
+                        g.suspended_challenges.insert(key.clone(), challenge);
+                        return ExecuteOutcome::Suspended {
+                            code: ua_code.to_string(),
+                        };
                     }
                 }
                 if art_issued {
@@ -1092,7 +1715,10 @@ impl ServerTruth {
                         if let OpState::Accepted { fence, .. } = &mut rec.state {
                             *fence += 1;
                         }
-                        rec.state = OpState::Terminal { code: code.clone(), definitive };
+                        rec.state = OpState::Terminal {
+                            code: code.clone(),
+                            definitive,
+                        };
                         rec.finished_seq = seq;
                     }
                     g.suspended_challenges.remove(key);
@@ -1105,16 +1731,42 @@ impl ServerTruth {
     /// Suspend a capable captured operation (UA issuance path for
     /// async endpoints). ART-issued operations cannot be suspended (I1.5).
     pub fn suspend(&self, scope: &RecordScope, operation_id: &str, code: &str) -> bool {
+        let suspended = self.suspend_inner(scope, operation_id, code);
+        if suspended && self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::Suspended);
+            evidence.generation = Self::scope_generation(scope);
+            evidence.server_code = Some(code.to_string());
+            self.emit_server_truth(
+                EvidenceKind::Transition,
+                "suspended",
+                Some(DiagnosticOutcome::Succeeded),
+                evidence,
+                EntityRef {
+                    operation_id: Some(operation_id.to_string()),
+                    scope: Self::scope_entity(scope),
+                    ..Default::default()
+                },
+            );
+        }
+        suspended
+    }
+
+    fn suspend_inner(&self, scope: &RecordScope, operation_id: &str, code: &str) -> bool {
         let mut g = self.inner.lock().unwrap();
         let key: ScopedId = (scope_key(scope), operation_id.to_string());
         if let Some(rec) = g.dedupe.get_mut(&key) {
-            if let OpState::Accepted { capable, fence, art_issued, suspended_code } = &mut rec.state {
+            if let OpState::Accepted {
+                capable,
+                fence,
+                art_issued,
+                suspended_code,
+            } = &mut rec.state
+            {
                 if *capable && !*art_issued {
                     *capable = false;
                     *fence += 1;
                     *suspended_code = Some(code.to_string());
-                    let challenge =
-                        format!("ua-{}-{}-{}", scope_key(scope), operation_id, *fence);
+                    let challenge = format!("ua-{}-{}-{}", scope_key(scope), operation_id, *fence);
                     g.suspended_challenges.insert(key.clone(), challenge);
                     g.touch();
                     return true;
@@ -1139,16 +1791,25 @@ impl ServerTruth {
         if g.used_nonces.contains(&sig.nonce) {
             return false;
         }
-        let Some(rec) = g.dedupe.get(key) else { return false };
+        let Some(rec) = g.dedupe.get(key) else {
+            return false;
+        };
         match &rec.state {
-            OpState::Accepted { capable, fence, suspended_code, .. } => {
+            OpState::Accepted {
+                capable,
+                fence,
+                suspended_code,
+                ..
+            } => {
                 if *fence != sig.fence {
                     return false;
                 }
                 if expect_suspended {
                     !*capable
                         && suspended_code.as_deref() == Some(sig.code.as_str())
-                        && g.suspended_challenges.get(key).is_some_and(|c| c == &sig.nonce)
+                        && g.suspended_challenges
+                            .get(key)
+                            .is_some_and(|c| c == &sig.nonce)
                 } else {
                     // Capable abandon: fence + nonce only.
                     *capable
@@ -1163,6 +1824,76 @@ impl ServerTruth {
     /// collapsed resume applies in the same transaction for SyncApply
     /// classes or when `collapse` is set by the endpoint shape.
     pub fn resume(
+        &self,
+        scope: &RecordScope,
+        operation_id: &str,
+        sig: &Signal,
+        collapse: bool,
+    ) -> Result<ResumeOutcome, String> {
+        let result = self.resume_inner(scope, operation_id, sig, collapse);
+        if self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::Resumed);
+            evidence.generation = Self::scope_generation(scope);
+            let (reason_code, kind, diag_outcome) = match &result {
+                Ok(ResumeOutcome::Resumed) => (
+                    "resumed",
+                    EvidenceKind::Transition,
+                    DiagnosticOutcome::Succeeded,
+                ),
+                Ok(ResumeOutcome::StillSuspended { code }) => {
+                    evidence.server_code = Some(code.clone());
+                    (
+                        "still_suspended",
+                        EvidenceKind::Decision,
+                        DiagnosticOutcome::Deferred,
+                    )
+                }
+                Ok(ResumeOutcome::Applied { revision, .. }) => {
+                    evidence.revision = Some(*revision);
+                    evidence.definitive = Some(true);
+                    (
+                        "applied",
+                        EvidenceKind::Outcome,
+                        DiagnosticOutcome::Succeeded,
+                    )
+                }
+                Ok(ResumeOutcome::Terminal { code, definitive }) => {
+                    evidence.server_code = Some(code.clone());
+                    evidence.definitive = Some(*definitive);
+                    ("terminal", EvidenceKind::Outcome, DiagnosticOutcome::Failed)
+                }
+                Ok(ResumeOutcome::InvalidSignal) => (
+                    "invalid_signal",
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                ),
+                Ok(ResumeOutcome::NotSuspended) => (
+                    "not_suspended",
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                ),
+                Err(_) => (
+                    "resume_failed",
+                    EvidenceKind::Outcome,
+                    DiagnosticOutcome::Failed,
+                ),
+            };
+            self.emit_server_truth(
+                kind,
+                reason_code,
+                Some(diag_outcome),
+                evidence,
+                EntityRef {
+                    operation_id: Some(operation_id.to_string()),
+                    scope: Self::scope_entity(scope),
+                    ..Default::default()
+                },
+            );
+        }
+        result
+    }
+
+    fn resume_inner(
         &self,
         scope: &RecordScope,
         operation_id: &str,
@@ -1214,7 +1945,9 @@ impl ServerTruth {
                         *suspended_code = Some(ua_code.to_string());
                     }
                 }
-                return Ok(ResumeOutcome::StillSuspended { code: ua_code.to_string() });
+                return Ok(ResumeOutcome::StillSuspended {
+                    code: ua_code.to_string(),
+                });
             }
             let definitive = record.ua_guarantee == UaGuarantee::Strong
                 && Self::class_eligibility(&g, &env.fact_class);
@@ -1224,26 +1957,41 @@ impl ServerTruth {
                 if let OpState::Accepted { fence, .. } = &mut rec.state {
                     *fence += 1;
                 }
-                rec.state = OpState::Terminal { code: code.clone(), definitive, };
+                rec.state = OpState::Terminal {
+                    code: code.clone(),
+                    definitive,
+                };
                 rec.finished_seq = seq;
             }
             g.suspended_challenges.remove(&key);
             return Ok(ResumeOutcome::Terminal { code, definitive });
         }
         if collapse || record.apply_mode == ApplyMode::SyncApply {
-            return Ok(match self.apply_captured(&mut g, &key, &env, &payload, false) {
-                ExecuteOutcome::Applied { canonical, revision } => {
-                    ResumeOutcome::Applied { canonical, revision }
-                }
-                ExecuteOutcome::Terminal { code, definitive } => {
-                    ResumeOutcome::Terminal { code, definitive }
-                }
-                ExecuteOutcome::Suspended { code } => ResumeOutcome::StillSuspended { code },
-                _ => ResumeOutcome::Resumed,
-            });
+            return Ok(
+                match self.apply_captured(&mut g, &key, &env, &payload, false) {
+                    ExecuteOutcome::Applied {
+                        canonical,
+                        revision,
+                    } => ResumeOutcome::Applied {
+                        canonical,
+                        revision,
+                    },
+                    ExecuteOutcome::Terminal { code, definitive } => {
+                        ResumeOutcome::Terminal { code, definitive }
+                    }
+                    ExecuteOutcome::Suspended { code } => ResumeOutcome::StillSuspended { code },
+                    _ => ResumeOutcome::Resumed,
+                },
+            );
         }
         if let Some(rec) = g.dedupe.get_mut(&key) {
-            if let OpState::Accepted { capable, fence, suspended_code, .. } = &mut rec.state {
+            if let OpState::Accepted {
+                capable,
+                fence,
+                suspended_code,
+                ..
+            } = &mut rec.state
+            {
                 *capable = true;
                 *fence += 1;
                 *suspended_code = None;
@@ -1258,6 +2006,26 @@ impl ServerTruth {
     /// (payload-changing remedy exit, I6.2(f)) or of a capable
     /// operation (I10.2). ART-issued operations cannot be abandoned.
     pub fn abandon(&self, scope: &RecordScope, operation_id: &str, sig: &Signal) -> bool {
+        let abandoned = self.abandon_inner(scope, operation_id, sig);
+        if abandoned && self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::Abandoned);
+            evidence.generation = Self::scope_generation(scope);
+            self.emit_server_truth(
+                EvidenceKind::Transition,
+                "abandoned",
+                Some(DiagnosticOutcome::Succeeded),
+                evidence,
+                EntityRef {
+                    operation_id: Some(operation_id.to_string()),
+                    scope: Self::scope_entity(scope),
+                    ..Default::default()
+                },
+            );
+        }
+        abandoned
+    }
+
+    fn abandon_inner(&self, scope: &RecordScope, operation_id: &str, sig: &Signal) -> bool {
         let mut g = self.inner.lock().unwrap();
         let key: ScopedId = (scope_key(scope), operation_id.to_string());
         let suspended = matches!(
@@ -1271,20 +2039,29 @@ impl ServerTruth {
         } else if !Self::check_signal(&g, &key, sig, false) {
             return false;
         }
-        if matches!(g.dedupe.get(&key).map(|r| &r.state), Some(OpState::Accepted { art_issued: true, .. })) {
+        if matches!(
+            g.dedupe.get(&key).map(|r| &r.state),
+            Some(OpState::Accepted {
+                art_issued: true,
+                ..
+            })
+        ) {
             return false;
         }
         g.used_nonces.insert(sig.nonce.clone());
         g.suspended_challenges.remove(&key);
-        let code = if suspended { "UA_superseded" } else { "abandoned" };
+        let code = if suspended {
+            "UA_superseded"
+        } else {
+            "abandoned"
+        };
         // Definitive only under strong-class + eligibility (I10.3(d)
         // derivation list) — never hardcoded true.
         let definitive = g
             .envelope_of(&key)
             .and_then(|(e, _, _)| g.classes.get(&e.fact_class).map(|v| v.0.clone()))
             .is_some_and(|r| {
-                r.ua_guarantee == UaGuarantee::Strong
-                    && Self::class_eligibility(&g, &r.fact_class)
+                r.ua_guarantee == UaGuarantee::Strong && Self::class_eligibility(&g, &r.fact_class)
             });
         g.touch();
         let seq = g.commit_seq;
@@ -1292,7 +2069,10 @@ impl ServerTruth {
             if let OpState::Accepted { fence, .. } = &mut rec.state {
                 *fence += 1;
             }
-            rec.state = OpState::Terminal { code: code.to_string(), definitive, };
+            rec.state = OpState::Terminal {
+                code: code.to_string(),
+                definitive,
+            };
             rec.finished_seq = seq;
         }
         g.touch();
@@ -1304,6 +2084,51 @@ impl ServerTruth {
     /// (apply); a quarantined ART op blocks rotation
     /// (`Err("art_pending")`, abort counted — head unchanged).
     pub fn rotate_generation(&self, namespace: &str, new_generation: u64) -> Result<u64, String> {
+        let result = self.rotate_generation_inner(namespace, new_generation);
+        if self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::GenerationRotated);
+            match &result {
+                Ok(revision) => {
+                    // rotate_generation returns the new revision;
+                    // the rotated-to generation is the parameter.
+                    evidence.generation = Some(new_generation);
+                    evidence.revision = Some(*revision);
+                    self.emit_server_truth(
+                        EvidenceKind::Transition,
+                        "generation_rotated",
+                        Some(DiagnosticOutcome::Succeeded),
+                        evidence,
+                        EntityRef {
+                            scope: Some(ScopeEntity {
+                                namespace: namespace.to_string(),
+                                generation: new_generation,
+                            }),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Err(_) => {
+                    evidence.generation = Some(new_generation);
+                    self.emit_server_truth(
+                        EvidenceKind::Outcome,
+                        "rotation_failed",
+                        Some(DiagnosticOutcome::Failed),
+                        evidence,
+                        EntityRef {
+                            scope: Some(ScopeEntity {
+                                namespace: namespace.to_string(),
+                                generation: new_generation,
+                            }),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn rotate_generation_inner(&self, namespace: &str, new_generation: u64) -> Result<u64, String> {
         let mut g = self.inner.lock().unwrap();
         let head = g.head_of(namespace);
         if new_generation <= head {
@@ -1316,11 +2141,15 @@ impl ServerTruth {
         // Quarantined ART records under the old generation block rotation
         // until dispositioned (I1.5 incident consequence) — abort counted
         // cumulatively per old generation.
-        let quarantined = g.dedupe.iter().any(|((sk, _), r)| {
-            sk == &old_scope_key && matches!(r.state, OpState::Quarantined)
-        });
+        let quarantined = g
+            .dedupe
+            .iter()
+            .any(|((sk, _), r)| sk == &old_scope_key && matches!(r.state, OpState::Quarantined));
         if quarantined {
-            let count = g.abort_counts.entry((namespace.to_string(), head)).or_insert(0);
+            let count = g
+                .abort_counts
+                .entry((namespace.to_string(), head))
+                .or_insert(0);
             *count += 1;
             if *count >= ROTATION_ABORT_BOUND {
                 g.unavailable.insert((namespace.to_string(), head));
@@ -1340,7 +2169,10 @@ impl ServerTruth {
         for key in &pending {
             let art = matches!(
                 g.dedupe.get(key).map(|r| &r.state),
-                Some(OpState::Accepted { art_issued: true, .. })
+                Some(OpState::Accepted {
+                    art_issued: true,
+                    ..
+                })
             );
             let (env, _cmd, payload) = match g.envelope_of(key) {
                 Some(e) => e.clone(),
@@ -1356,9 +2188,14 @@ impl ServerTruth {
                 // and blocks rotation. Abort counted per old generation;
                 // bound reached flips this generation unavailable.
                 let out = self.apply_captured(&mut g, key, &env, &payload, true);
-                if matches!(out, ExecuteOutcome::Quarantined | ExecuteOutcome::Suspended { .. }) {
-                    let count =
-                        g.abort_counts.entry((namespace.to_string(), head)).or_insert(0);
+                if matches!(
+                    out,
+                    ExecuteOutcome::Quarantined | ExecuteOutcome::Suspended { .. }
+                ) {
+                    let count = g
+                        .abort_counts
+                        .entry((namespace.to_string(), head))
+                        .or_insert(0);
                     *count += 1;
                     if *count >= ROTATION_ABORT_BOUND {
                         g.unavailable.insert((namespace.to_string(), head));
@@ -1406,7 +2243,10 @@ impl ServerTruth {
                         if let OpState::Accepted { fence, .. } = &mut rec.state {
                             *fence += 1;
                         }
-                        rec.state = OpState::Terminal { code: "rotation".into(), definitive };
+                        rec.state = OpState::Terminal {
+                            code: "rotation".into(),
+                            definitive,
+                        };
                         rec.finished_seq = seq;
                     }
                     g.suspended_challenges.remove(key);
@@ -1446,7 +2286,10 @@ impl ServerTruth {
             return;
         }
         // Monotone deployment act: never lowers the head.
-        let cur = g.gen_head.entry(namespace.to_string()).or_insert(generation);
+        let cur = g
+            .gen_head
+            .entry(namespace.to_string())
+            .or_insert(generation);
         if generation > *cur {
             *cur = generation;
         }
@@ -1475,8 +2318,12 @@ impl ServerTruth {
         for key in keys {
             if let Some(rec) = g.dedupe.remove(&key) {
                 let outcome = match &rec.state {
-                    OpState::Applied { revision, .. } => MinimalOutcome::Applied { revision: *revision },
-                    OpState::Terminal { code, definitive, .. } => MinimalOutcome::Terminal {
+                    OpState::Applied { revision, .. } => MinimalOutcome::Applied {
+                        revision: *revision,
+                    },
+                    OpState::Terminal {
+                        code, definitive, ..
+                    } => MinimalOutcome::Terminal {
                         code: code.clone(),
                         definitive: *definitive,
                     },
@@ -1533,10 +2380,57 @@ impl ServerTruth {
             .filter(|((sc, _, _), _)| sc == &scope_key(scope))
             .map(|((_, fc, eid), st)| (fc.clone(), eid.clone(), st.clone()))
             .collect();
-        Ok(Snapshot { contract: g.contract, revision: g.revision, entities })
+        Ok(Snapshot {
+            contract: g.contract,
+            revision: g.revision,
+            entities,
+        })
     }
 
     pub fn catch_up(
+        &self,
+        principal: &str,
+        scope: &RecordScope,
+        since: u64,
+    ) -> Result<CatchUp, AccessError> {
+        let result = self.catch_up_inner(principal, scope, since);
+        if self.diagnostic_enabled() {
+            let mut evidence = ServerTruthEvidence::new(ServerTruthPhase::CatchUp);
+            evidence.generation = Self::scope_generation(scope);
+            match &result {
+                Ok(catch_up) if !catch_up.entries.is_empty() => {
+                    evidence.entry_count = catch_up.entries.len();
+                    evidence.revision = Some(catch_up.to_revision);
+                    self.emit_server_truth(
+                        EvidenceKind::Decision,
+                        "catch_up",
+                        Some(DiagnosticOutcome::Succeeded),
+                        evidence,
+                        EntityRef {
+                            scope: Self::scope_entity(scope),
+                            ..Default::default()
+                        },
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.emit_server_truth(
+                        EvidenceKind::GateRejected,
+                        error.code(),
+                        Some(DiagnosticOutcome::Rejected),
+                        evidence,
+                        EntityRef {
+                            scope: Self::scope_entity(scope),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn catch_up_inner(
         &self,
         principal: &str,
         scope: &RecordScope,
@@ -1558,12 +2452,20 @@ impl ServerTruth {
             .filter(|e| &e.scope == scope && e.revision > since)
             .cloned()
             .collect();
-        Ok(CatchUp { entries, to_revision: g.revision })
+        Ok(CatchUp {
+            entries,
+            to_revision: g.revision,
+        })
     }
 
     /// Status query (T4 / I2.5): presentation axis first, then canonical.
     /// Non-recording: queries never create presentation records.
-    pub fn status(&self, scope: &RecordScope, operation_id: &str, presented_fp: &str) -> StatusOutcome {
+    pub fn status(
+        &self,
+        scope: &RecordScope,
+        operation_id: &str,
+        presented_fp: &str,
+    ) -> StatusOutcome {
         let g = self.inner.lock().unwrap();
         let key: ScopedId = (scope_key(scope), operation_id.to_string());
         let current_incarnation = g
@@ -1583,9 +2485,16 @@ impl ServerTruth {
         }
         if let Some(rec) = g.dedupe.get(&key) {
             return match &rec.state {
-                OpState::Accepted { capable, art_issued, suspended_code, .. } => {
+                OpState::Accepted {
+                    capable,
+                    art_issued,
+                    suspended_code,
+                    ..
+                } => {
                     if *capable {
-                        StatusOutcome::Accepted { art_issued: *art_issued }
+                        StatusOutcome::Accepted {
+                            art_issued: *art_issued,
+                        }
                     } else {
                         let fc = g
                             .envelope_of(&key)
@@ -1611,7 +2520,9 @@ impl ServerTruth {
                     revision: *revision,
                     reduced: false,
                 },
-                OpState::Terminal { code, definitive, .. } => StatusOutcome::Terminal {
+                OpState::Terminal {
+                    code, definitive, ..
+                } => StatusOutcome::Terminal {
                     code: code.clone(),
                     definitive: *definitive,
                 },
@@ -1683,9 +2594,11 @@ fn intern_code(code: &str) -> &'static str {
         "generation_abandoned" => "generation_abandoned",
         "validator_panic" => "validator_panic",
         _ => {
-            static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, &'static str>>> =
-                std::sync::OnceLock::new();
-            let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            static CACHE: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
+            > = std::sync::OnceLock::new();
+            let cache =
+                CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             let mut guard = cache.lock().unwrap();
             if let Some(p) = guard.get(code) {
                 return *p;
@@ -1715,13 +2628,17 @@ pub fn deliver_via_server(
             // (no principal/grant context), so it withholds completion
             // as Progress; the host fetches, then presents via
             // record_completion/reconcile.
-            TransportOutcome::Progress { next_attempt_at_ms: 0 }
+            TransportOutcome::Progress {
+                next_attempt_at_ms: 0,
+            }
         }
         ReceiveOutcome::Accepted { art_issued } => {
             if art_issued {
                 TransportOutcome::AcceptedResponsibilityTransferred
             } else {
-                TransportOutcome::Progress { next_attempt_at_ms: 0 }
+                TransportOutcome::Progress {
+                    next_attempt_at_ms: 0,
+                }
             }
         }
         ReceiveOutcome::Terminal { code, definitive } => {
@@ -1780,12 +2697,13 @@ pub fn status_evidence(
         // Suspended has no frozen landing (I6.2(e): never construct
         // UA answers into StartedEvidence).
         StatusOutcome::Suspended { .. } => None,
-        StatusOutcome::Accepted { .. } => {
-            Some(mk(ExternalOutcome::StillUncertain, downstream()))
+        StatusOutcome::Accepted { .. } => Some(mk(ExternalOutcome::StillUncertain, downstream())),
+        StatusOutcome::Terminal {
+            definitive: true, ..
         }
-        StatusOutcome::Terminal { definitive: true, .. } | StatusOutcome::Presentation { definitive: true, .. } => {
-            Some(mk(ExternalOutcome::NotApplied, downstream()))
-        }
+        | StatusOutcome::Presentation {
+            definitive: true, ..
+        } => Some(mk(ExternalOutcome::NotApplied, downstream())),
         _ => None,
     }
 }
@@ -1812,15 +2730,18 @@ impl ClientProjection {
     }
 
     pub fn entity(&self, fact_class: &str, entity_id: &str) -> Option<&EntityState> {
-        self.entities.get(&(fact_class.to_string(), entity_id.to_string()))
+        self.entities
+            .get(&(fact_class.to_string(), entity_id.to_string()))
     }
 
     pub fn is_pending(&self, fact_class: &str, entity_id: &str) -> bool {
-        self.pending.contains(&(fact_class.to_string(), entity_id.to_string()))
+        self.pending
+            .contains(&(fact_class.to_string(), entity_id.to_string()))
     }
 
     pub fn mark_pending(&mut self, fact_class: &str, entity_id: &str) {
-        self.pending.insert((fact_class.to_string(), entity_id.to_string()));
+        self.pending
+            .insert((fact_class.to_string(), entity_id.to_string()));
     }
 
     /// Apply a whole checkpoint atomically. `hold` decides per entity

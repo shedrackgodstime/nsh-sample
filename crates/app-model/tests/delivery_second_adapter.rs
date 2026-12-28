@@ -148,7 +148,7 @@ fn readiness_switch_pauses_old_scope_and_blocks_pre_send_attempt() {
     assert_eq!(out, AttemptOutcome::ScopeStale);
     assert!(!called);
     // Record is retained paused (not completed, not deleted).
-    let stored = coord.inspect("op-old", &old_scope).unwrap().unwrap();
+    let stored = coord.inspect("op-old", &old_scope).unwrap().value.unwrap();
     assert!(!stored.completed);
 }
 

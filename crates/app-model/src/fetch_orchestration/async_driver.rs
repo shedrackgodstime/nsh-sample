@@ -11,16 +11,18 @@ use std::time::Duration;
 
 use crate::lifecycle::LifecycleStore;
 
-use super::plan_store::PlanStore;
 use super::Planner;
+use super::plan_store::PlanStore;
 
 struct DriverState {
     stop: bool,
     wake: bool,
 }
 
-pub struct AsyncDriver<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'static>
-{
+pub struct AsyncDriver<
+    S: PlanStore + Send + Sync + 'static,
+    L: LifecycleStore + Send + Sync + 'static,
+> {
     state: Arc<(Mutex<DriverState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     _planner: Arc<Planner<S, L>>,
@@ -43,22 +45,24 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         let thread_state = state.clone();
         let thread_planner = planner.clone();
         let interval = Duration::from_millis(interval_ms.max(1) as u64);
-        let handle = std::thread::spawn(move || loop {
-            {
-                let (lock, cvar) = &*thread_state;
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if st.stop {
-                    break;
+        let handle = std::thread::spawn(move || {
+            loop {
+                {
+                    let (lock, cvar) = &*thread_state;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.stop {
+                        break;
+                    }
+                    st.wake = false;
+                    let (guard, _timeout) = cvar
+                        .wait_timeout(st, interval)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.stop {
+                        break;
+                    }
                 }
-                st.wake = false;
-                let (guard, _timeout) = cvar
-                    .wait_timeout(st, interval)
-                    .unwrap_or_else(|e| e.into_inner());
-                if guard.stop {
-                    break;
-                }
+                let _ = thread_planner.turn();
             }
-            let _ = thread_planner.turn();
         });
         AsyncDriver {
             state,

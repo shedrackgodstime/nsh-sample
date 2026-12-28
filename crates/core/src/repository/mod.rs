@@ -9,7 +9,7 @@
 //! queries can never expose a torn intermediate state.
 
 use crate::error::RepoResult;
-use crate::{DiagnosticCategory, DiagnosticFeed, DiagnosticOutcome};
+use app_model::diagnostics::{DiagnosticsHandle, EvidenceDetail, EvidenceKind, Outcome};
 use app_model::query::ChangeBus;
 use sample_domain::{Bookmark, Lesson, Profile, Session};
 use sample_storage::{CoreStore, Store, StoreResult};
@@ -30,18 +30,18 @@ pub enum DataKey {
 pub struct Repository<S: Store> {
     store: S,
     bus: ChangeBus<DataKey>,
-    diagnostics: DiagnosticFeed,
+    diagnostics: DiagnosticsHandle,
 }
 
 impl<S: Store> Repository<S> {
     pub fn new(store: S, bus: ChangeBus<DataKey>) -> Self {
-        Self::with_diagnostics(store, bus, DiagnosticFeed::new())
+        Self::with_diagnostics(store, bus, crate::sample_diagnostic_session().0)
     }
 
     pub(crate) fn with_diagnostics(
         store: S,
         bus: ChangeBus<DataKey>,
-        diagnostics: DiagnosticFeed,
+        diagnostics: DiagnosticsHandle,
     ) -> Self {
         Repository {
             store,
@@ -54,50 +54,61 @@ impl<S: Store> Repository<S> {
         &self.bus
     }
 
+    fn record_host(
+        &self,
+        operation: &'static str,
+        outcome: Outcome,
+        keys: Vec<DataKey>,
+        started: Instant,
+    ) {
+        self.diagnostics.record(crate::host_evidence(
+            "repository",
+            operation,
+            EvidenceKind::Outcome,
+            Some(outcome),
+            &keys,
+            Some(started.elapsed().as_millis() as u64),
+        ));
+    }
+
     fn finish_write<T>(
         &self,
-        operation: &str,
+        operation: &'static str,
         keys: Vec<DataKey>,
         started: Instant,
         result: StoreResult<T>,
     ) -> RepoResult<T> {
         match result {
             Ok(value) => {
-                self.diagnostics.record(
-                    DiagnosticCategory::Repository,
-                    operation,
-                    DiagnosticOutcome::Succeeded,
-                    keys.clone(),
-                    Some(started.elapsed()),
-                );
+                self.record_host(operation, Outcome::Succeeded, keys.clone(), started);
                 self.bus.publish(keys);
                 Ok(value)
             }
             Err(error) => {
-                self.diagnostics.record(
-                    DiagnosticCategory::Repository,
-                    operation,
-                    DiagnosticOutcome::Failed,
-                    keys,
-                    Some(started.elapsed()),
-                );
+                self.record_host(operation, Outcome::Failed, keys, started);
                 Err(error.into())
             }
         }
     }
 
-    pub(crate) fn record_query(&self, operation: &str, succeeded: bool, duration: Duration) {
-        self.diagnostics.record(
-            DiagnosticCategory::Query,
+    pub(crate) fn record_query(
+        &self,
+        operation: &'static str,
+        succeeded: bool,
+        duration: Duration,
+    ) {
+        self.diagnostics.record(crate::host_evidence(
+            "query",
             operation,
-            if succeeded {
-                DiagnosticOutcome::Succeeded
+            EvidenceKind::Outcome,
+            Some(if succeeded {
+                Outcome::Succeeded
             } else {
-                DiagnosticOutcome::Failed
-            },
-            Vec::new(),
-            Some(duration),
-        );
+                Outcome::Failed
+            }),
+            &[],
+            Some(duration.as_millis() as u64),
+        ));
     }
 
     /// Run several store writes inside one store transaction, then
@@ -146,26 +157,24 @@ impl<S: Store> Repository<S> {
         let started = Instant::now();
         let cleared = match self.store.clear_session() {
             Ok(cleared) => {
-                self.diagnostics.record(
-                    DiagnosticCategory::Repository,
+                self.record_host(
                     "clear_session",
-                    DiagnosticOutcome::Succeeded,
+                    Outcome::Succeeded,
                     if cleared {
                         vec![DataKey::Session]
                     } else {
                         Vec::new()
                     },
-                    Some(started.elapsed()),
+                    started,
                 );
                 cleared
             }
             Err(error) => {
-                self.diagnostics.record(
-                    DiagnosticCategory::Repository,
+                self.record_host(
                     "clear_session",
-                    DiagnosticOutcome::Failed,
+                    Outcome::Failed,
                     vec![DataKey::Session],
-                    Some(started.elapsed()),
+                    started,
                 );
                 return Err(error.into());
             }
@@ -220,26 +229,24 @@ impl<S: Store> Repository<S> {
         let started = Instant::now();
         let removed = match self.store.remove_bookmark(lesson_id) {
             Ok(removed) => {
-                self.diagnostics.record(
-                    DiagnosticCategory::Repository,
+                self.record_host(
                     "remove_bookmark",
-                    DiagnosticOutcome::Succeeded,
+                    Outcome::Succeeded,
                     if removed {
                         vec![DataKey::Bookmarks]
                     } else {
                         Vec::new()
                     },
-                    Some(started.elapsed()),
+                    started,
                 );
                 removed
             }
             Err(error) => {
-                self.diagnostics.record(
-                    DiagnosticCategory::Repository,
+                self.record_host(
                     "remove_bookmark",
-                    DiagnosticOutcome::Failed,
+                    Outcome::Failed,
                     vec![DataKey::Bookmarks],
-                    Some(started.elapsed()),
+                    started,
                 );
                 return Err(error.into());
             }
@@ -345,9 +352,8 @@ mod tests {
     #[test]
     fn diagnostics_distinguish_commits_from_failed_writes() {
         let store = Arc::new(MemoryStore::new());
-        let diagnostics = DiagnosticFeed::new();
-        let repo =
-            Repository::with_diagnostics(store.clone(), ChangeBus::new(), diagnostics.clone());
+        let (handle, feed) = crate::sample_diagnostic_session();
+        let repo = Repository::with_diagnostics(store.clone(), ChangeBus::new(), handle);
 
         repo.save_profile(&Profile {
             id: "u1".to_string(),
@@ -363,11 +369,19 @@ mod tests {
             .is_err()
         );
 
-        let events = diagnostics.observe().snapshot().data.unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].outcome, DiagnosticOutcome::Succeeded);
-        assert_eq!(events[0].changed_keys, vec![DataKey::Profile]);
-        assert_eq!(events[1].outcome, DiagnosticOutcome::Failed);
-        assert_eq!(events[1].changed_keys, vec![DataKey::Profile]);
+        let snap = feed.snapshot();
+        assert_eq!(snap.records.len(), 2);
+        assert_eq!(snap.records[0].outcome, Some(Outcome::Succeeded));
+        assert_eq!(snap.records[1].outcome, Some(Outcome::Failed));
+        for record in &snap.records {
+            match &record.detail {
+                EvidenceDetail::Host(host) => {
+                    assert_eq!(host.category_code, "repository");
+                    assert_eq!(host.operation, "save_profile");
+                    assert_eq!(host.changed_key_codes, vec!["profile"]);
+                }
+                other => panic!("expected host detail, got {other:?}"),
+            }
+        }
     }
 }

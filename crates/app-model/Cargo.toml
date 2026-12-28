@@ -10,6 +10,10 @@ readme = "README.md"
 # Tokio watch mirrors of every query state, for async consumers.
 # Off by default: the synchronous callback API needs no runtime.
 tokio-watch = ["dep:tokio"]
+# Diagnostics simulation harness (Module 9 §9). Off by default:
+# hosts enable it in dev-dependencies for tests; nothing here
+# enters a production binary unless explicitly enabled.
+simulation = []
 
 [dependencies]
 tokio = { version = "1", features = ["sync"], optional = true }

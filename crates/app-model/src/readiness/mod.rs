@@ -34,6 +34,7 @@
 //! token atomically inside the command transaction.
 
 use crate::command::ScopeAuthority;
+use crate::diagnostics::{Consistency, InspectionResult};
 
 /// Opaque identity of one issued scope generation.
 ///
@@ -187,6 +188,16 @@ impl ReadinessCoordinator {
 
     pub fn snapshot(&self) -> &ReadinessSnapshot {
         &self.snapshot
+    }
+
+    /// Labelled inspection view (Module 9 §7): the whole snapshot
+    /// cloned in one read under this coordinator’s exclusive
+    /// ownership discipline. A standalone coordinator has no
+    /// diagnostic session, so the watermark is honestly `None`;
+    /// the composition spine supplies its handle’s watermark via
+    /// its own `inspect_readiness`.
+    pub fn inspect(&self) -> InspectionResult<ReadinessSnapshot> {
+        InspectionResult::new(self.snapshot().clone(), Consistency::PerModuleAtomic, None)
     }
 
     pub fn current_scope(&self) -> Option<&ScopeToken> {

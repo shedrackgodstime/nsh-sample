@@ -19,12 +19,11 @@ use app_model::command::{
     Rejection, RejectionKind,
 };
 use app_model::composition::{
-    BootstrapOutcome, ComposedTx, Composition, CompositionStore, Receipt, RemoteSnapshot,
-    ScopeHead,
+    BootstrapOutcome, ComposedTx, Composition, CompositionStore, Receipt, RemoteSnapshot, ScopeHead,
 };
 use app_model::delivery::{
-    AttemptOutcome, Claim, DeliveryIntent, DeliveryPolicy, DeliveryStore, DeliveryTx,
-    GuardOutcome, RecordScope, StoredRecord, TransportOutcome,
+    AttemptOutcome, Claim, DeliveryIntent, DeliveryPolicy, DeliveryStore, DeliveryTx, GuardOutcome,
+    RecordScope, StoredRecord, TransportOutcome,
 };
 use app_model::query::{ChangeBus, ObservableQuery, QueryManager};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -68,25 +67,30 @@ fn reopen(path: &PathBuf) -> Connection {
     conn.pragma_update(None, "synchronous", "FULL").unwrap();
     conn.pragma_update(None, "busy_timeout", 10000).unwrap();
     conn.execute_batch(SCHEMA).unwrap();
-        // ALTER path for pre-existing tables lacking new columns
-        // (migration is loud on any other error).
-        for col in [
-            "claim_started INTEGER NOT NULL DEFAULT 0",
-            "external_certainty TEXT NOT NULL DEFAULT 'not_started'",
-            "uncertain_since_ms INTEGER",
-            "last_reconcile_evidence_ref TEXT",
-            "started_reclaim TEXT NOT NULL DEFAULT 'retain'",
-            "terminal_kind TEXT",
-            "last_claim_worker TEXT",
-        ] {
-            match conn.execute(&format!("ALTER TABLE delivery_records ADD COLUMN {col}"), []) {
-                Ok(_) => {}
-                Err(e) if e.to_string().contains("duplicate column") => {}
-                Err(e) => panic!("delivery_records ALTER failed: {e}"),
-            }
+    // ALTER path for pre-existing tables lacking new columns
+    // (migration is loud on any other error).
+    for col in [
+        "claim_started INTEGER NOT NULL DEFAULT 0",
+        "external_certainty TEXT NOT NULL DEFAULT 'not_started'",
+        "uncertain_since_ms INTEGER",
+        "last_reconcile_evidence_ref TEXT",
+        "started_reclaim TEXT NOT NULL DEFAULT 'retain'",
+        "terminal_kind TEXT",
+        "last_claim_worker TEXT",
+    ] {
+        match conn.execute(
+            &format!("ALTER TABLE delivery_records ADD COLUMN {col}"),
+            [],
+        ) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => panic!("delivery_records ALTER failed: {e}"),
         }
+    }
     {
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
         if v < 3 {
             conn.execute_batch(
                 "UPDATE delivery_records SET external_certainty='certain_applied' WHERE completed=1;
@@ -221,11 +225,7 @@ impl ComposedTx for SqlTx {
         Ok(changed == 1)
     }
 
-    fn advance_scope(
-        &mut self,
-        namespace: Option<String>,
-        owner_epoch: u64,
-    ) -> Result<u64, ()> {
+    fn advance_scope(&mut self, namespace: Option<String>, owner_epoch: u64) -> Result<u64, ()> {
         self.conn
             .execute(
                 "UPDATE scope_head SET namespace = ?1, generation = generation + 1, \
@@ -363,10 +363,7 @@ impl CompositionStore for SqlStore {
         Ok(read_head(&reopen(&self.path)))
     }
 
-    fn snapshot_sections(
-        &self,
-        sections: &[&str],
-    ) -> Vec<(String, Vec<(String, String)>)> {
+    fn snapshot_sections(&self, sections: &[&str]) -> Vec<(String, Vec<(String, String)>)> {
         // §6.4: ONE deferred read transaction for the whole batch —
         // every section comes from the same WAL snapshot, even
         // while writers commit on other connections.
@@ -432,7 +429,10 @@ impl DeliveryTx for SqlDelivTx {
         // §5.3/§5.6.1 conditional write on the head row, inside the
         // claim transaction (BEGIN IMMEDIATE already held).
         match scope {
-            RecordScope::Namespace { namespace, generation } => {
+            RecordScope::Namespace {
+                namespace,
+                generation,
+            } => {
                 let changed = self
                     .conn
                     .execute(
@@ -460,11 +460,9 @@ impl DeliveryTx for SqlDelivTx {
             if epoch > 0 {
                 let head_epoch: i64 = self
                     .conn
-                    .query_row(
-                        "SELECT owner_epoch FROM scope_head WHERE id = 1",
-                        [],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT owner_epoch FROM scope_head WHERE id = 1", [], |r| {
+                        r.get(0)
+                    })
                     .map_err(|_| ())?;
                 if head_epoch != epoch as i64 {
                     return Ok(GuardOutcome::Stale);
@@ -506,7 +504,10 @@ fn leak(s: String) -> &'static str {
 
 fn scope_columns(scope: &RecordScope) -> (String, Option<String>, Option<i64>, Option<String>) {
     match scope {
-        RecordScope::Namespace { namespace, generation } => (
+        RecordScope::Namespace {
+            namespace,
+            generation,
+        } => (
             "namespace".to_string(),
             Some(namespace.clone()),
             Some(*generation as i64),
@@ -583,10 +584,14 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
                 let raw: String = row.get(24)?;
                 if let Some(rest) = raw.strip_prefix("idem:") {
                     match rest.rsplit_once('@') {
-                        Some((authority, version)) => app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
-                            authority_id: authority.to_string(),
-                            declaration_version: version.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        },
+                        Some((authority, version)) => {
+                            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                                authority_id: authority.to_string(),
+                                declaration_version: version
+                                    .parse()
+                                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            }
+                        }
                         None => return Err(rusqlite::Error::InvalidQuery),
                     }
                 } else if raw == "retain" {
@@ -609,8 +614,7 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
         terminal: terminal_code.map(|code| app_model::delivery::TerminalInfo {
             code: leak(code),
             exhausted: terminal_exhausted.unwrap_or(0) != 0,
-            kind: decoded_terminal_kind
-                .expect("terminal row must decode a terminal kind"),
+            kind: decoded_terminal_kind.expect("terminal row must decode a terminal kind"),
         }),
         user_actionable_code: user_code.map(leak),
         last_outcome_code: last_code.map(leak),
@@ -699,15 +703,21 @@ fn record_params(
         r.last_reconcile_evidence_ref.clone(),
         match &r.intent.started_reclaim {
             app_model::delivery::StartedReclaimPolicy::RetainUncertain => "retain".to_string(),
-            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared { authority_id, declaration_version } => {
+            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                authority_id,
+                declaration_version,
+            } => {
                 format!("idem:{authority_id}@{declaration_version}")
             }
         },
-        r.terminal.as_ref().map(|t| match t.kind {
-            app_model::delivery::TerminalKind::BudgetExhausted => "budget",
-            app_model::delivery::TerminalKind::TransportTerminal => "transport",
-            app_model::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
-        }.to_string()),
+        r.terminal.as_ref().map(|t| {
+            match t.kind {
+                app_model::delivery::TerminalKind::BudgetExhausted => "budget",
+                app_model::delivery::TerminalKind::TransportTerminal => "transport",
+                app_model::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
+            }
+            .to_string()
+        }),
         r.last_claim_worker.clone(),
     )
 }
@@ -848,7 +858,9 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
     let path = temp_db(name);
     let store = SqlStore::open(&path);
     let bus = ChangeBus::<Key>::new();
-    let source = Arc::new(ProfileSource { store: store.clone() });
+    let source = Arc::new(ProfileSource {
+        store: store.clone(),
+    });
     let queries = Arc::new(QueryManager::new(source, bus.clone()));
     let profile = queries.observe(ProfileQuery);
     let composition = Arc::new(Composition::new(
@@ -857,9 +869,7 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
         bus.clone(),
         DeliveryPolicy { max_attempts: 5 },
     ));
-    let handle = composition
-        .begin_scope(namespace)
-        .expect("begin scope");
+    let handle = composition.begin_scope(namespace).expect("begin scope");
     (
         Fixture {
             store,
@@ -873,13 +883,7 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
     )
 }
 
-fn save(
-    f: &Fixture,
-    id: &str,
-    value: &str,
-    fingerprint: &str,
-    now_ms: i64,
-) -> CommandOutcome {
+fn save(f: &Fixture, id: &str, value: &str, fingerprint: &str, now_ms: i64) -> CommandOutcome {
     let cmd = SaveItem {
         id: id.to_string(),
         value: value.to_string(),
@@ -894,7 +898,6 @@ fn save(
         None,
     )
 }
-
 
 // ============================= probes =============================
 
@@ -929,7 +932,9 @@ fn probe02_restart_never_reuses_generation() {
     // Reopen: fresh composition over same file.
     let store2 = SqlStore::open(&path);
     let bus2 = ChangeBus::<Key>::new();
-    let source2 = Arc::new(ProfileSource { store: store2.clone() });
+    let source2 = Arc::new(ProfileSource {
+        store: store2.clone(),
+    });
     let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
     let _profile2 = queries2.observe(ProfileQuery);
     let comp2 = Composition::new(
@@ -942,9 +947,16 @@ fn probe02_restart_never_reuses_generation() {
     // generation is adopted, never advanced; a genuine switch to a
     // different namespace advances exactly once.
     let h2 = comp2.begin_scope("tenant-a").expect("adopt");
-    assert_eq!(h2.durable_generation(), generation0, "adopted, not advanced, never reused");
+    assert_eq!(
+        h2.durable_generation(),
+        generation0,
+        "adopted, not advanced, never reused"
+    );
     let h3 = comp2.begin_scope("tenant-b").expect("switch");
-    assert!(h3.durable_generation() > generation0, "genuine switch advances monotonically");
+    assert!(
+        h3.durable_generation() > generation0,
+        "genuine switch advances monotonically"
+    );
     cleanup(&path);
 }
 
@@ -963,7 +975,11 @@ fn probe04_rollback_and_probe05_duplicate() {
     let first = save(&f, "x", "1", "fp-x", 11);
     assert_eq!(first, committed(DeliveryState::Enqueued));
     let dup = save(&f, "x", "1", "fp-x", 12);
-    assert_eq!(dup, committed(DeliveryState::Enqueued), "duplicate reproduces original outcome");
+    assert_eq!(
+        dup,
+        committed(DeliveryState::Enqueued),
+        "duplicate reproduces original outcome"
+    );
     assert_eq!(f.store.count("delivery_records"), 1);
     assert_eq!(f.store.receipt_count(), 1);
     assert_eq!(f.store.value("x").as_deref(), Some("1"));
@@ -977,16 +993,13 @@ fn probe13b_idempotency_key_reuse_rejected() {
     assert!(save(&f, "x", "1", "fp-A", 10).is_committed());
     // Same operation id (same SaveItem id -> same operation_id),
     // different fingerprint (different value).
-    let cmd2 = SaveItem { id: "x".into(), value: "2".into() };
-    let out = f.composition.execute(
-        &cmd2,
-        &(),
-        "fp-B",
-        &f.handle,
-        11,
-        vec![Key::Values],
-        None,
-    );
+    let cmd2 = SaveItem {
+        id: "x".into(),
+        value: "2".into(),
+    };
+    let out = f
+        .composition
+        .execute(&cmd2, &(), "fp-B", &f.handle, 11, vec![Key::Values], None);
     assert_eq!(
         out,
         CommandOutcome::Rejected(Rejection {
@@ -1006,7 +1019,10 @@ fn probe13b_idempotency_key_reuse_rejected() {
 #[test]
 fn probe12_13c_receipt_survives_delivery_purge() {
     let (f, path) = fixture("p12", "tenant-a");
-    assert_eq!(save(&f, "x", "1", "fp-x", 10), committed(DeliveryState::Enqueued));
+    assert_eq!(
+        save(&f, "x", "1", "fp-x", 10),
+        committed(DeliveryState::Enqueued)
+    );
     // Deliver to completion via guarded claim + attempt.
     let claim = f
         .composition
@@ -1020,21 +1036,27 @@ fn probe12_13c_receipt_survives_delivery_purge() {
     assert_eq!(outcome, AttemptOutcome::Completed);
     // Purge the finished delivery record (delivery retention horizon).
     let store = &f.store;
-    let purged = app_model::delivery::DeliveryCoordinator::new(
-        store,
-        DeliveryPolicy { max_attempts: 5 },
-    )
-    .purge_finished(
-        &format!("ns:tenant-a:gen:{}:item:x", f.handle.durable_generation()),
-        &f.handle.record_scope(),
-    )
-    .unwrap();
+    let purged =
+        app_model::delivery::DeliveryCoordinator::new(store, DeliveryPolicy { max_attempts: 5 })
+            .purge_finished(
+                &format!("ns:tenant-a:gen:{}:item:x", f.handle.durable_generation()),
+                &f.handle.record_scope(),
+            )
+            .unwrap();
     assert!(purged);
     assert_eq!(f.store.count("delivery_records"), 0, "delivery table empty");
     // Re-execute same id + fingerprint: receipt alone answers.
     let dup = save(&f, "x", "1", "fp-x", 200);
-    assert_eq!(dup, committed(DeliveryState::Enqueued), "13c: original outcome reproduced from receipt alone");
-    assert_eq!(f.store.count("delivery_records"), 0, "no redelivery record recreated by duplicate");
+    assert_eq!(
+        dup,
+        committed(DeliveryState::Enqueued),
+        "13c: original outcome reproduced from receipt alone"
+    );
+    assert_eq!(
+        f.store.count("delivery_records"),
+        0,
+        "no redelivery record recreated by duplicate"
+    );
     cleanup(&path);
 }
 
@@ -1052,11 +1074,17 @@ fn probe01_scope_race_guard_rejects_stale_command() {
     let raw = reopen(&path);
     raw.execute_batch("BEGIN").unwrap();
     let seen: i64 = raw
-        .query_row("SELECT generation FROM scope_head WHERE id = 1", [], |r| r.get(0))
+        .query_row("SELECT generation FROM scope_head WHERE id = 1", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     let _ = generation0;
     let h2 = f.composition.begin_scope("tenant-b").expect("switch");
-    assert_eq!(h2.durable_generation(), seen as u64 + 1, "switch advanced exactly one generation past the snapshot");
+    assert_eq!(
+        h2.durable_generation(),
+        seen as u64 + 1,
+        "switch advanced exactly one generation past the snapshot"
+    );
     // Stale tx attempts domain write + guard in same tx: guard (the
     // conditional UPDATE the spine executes) matches 0 under the new
     // head even though the stale snapshot still reads gen N.
@@ -1086,7 +1114,10 @@ fn probe01_scope_race_guard_rejects_stale_command() {
     drop(raw);
     // Spine-level assertion: stale command rejected, zero writes.
     let stale = f.composition.execute(
-        &SaveItem { id: "s".into(), value: "v".into() },
+        &SaveItem {
+            id: "s".into(),
+            value: "v".into(),
+        },
         &(),
         "fp-s",
         &f.handle,
@@ -1096,7 +1127,10 @@ fn probe01_scope_race_guard_rejects_stale_command() {
     );
     assert_eq!(
         stale,
-        CommandOutcome::Rejected(Rejection::precondition(CommandId("save_item"), "stale_scope"))
+        CommandOutcome::Rejected(Rejection::precondition(
+            CommandId("save_item"),
+            "stale_scope"
+        ))
     );
     assert_eq!(f.store.count("kv"), 0);
     assert_eq!(f.store.receipt_count(), 0);
@@ -1109,16 +1143,21 @@ fn probe10_13_switch_retention_and_guards() {
     let (f, path) = fixture("p10", "tenant-a");
     assert!(save(&f, "x", "1", "fp-x", 10).is_committed());
     let profile = f.profile.clone();
-    let h2 = f
-        .composition
-        .begin_scope("tenant-b")
-        .expect("switch");
+    let h2 = f.composition.begin_scope("tenant-b").expect("switch");
     // Old-scope claim refused; record retained.
-    let stale_claim = f.composition.claim_next_guarded(&f.handle, "w1", 100, 10_000);
-    assert!(matches!(stale_claim, Err(app_model::delivery::DeliveryError::ScopeStale)));
+    let stale_claim = f
+        .composition
+        .claim_next_guarded(&f.handle, "w1", 100, 10_000);
+    assert!(matches!(
+        stale_claim,
+        Err(app_model::delivery::DeliveryError::ScopeStale)
+    ));
     assert_eq!(f.store.count("delivery_records"), 1, "retained paused");
     // New scope sees none of it.
-    let none_claim = f.composition.claim_next_guarded(&h2, "w1", 100, 10_000).unwrap();
+    let none_claim = f
+        .composition
+        .claim_next_guarded(&h2, "w1", 100, 10_000)
+        .unwrap();
     assert!(none_claim.is_none());
     cleanup(&path);
 }
@@ -1144,7 +1183,11 @@ fn probe13_claim_race_exactly_one_winner() {
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    assert_eq!(results.iter().filter(|r| r.is_some()).count(), 1, "{results:?}");
+    assert_eq!(
+        results.iter().filter(|r| r.is_some()).count(),
+        1,
+        "{results:?}"
+    );
     cleanup(&path);
 }
 
@@ -1191,7 +1234,12 @@ fn probe03_crash_after_commit_rebuilds_on_restart() {
     // at observe time; force a reload via bus publish.
     f.bus.publish(vec![Key::Values]);
     let snap = f.profile.snapshot();
-    assert!(snap.data.as_ref().map(|v| v.contains(&"x".to_string())).unwrap_or(false));
+    assert!(
+        snap.data
+            .as_ref()
+            .map(|v| v.contains(&"x".to_string()))
+            .unwrap_or(false)
+    );
     drop(f);
     // Restart: fresh manager over same file reads committed row.
     let store2 = SqlStore::open(&path);
@@ -1270,12 +1318,13 @@ fn probe15_16_publication_suppressed_after_switch() {
     assert!(before.data.is_some());
     // Switch scope: snapshots invalidated to Unresolved.
     let profile = f.profile.clone();
-    let _h2 = f
-        .composition
-        .begin_scope("tenant-b")
-        .expect("switch");
+    let _h2 = f.composition.begin_scope("tenant-b").expect("switch");
     let after = f.profile.snapshot();
-    assert_eq!(after.availability, app_model::query::Availability::None, "invalidated before new-scope exposure");
+    assert_eq!(
+        after.availability,
+        app_model::query::Availability::None,
+        "invalidated before new-scope exposure"
+    );
     assert!(after.data.is_none());
     // Stale-scope publication attempt: gate refuses.
     assert!(!f.composition.publication_allowed(&f.handle));
@@ -1316,15 +1365,33 @@ fn probe13c_initiation_linearization() {
     });
     gate.entered.wait();
     // Initiation guard has committed; transport not yet invoked.
-    assert!(!called.load(Ordering::SeqCst), "transport must not have run yet");
-    let h2 = f.composition.begin_scope("tenant-b").expect("switch in guard->invoke window");
+    assert!(
+        !called.load(Ordering::SeqCst),
+        "transport must not have run yet"
+    );
+    let h2 = f
+        .composition
+        .begin_scope("tenant-b")
+        .expect("switch in guard->invoke window");
     gate.proceed.wait();
     let out = attempt.join().unwrap().unwrap();
-    assert_eq!(out, AttemptOutcome::Completed, "post-guard switch must not abort in-flight attempt");
-    assert!(called.load(Ordering::SeqCst), "transport ran exactly once, after the switch");
+    assert_eq!(
+        out,
+        AttemptOutcome::Completed,
+        "post-guard switch must not abort in-flight attempt"
+    );
+    assert!(
+        called.load(Ordering::SeqCst),
+        "transport ran exactly once, after the switch"
+    );
     // The ack retired only its own (old-scope) record; new scope sees none.
     assert_eq!(f.store.count("delivery_records"), 1);
-    assert!(f.composition.claim_next_guarded(&h2, "w2", 200, 10_000).unwrap().is_none());
+    assert!(
+        f.composition
+            .claim_next_guarded(&h2, "w2", 200, 10_000)
+            .unwrap()
+            .is_none()
+    );
     cleanup(&path);
 }
 
@@ -1337,15 +1404,25 @@ fn probe_rehydration_adopts_persisted_generation() {
     drop(f);
     let store2 = SqlStore::open(&path);
     let bus2 = ChangeBus::<Key>::new();
-    let source2 = Arc::new(ProfileSource { store: store2.clone() });
+    let source2 = Arc::new(ProfileSource {
+        store: store2.clone(),
+    });
     let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
     let _p2 = queries2.observe(ProfileQuery);
-    let comp2 = Composition::new(Arc::new(store2.clone()), queries2, bus2, DeliveryPolicy { max_attempts: 5 });
+    let comp2 = Composition::new(
+        Arc::new(store2.clone()),
+        queries2,
+        bus2,
+        DeliveryPolicy { max_attempts: 5 },
+    );
     let h = comp2.rehydrated_handle().expect("rehydrated");
     assert_eq!(h.durable_generation(), generation0, "adopted, not advanced");
     assert_eq!(h.namespace(), "tenant-a");
     // Delivery record from before restart is claimable under adopted handle.
-    let claim = comp2.claim_next_guarded(&h, "w1", 100, 10_000).unwrap().expect("claim after rehydration");
+    let claim = comp2
+        .claim_next_guarded(&h, "w1", 100, 10_000)
+        .unwrap()
+        .expect("claim after rehydration");
     assert!(claim.operation_id.contains("item:x"));
     cleanup(&path);
 }
@@ -1355,7 +1432,10 @@ fn probe_rehydration_adopts_persisted_generation() {
 fn probe_empty_fingerprint_rejected() {
     let (f, path) = fixture("pfp", "tenant-a");
     let out = f.composition.execute(
-        &SaveItem { id: "x".into(), value: "1".into() },
+        &SaveItem {
+            id: "x".into(),
+            value: "1".into(),
+        },
         &(),
         "",
         &f.handle,
@@ -1387,8 +1467,16 @@ fn repair_b1_nested_transition_rejected_no_deadlock() {
     f.queries.load_initial();
     let gen_before = f.handle.durable_generation();
     let comp = f.composition.clone();
-    let nested: std::sync::Arc<std::sync::Mutex<Option<Result<app_model::composition::ScopeHandle, app_model::composition::TransitionError>>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let nested: std::sync::Arc<
+        std::sync::Mutex<
+            Option<
+                Result<
+                    app_model::composition::ScopeHandle,
+                    app_model::composition::TransitionError,
+                >,
+            >,
+        >,
+    > = std::sync::Arc::new(std::sync::Mutex::new(None));
     let nested2 = nested.clone();
     // Listener on profile query attempts a nested transition during
     // the outer begin_scope's reset dispatch. Armed flag prevents
@@ -1406,11 +1494,24 @@ fn repair_b1_nested_transition_rejected_no_deadlock() {
         }
     });
     armed.store(true, Ordering::SeqCst);
-    let h = f.composition.begin_scope("tenant-b").expect("outer transition");
-    assert_eq!(h.durable_generation(), gen_before + 1, "outer advanced exactly once");
+    let h = f
+        .composition
+        .begin_scope("tenant-b")
+        .expect("outer transition");
+    assert_eq!(
+        h.durable_generation(),
+        gen_before + 1,
+        "outer advanced exactly once"
+    );
     let nested_result = nested.lock().unwrap().take().expect("listener ran");
-    assert_eq!(nested_result, Err(app_model::composition::TransitionError::TransitionInProgress));
-    assert_eq!(f.composition.durable_head().unwrap().generation, gen_before + 1);
+    assert_eq!(
+        nested_result,
+        Err(app_model::composition::TransitionError::TransitionInProgress)
+    );
+    assert_eq!(
+        f.composition.durable_head().unwrap().generation,
+        gen_before + 1
+    );
     cleanup(&path);
 }
 
@@ -1425,12 +1526,17 @@ fn repair_b3_claim_guard_typed_stale() {
     // old handle must be ScopeStale via the in-tx guard channel.
     let h2 = f.composition.begin_scope("tenant-b").expect("switch");
     let _ = h2;
-    let err = f.composition.claim_next_guarded(&f.handle, "w1", 100, 10_000).unwrap_err();
+    let err = f
+        .composition
+        .claim_next_guarded(&f.handle, "w1", 100, 10_000)
+        .unwrap_err();
     assert_eq!(err, app_model::delivery::DeliveryError::ScopeStale);
     // No claim stamped: record still unclaimed (attempt_count 0).
     let conn = reopen(&path);
     let attempts: i64 = conn
-        .query_row("SELECT attempt_count FROM delivery_records", [], |r| r.get(0))
+        .query_row("SELECT attempt_count FROM delivery_records", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(attempts, 0);
     cleanup(&path);
@@ -1457,15 +1563,16 @@ fn repair_b1_gate_panic_and_concurrent_transitions() {
     // Concurrent transitions: N threads race begin_scope; each either
     // wins (Ok) or is rejected; generations strictly increase by wins.
     let comp2 = f.composition.clone();
-    let results: Vec<Result<app_model::composition::ScopeHandle, app_model::composition::TransitionError>> =
-        std::thread::scope(|s| {
-            let mut hs = Vec::new();
-            for i in 0..8 {
-                let c = comp2.clone();
-                hs.push(s.spawn(move || c.begin_scope(&format!("tenant-t{i}"))));
-            }
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+    let results: Vec<
+        Result<app_model::composition::ScopeHandle, app_model::composition::TransitionError>,
+    > = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for i in 0..8 {
+            let c = comp2.clone();
+            hs.push(s.spawn(move || c.begin_scope(&format!("tenant-t{i}"))));
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let wins = results.iter().filter(|r| r.is_ok()).count();
     assert!(wins >= 1, "at least one transition must win: {results:?}");
     let head = f.composition.durable_head().unwrap();
@@ -1485,7 +1592,10 @@ fn probe15_16_constructed_publication_races() {
     // post-commit publish step runs — suppressed by stamp+head.
     let old = f.handle.clone();
     let committed = f.composition.execute(
-        &SaveItem { id: "y".into(), value: "2".into() },
+        &SaveItem {
+            id: "y".into(),
+            value: "2".into(),
+        },
         &(),
         "fp-y",
         &old,
@@ -1539,7 +1649,9 @@ fn two_query_fixture(name: &str, namespace: &str) -> (TwoQueryFixture, PathBuf) 
     let path = temp_db(name);
     let store = SqlStore::open(&path);
     let bus = ChangeBus::<Key>::new();
-    let source = Arc::new(ProfileSource { store: store.clone() });
+    let source = Arc::new(ProfileSource {
+        store: store.clone(),
+    });
     let queries = Arc::new(QueryManager::new(source, bus.clone()));
     let q1 = queries.observe(ProfileQuery);
     let q2 = queries.observe(SecondQuery);
@@ -1575,13 +1687,20 @@ fn repair_r2b1_multi_query_atomic_invalidation() {
         id: "seed".into(),
         value: "1".into(),
     };
-    assert!(f
-        .composition
-        .execute(&cmd, &(), "fp-seed", &f.handle, 10, vec![Key::Values], None)
-        .is_committed());
+    assert!(
+        f.composition
+            .execute(&cmd, &(), "fp-seed", &f.handle, 10, vec![Key::Values], None)
+            .is_committed()
+    );
     f.queries.load_initial();
     assert!(f.q1.snapshot().data.is_some() && f.q2.snapshot().data.is_some());
-    type Obs = (String, String, bool, Result<app_model::composition::ScopeHandle, app_model::composition::TransitionError>, bool);
+    type Obs = (
+        String,
+        String,
+        bool,
+        Result<app_model::composition::ScopeHandle, app_model::composition::TransitionError>,
+        bool,
+    );
     let observed: Arc<Mutex<Vec<Obs>>> = Arc::new(Mutex::new(Vec::new()));
     let observed2 = observed.clone();
     let comp2 = f.composition.clone();
@@ -1611,21 +1730,36 @@ fn repair_r2b1_multi_query_atomic_invalidation() {
     });
     armed.store(true, Ordering::SeqCst);
     let gen0 = f.handle.durable_generation();
-    let h2 = f.composition.begin_scope("tenant-b").expect("outer transition");
-    assert_eq!(h2.durable_generation(), gen0 + 1, "outer advanced exactly once");
+    let h2 = f
+        .composition
+        .begin_scope("tenant-b")
+        .expect("outer transition");
+    assert_eq!(
+        h2.durable_generation(),
+        gen0 + 1,
+        "outer advanced exactly once"
+    );
     let seen = observed.lock().unwrap();
     assert!(!seen.is_empty(), "listener ran during reset dispatch");
     for (s1, s2, any_data, nested, allowed) in seen.iter() {
         assert_eq!(s1, "None", "q1 invalidated before dispatch");
-        assert_eq!(s2, "None", "q2 invalidated before q1 dispatch: no mixed set");
+        assert_eq!(
+            s2, "None",
+            "q2 invalidated before q1 dispatch: no mixed set"
+        );
         assert!(!any_data, "no old-scope data observable during dispatch");
-        assert_eq!(*nested, Err(app_model::composition::TransitionError::TransitionInProgress));
+        assert_eq!(
+            *nested,
+            Err(app_model::composition::TransitionError::TransitionInProgress)
+        );
         assert!(!allowed, "old handle not publishable during dispatch");
     }
     cleanup(&path);
 }
 
-fn mapper_present_or_unknown(outcomes: &[(String, bool)]) -> app_model::readiness::DataAvailability {
+fn mapper_present_or_unknown(
+    outcomes: &[(String, bool)],
+) -> app_model::readiness::DataAvailability {
     use app_model::readiness::DataAvailability;
     if outcomes.iter().any(|(_, has)| *has) {
         DataAvailability::KnownPresent
@@ -1649,53 +1783,65 @@ fn repair_r2b2_concurrent_construction_race() {
     // Retain BOTH instances (final precision repair: the old probe
     // dropped them and only counted handles, so broken epoch
     // fencing in execute/claim would still pass).
-    let parties: Vec<(Arc<Composition<SqlStore, ProfileSource, Key>>, app_model::composition::ScopeHandle)> =
-        std::thread::scope(|s| {
-            let mut hs = Vec::new();
-            for _ in 0..2 {
-                let start2 = start.clone();
-                let path2 = path.clone();
-                hs.push(s.spawn(move || {
-                    let store = SqlStore::open(&path2);
-                    let bus = ChangeBus::<Key>::new();
-                    let source = Arc::new(ProfileSource { store: store.clone() });
-                    let queries = Arc::new(QueryManager::new(source, bus.clone()));
-                    let _p = queries.observe(ProfileQuery);
-                    let comp = Arc::new(Composition::new(
-                        Arc::new(store),
-                        queries,
-                        bus,
-                        DeliveryPolicy { max_attempts: 5 },
-                    ));
-                    start2.wait();
-                    let handle = comp.begin_scope("tenant-a").expect("begin/adopt");
-                    (comp, handle)
-                }));
-            }
-            start.wait();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
+    let parties: Vec<(
+        Arc<Composition<SqlStore, ProfileSource, Key>>,
+        app_model::composition::ScopeHandle,
+    )> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let start2 = start.clone();
+            let path2 = path.clone();
+            hs.push(s.spawn(move || {
+                let store = SqlStore::open(&path2);
+                let bus = ChangeBus::<Key>::new();
+                let source = Arc::new(ProfileSource {
+                    store: store.clone(),
+                });
+                let queries = Arc::new(QueryManager::new(source, bus.clone()));
+                let _p = queries.observe(ProfileQuery);
+                let comp = Arc::new(Composition::new(
+                    Arc::new(store),
+                    queries,
+                    bus,
+                    DeliveryPolicy { max_attempts: 5 },
+                ));
+                start2.wait();
+                let handle = comp.begin_scope("tenant-a").expect("begin/adopt");
+                (comp, handle)
+            }));
+        }
+        start.wait();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
     let head = {
         let conn = reopen(&path);
         read_head(&conn)
     };
     assert!(head.generation >= gen0, "generation monotonic: {head:?}");
     assert_ne!(
-        parties[0].1.owner_epoch(), parties[1].1.owner_epoch(),
+        parties[0].1.owner_epoch(),
+        parties[1].1.owner_epoch(),
         "concurrent constructions claim distinct epochs"
     );
     let (cur_comp, cur_handle) = parties
         .iter()
-        .find(|(_, h)| h.durable_generation() == head.generation && h.owner_epoch() == head.owner_epoch)
+        .find(|(_, h)| {
+            h.durable_generation() == head.generation && h.owner_epoch() == head.owner_epoch
+        })
         .expect("exactly one current authority exists");
     let (stale_comp, stale_handle) = parties
         .iter()
-        .find(|(_, h)| !(h.durable_generation() == head.generation && h.owner_epoch() == head.owner_epoch))
+        .find(|(_, h)| {
+            !(h.durable_generation() == head.generation && h.owner_epoch() == head.owner_epoch)
+        })
         .expect("the other instance is fenced");
     let store = SqlStore::open(&path);
     // Current authority writes and claims.
     let cur_out = cur_comp.execute(
-        &SaveItem { id: "racecur".into(), value: "1".into() },
+        &SaveItem {
+            id: "racecur".into(),
+            value: "1".into(),
+        },
         &(),
         "fp-racecur",
         cur_handle,
@@ -1703,10 +1849,16 @@ fn repair_r2b2_concurrent_construction_race() {
         vec![Key::Values],
         None,
     );
-    assert!(cur_out.is_committed(), "current authority executes: {cur_out:?}");
+    assert!(
+        cur_out.is_committed(),
+        "current authority executes: {cur_out:?}"
+    );
     // Fenced instance: execute rejects typed, zero writes; claim refused.
     let stale_out = stale_comp.execute(
-        &SaveItem { id: "racestale".into(), value: "1".into() },
+        &SaveItem {
+            id: "racestale".into(),
+            value: "1".into(),
+        },
         &(),
         "fp-racestale",
         stale_handle,
@@ -1716,7 +1868,10 @@ fn repair_r2b2_concurrent_construction_race() {
     );
     assert_eq!(
         stale_out,
-        CommandOutcome::Rejected(Rejection::precondition(CommandId("save_item"), "stale_scope")),
+        CommandOutcome::Rejected(Rejection::precondition(
+            CommandId("save_item"),
+            "stale_scope"
+        )),
         "fenced instance cannot execute after race"
     );
     assert_eq!(store.value("racestale"), None, "fenced write left nothing");
@@ -1775,7 +1930,12 @@ impl app_model::query::Query<ProfileSource, Key> for MarkS2 {
 #[test]
 fn repair_r2m5_token_forgery_isolated() {
     let (f, path) = fixture("rr2m5", "tenant-a");
-    let genuine = f.composition.readiness_snapshot().scope.clone().expect("genuine token");
+    let genuine = f
+        .composition
+        .readiness_snapshot()
+        .scope
+        .clone()
+        .expect("genuine token");
     let generation0 = genuine.generation();
     let mut foreign = app_model::readiness::ReadinessCoordinator::new();
     let mut forged = None;
@@ -1787,9 +1947,19 @@ fn repair_r2m5_token_forgery_isolated() {
     assert_eq!(forged.generation(), genuine.generation());
     assert_ne!(forged, genuine, "issuer-bound: foreign token must differ");
     let before = f.composition.readiness_snapshot();
-    assert!(foreign.baseline_loaded(&forged, app_model::readiness::DataAvailability::KnownPresent));
-    assert_eq!(f.composition.readiness_snapshot(), before, "spine readiness untouched by foreign coordinator");
-    assert_eq!(f.composition.readiness_snapshot().scope, Some(genuine.clone()));
+    assert!(foreign.baseline_loaded(
+        &forged,
+        app_model::readiness::DataAvailability::KnownPresent
+    ));
+    assert_eq!(
+        f.composition.readiness_snapshot(),
+        before,
+        "spine readiness untouched by foreign coordinator"
+    );
+    assert_eq!(
+        f.composition.readiness_snapshot().scope,
+        Some(genuine.clone())
+    );
 
     // Meaningful cross-manager rejection (final precision repair):
     // a token minted by coordinator A, presented to coordinator B
@@ -1799,14 +1969,21 @@ fn repair_r2m5_token_forgery_isolated() {
     let mut b = app_model::readiness::ReadinessCoordinator::new();
     let ta = a.begin_scope("tenant-a").unwrap();
     let tb = b.begin_scope("tenant-a").unwrap();
-    assert_eq!((ta.namespace(), ta.generation()), (tb.namespace(), tb.generation()));
+    assert_eq!(
+        (ta.namespace(), ta.generation()),
+        (tb.namespace(), tb.generation())
+    );
     assert_ne!(ta, tb);
     let b_before = b.snapshot().clone();
     assert!(
         !b.baseline_loaded(&ta, app_model::readiness::DataAvailability::KnownPresent),
         "B must reject A's token despite equal namespace+generation"
     );
-    assert_eq!(b.snapshot(), &b_before, "rejected cross-issuer event leaves B unchanged");
+    assert_eq!(
+        b.snapshot(),
+        &b_before,
+        "rejected cross-issuer event leaves B unchanged"
+    );
     assert!(
         !a.baseline_loaded(&tb, app_model::readiness::DataAvailability::KnownPresent),
         "A must reject B's token"
@@ -1857,8 +2034,15 @@ fn repair_gate_panic_recovers_transitioning() {
         .composition
         .begin_scope("tenant-c")
         .expect("subsequent transition succeeds after panic");
-    assert_eq!(h2.durable_generation(), gen0 + 2, "advanced again: not wedged");
-    assert!(f.composition.publication_allowed(&h2), "gated reads work after panic");
+    assert_eq!(
+        h2.durable_generation(),
+        gen0 + 2,
+        "advanced again: not wedged"
+    );
+    assert!(
+        f.composition.publication_allowed(&h2),
+        "gated reads work after panic"
+    );
     cleanup(&path);
 }
 
@@ -1880,12 +2064,23 @@ fn legacy_transport_terminal_migrates_to_uncertain_not_certain_not_applied() {
     // Reopen triggers v3 backfill: must become Uncertain (never CertainNotApplied).
     let conn = reopen(&path);
     let certainty: String = conn
-        .query_row("SELECT external_certainty FROM delivery_records WHERE operation_id='op-old'", [], |r| r.get(0))
+        .query_row(
+            "SELECT external_certainty FROM delivery_records WHERE operation_id='op-old'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     let kind: Option<String> = conn
-        .query_row("SELECT terminal_kind FROM delivery_records WHERE operation_id='op-old'", [], |r| r.get(0))
+        .query_row(
+            "SELECT terminal_kind FROM delivery_records WHERE operation_id='op-old'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(certainty, "uncertain", "legacy transport-terminal must not migrate to certain_not_applied");
+    assert_eq!(
+        certainty, "uncertain",
+        "legacy transport-terminal must not migrate to certain_not_applied"
+    );
     assert_eq!(kind.as_deref(), Some("transport"));
     cleanup(&path);
 }
@@ -1915,13 +2110,22 @@ fn comp_adapter_started_certainty_persists_through_replace_and_reopen() {
             DeliveryPolicy { max_attempts: 5 },
         );
         coord.enqueue(comp_intent("op1", scope.clone())).unwrap();
-        let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
+        let claim = coord
+            .claim_specific("op1", &scope, "w1", 10, 100)
+            .unwrap()
+            .unwrap();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             coord.attempt(&claim, 10, |_| -> TransportOutcome { panic!("crash") })
         }));
-        let rec = coord.inspect("op1", &scope).unwrap().unwrap();
-        assert!(rec.claim.as_ref().unwrap().started, "started marker persisted via replace (composition adapter)");
-        assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::Uncertain);
+        let rec = coord.inspect("op1", &scope).unwrap().value.unwrap();
+        assert!(
+            rec.claim.as_ref().unwrap().started,
+            "started marker persisted via replace (composition adapter)"
+        );
+        assert_eq!(
+            rec.certainty,
+            app_model::delivery::ExternalCertainty::Uncertain
+        );
     }
     // Raw reopen: columns written by UPDATE must hold the certainty axis.
     let conn = reopen(&path);
@@ -1933,12 +2137,29 @@ fn comp_adapter_started_certainty_persists_through_replace_and_reopen() {
         )
         .unwrap();
     assert_eq!(started, 1, "claim_started survives replace+reopen");
-    assert_eq!(certainty, "uncertain", "external_certainty survives replace+reopen");
+    assert_eq!(
+        certainty, "uncertain",
+        "external_certainty survives replace+reopen"
+    );
     // Retain gate blocks reclaim after expiry on persisted data.
     let store = SqlStore::open(&path);
-    let coord = app_model::delivery::DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
-    assert_eq!(coord.claim_specific("op1", &scope, "w2", 200, 1000).unwrap(), None);
-    assert_eq!(coord.inspect("op1", &scope).unwrap().unwrap().attempt_count, 1);
+    let coord =
+        app_model::delivery::DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    assert_eq!(
+        coord
+            .claim_specific("op1", &scope, "w2", 200, 1000)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        coord
+            .inspect("op1", &scope)
+            .unwrap()
+            .value
+            .unwrap()
+            .attempt_count,
+        1
+    );
     cleanup(&path);
 }
 
@@ -1947,7 +2168,8 @@ fn comp_adapter_unknown_certainty_fails_loud_not_dropped() {
     let path = temp_db("final-m2-comp");
     let scope = RecordScope::namespace("tenant-a", 1);
     let store = SqlStore::open(&path);
-    let coord = app_model::delivery::DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
+    let coord =
+        app_model::delivery::DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
     coord.enqueue(comp_intent("op1", scope.clone())).unwrap();
     reopen(&path)
         .execute("UPDATE delivery_records SET external_certainty='bogus'", [])
@@ -1955,7 +2177,10 @@ fn comp_adapter_unknown_certainty_fails_loud_not_dropped() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         coord.inspect("op1", &scope)
     }));
-    assert!(result.is_err(), "unknown certainty must fail loud on composition adapter");
+    assert!(
+        result.is_err(),
+        "unknown certainty must fail loud on composition adapter"
+    );
     cleanup(&path);
 }
 
@@ -1978,7 +2203,9 @@ fn comp_migration_useract_and_budget_rows_conservative() {
     for op in ["op-useract", "op-budget"] {
         let certainty: String = conn
             .query_row(
-                &format!("SELECT external_certainty FROM delivery_records WHERE operation_id='{op}'"),
+                &format!(
+                    "SELECT external_certainty FROM delivery_records WHERE operation_id='{op}'"
+                ),
                 [],
                 |r| r.get(0),
             )
@@ -1986,7 +2213,11 @@ fn comp_migration_useract_and_budget_rows_conservative() {
         assert_eq!(certainty, "uncertain", "{op} must migrate to Uncertain");
     }
     let kind: Option<String> = conn
-        .query_row("SELECT terminal_kind FROM delivery_records WHERE operation_id='op-budget'", [], |r| r.get(0))
+        .query_row(
+            "SELECT terminal_kind FROM delivery_records WHERE operation_id='op-budget'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(kind.as_deref(), Some("budget"));
     cleanup(&path);

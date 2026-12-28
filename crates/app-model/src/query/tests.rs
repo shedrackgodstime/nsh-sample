@@ -96,7 +96,10 @@ fn initial_load_ready_empty_error_matrix() {
     assert!(matches!(ready.snapshot().availability, Availability::Full));
     assert_eq!(ready.snapshot().data.as_deref(), Some("hello"));
     assert!(matches!(empty.snapshot().availability, Availability::Empty));
-    assert_eq!(empty.snapshot().message_key.as_deref(), Some("nothing here"));
+    assert_eq!(
+        empty.snapshot().message_key.as_deref(),
+        Some("nothing here")
+    );
 
     source.set_fail(true);
     let failing = manager.observe(ValueQuery {
@@ -105,7 +108,8 @@ fn initial_load_ready_empty_error_matrix() {
     });
     manager.load(&failing);
     let state = failing.snapshot();
-    assert!(matches!(state.availability, Availability::None)); assert!(!matches!(state.problem, Problem::None));
+    assert!(matches!(state.availability, Availability::None));
+    assert!(!matches!(state.problem, Problem::None));
     assert!(state.data.is_none());
     assert!(matches!(state.recovery, Recovery::AutoWhenOnline));
     assert!(!matches!(state.problem, Problem::None));
@@ -315,7 +319,10 @@ fn refresh_primitives_no_raw_error_no_retry_surface() {
     // M8 owns fetch scheduling; query exposes typed primitives only.
     let (source, _bus, manager) = setup();
     source.set("present", "seed");
-    let q = manager.observe(ValueQuery { key_name: "present", dep: Key::A });
+    let q = manager.observe(ValueQuery {
+        key_name: "present",
+        dep: Key::A,
+    });
     manager.load_initial();
     let token = q.begin_refresh();
     assert!(matches!(q.snapshot().activity, Activity::Refreshing));
@@ -1213,4 +1220,327 @@ fn finisher_sample_with_declared_returns_atomic_stamp_and_sample() {
     assert_eq!(stamp2, 43);
     assert_eq!(sample2.seq, sample.seq);
     assert_eq!(sample2.activation, sample.activation);
+}
+
+// --- Module 9 Phase 4: query diagnostic producer ---
+
+use crate::diagnostics::{
+    DiagnosticSink, DiagnosticsHandle, EvidenceDetail, EvidenceRecord, Level, QueryEvidence,
+    SessionConfig,
+};
+
+#[derive(Default)]
+struct CaptureSink {
+    records: Mutex<Vec<EvidenceRecord>>,
+}
+
+impl CaptureSink {
+    fn take(&self) -> Vec<EvidenceRecord> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl DiagnosticSink for CaptureSink {
+    fn record(&self, record: EvidenceRecord) {
+        self.records.lock().unwrap().push(record);
+    }
+}
+
+struct PanicSink;
+
+impl DiagnosticSink for PanicSink {
+    fn record(&self, _record: EvidenceRecord) {
+        panic!("sink exploded");
+    }
+}
+
+fn diag_handle(sink: Arc<dyn DiagnosticSink>, level: Level) -> DiagnosticsHandle {
+    DiagnosticsHandle::new(SessionConfig::test(level), sink)
+}
+
+fn query_detail(record: &EvidenceRecord) -> QueryEvidence {
+    match &record.detail {
+        EvidenceDetail::Query(detail) => detail.clone(),
+        other => panic!("expected query detail, got {other:?}"),
+    }
+}
+
+struct LabelledQuery {
+    key_name: &'static str,
+}
+
+impl Query<Source, Key> for LabelledQuery {
+    type Output = String;
+
+    fn dependencies(&self) -> Vec<Key> {
+        vec![Key::A]
+    }
+
+    fn identity(&self) -> Option<&'static str> {
+        Some("labelled")
+    }
+
+    fn execute(&self, source: &Source) -> Result<Option<String>, String> {
+        source.get(self.key_name)
+    }
+}
+
+#[test]
+fn manager_publish_emits_ready_and_empty_with_identity_labels() {
+    let (source, _bus, manager) = setup();
+    source.set("present", "hello");
+    let sink = Arc::new(CaptureSink::default());
+    manager.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let labelled = manager.observe(LabelledQuery {
+        key_name: "present",
+    });
+    let unlabelled = manager.observe(ValueQuery {
+        key_name: "missing",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let records = sink.take();
+    assert_eq!(records.len(), 2);
+    let labelled_rec = records
+        .iter()
+        .find(|r| r.entity.query_label == Some("labelled"))
+        .expect("labelled evidence");
+    assert_eq!(labelled_rec.module.code(), "query");
+    assert_eq!(labelled_rec.reason_code, "ready");
+    assert_eq!(
+        labelled_rec.outcome,
+        Some(crate::diagnostics::Outcome::Succeeded)
+    );
+    assert_eq!(labelled_rec.entity.query_instance, Some(labelled.id()));
+    assert_eq!(query_detail(labelled_rec).availability, Availability::Full);
+
+    let unlabelled_rec = records
+        .iter()
+        .find(|r| r.entity.query_label.is_none())
+        .expect("unlabelled evidence");
+    assert_eq!(unlabelled_rec.reason_code, "empty");
+    assert_eq!(unlabelled_rec.entity.query_instance, Some(unlabelled.id()));
+    assert_eq!(
+        query_detail(unlabelled_rec).availability,
+        Availability::Empty
+    );
+}
+
+#[test]
+fn handle_propagates_retroactively_to_registered_queries() {
+    let (source, bus, manager) = setup();
+    source.set("present", "hello");
+    let q = manager.observe(LabelledQuery {
+        key_name: "present",
+    });
+    manager.load_initial();
+    assert_eq!(q.snapshot().data.as_deref(), Some("hello"));
+
+    let sink = Arc::new(CaptureSink::default());
+    manager.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+    assert!(sink.take().is_empty());
+
+    source.set("present", "changed");
+    bus.publish(vec![Key::A]);
+    let records = sink.take();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].reason_code, "ready");
+    assert_eq!(records[0].entity.query_label, Some("labelled"));
+    assert_eq!(q.snapshot().data.as_deref(), Some("changed"));
+}
+
+#[test]
+fn begin_and_defer_emit_on_standalone_query() {
+    let sink = Arc::new(CaptureSink::default());
+    let q = ObservableQuery::<String>::new();
+    q.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    q.publish(Ok(Some("v".to_string())), None);
+    let token = q.begin_refresh();
+    q.defer_refresh(token, Problem::RefreshDeferred, Recovery::AutoWhenOnline);
+
+    let records = sink.take();
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].reason_code, "ready");
+    assert_eq!(records[1].reason_code, "refreshing");
+    assert_eq!(query_detail(&records[1]).activity, Activity::Refreshing);
+    assert_eq!(records[2].reason_code, "refresh_deferred");
+    assert_eq!(
+        records[2].outcome,
+        Some(crate::diagnostics::Outcome::Deferred)
+    );
+    assert_eq!(query_detail(&records[2]).problem, Problem::RefreshDeferred);
+    assert_eq!(q.snapshot().data.as_deref(), Some("v"));
+    assert!(records.windows(2).all(|w| w[0].stamp.seq < w[1].stamp.seq));
+}
+
+#[test]
+fn equal_state_republish_and_scoped_suppression_emit_nothing() {
+    let sink = Arc::new(CaptureSink::default());
+    let q = ObservableQuery::<String>::new();
+    q.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+    q.publish(Ok(Some("x".to_string())), None);
+    q.publish(Ok(Some("x".to_string())), None);
+    assert_eq!(sink.take().len(), 1);
+
+    let (source, _bus, manager) = setup();
+    source.set("present", "hello");
+    manager.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+    let _q = manager.observe(LabelledQuery {
+        key_name: "present",
+    });
+    manager.load_initial_scoped(999, 999);
+    assert_eq!(sink.take().len(), 1);
+    assert!(matches!(_q.snapshot().availability, Availability::None));
+}
+
+#[test]
+fn stale_dispatch_is_rejected_by_the_acceptance_contract() {
+    let q = ObservableQuery::<String>::new();
+    q.publish(Ok(Some("v1".to_string())), None);
+    let stale: Notification<String> = (0, q.snapshot(), Vec::new());
+    assert!(!q.dispatch(stale));
+}
+
+#[test]
+fn snapshots_are_identical_with_and_without_diagnostics() {
+    let run = |with_diagnostics: bool| {
+        let (source, bus, manager) = setup();
+        source.set("present", "hello");
+        if with_diagnostics {
+            manager.set_diagnostics(diag_handle(Arc::new(CaptureSink::default()), Level::Full));
+        }
+        let q = manager.observe(ValueQuery {
+            key_name: "present",
+            dep: Key::A,
+        });
+        manager.load_initial();
+        source.set("present", "changed");
+        bus.publish(vec![Key::A]);
+        q.snapshot()
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn panicking_sink_does_not_block_publication() {
+    let (source, _bus, manager) = setup();
+    source.set("present", "hello");
+    manager.set_diagnostics(diag_handle(Arc::new(PanicSink), Level::Full));
+    let q = manager.observe(LabelledQuery {
+        key_name: "present",
+    });
+    manager.load_initial();
+    assert_eq!(q.snapshot().data.as_deref(), Some("hello"));
+}
+
+#[test]
+fn problem_and_recovery_codes_are_pinned() {
+    assert_eq!(Problem::RefreshDeferred.code(), "refresh_deferred");
+    assert_eq!(Problem::LoadDeferred.code(), "load_deferred");
+    assert_eq!(Problem::OfflineNoLocalData.code(), "offline_no_local_data");
+    assert_eq!(Problem::UnknownRecoverable.code(), "unknown_recoverable");
+    assert_eq!(Recovery::AutoWhenOnline.code(), "auto_when_online");
+    assert_eq!(Recovery::UserActionSafe.code(), "user_action_safe");
+    assert_eq!(Availability::Empty.code(), "empty");
+    assert_eq!(Activity::LoadingInitial.code(), "loading_initial");
+    assert_eq!(Freshness::Stale.code(), "stale");
+    assert_eq!(DataOrigin::RemoteApplied.code(), "remote_applied");
+}
+
+// --- Module 9 Phase 12e: query inspection enumeration ---
+
+#[test]
+fn inspect_queries_enumerates_with_bounds_labels_and_states() {
+    let (source, _bus, manager) = setup();
+    source.set("present", "hello");
+    let sink = Arc::new(CaptureSink::default());
+    manager.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let labelled = manager.observe(LabelledQuery {
+        key_name: "present",
+    });
+    let _unlabelled = manager.observe(ValueQuery {
+        key_name: "missing",
+        dep: Key::A,
+    });
+    manager.load_initial();
+
+    let stamped_before = sink.take().len() as u64;
+    let inspected = manager.inspect_queries(10);
+    assert_eq!(
+        inspected.consistency,
+        crate::diagnostics::Consistency::BundleSequential
+    );
+    assert_eq!(inspected.limit, Some(10));
+    assert!(!inspected.truncated);
+    assert_eq!(inspected.session_id(), Some("test-session"));
+    assert_eq!(inspected.at_seq(), Some(stamped_before));
+    assert_eq!(inspected.value.total_count, 2);
+    assert_eq!(inspected.value.queries.len(), 2);
+    let first = &inspected.value.queries[0];
+    assert_eq!(first.query_instance, labelled.id());
+    assert_eq!(first.label, Some("labelled"));
+    assert_eq!(first.availability, Availability::Full);
+    assert!(first.has_data);
+    assert_eq!(inspected.value.queries[1].availability, Availability::Empty);
+    assert_eq!(inspected.value.queries[1].label, None);
+    // Inspection emitted nothing.
+    assert_eq!(sink.take().len(), stamped_before as usize);
+
+    let limited = manager.inspect_queries(1);
+    assert!(limited.truncated);
+    assert_eq!(limited.value.total_count, 2);
+    assert_eq!(limited.value.queries.len(), 1);
+    assert_eq!(limited.value.queries[0].label, Some("labelled"));
+}
+
+#[test]
+fn inspect_queries_distinguishes_unresolved_from_empty() {
+    let (_source, _bus, manager) = setup();
+    let _q = manager.observe(LabelledQuery {
+        key_name: "missing",
+    });
+    let inspected = manager.inspect_queries(10);
+    assert_eq!(inspected.value.total_count, 1);
+    let view = &inspected.value.queries[0];
+    assert_eq!(
+        view.availability,
+        Availability::None,
+        "never loaded is unresolved, not authoritative empty"
+    );
+    assert_eq!(view.seq, 0);
+    assert!(!view.has_data);
+    assert_eq!(
+        inspected.watermark, None,
+        "unwired manager invents no watermark"
+    );
+}
+
+#[test]
+fn standalone_inspect_redacts_result_payload() {
+    let sink = Arc::new(CaptureSink::default());
+    let q = ObservableQuery::<String>::new();
+    q.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let before = q.inspect();
+    assert_eq!(
+        before.consistency,
+        crate::diagnostics::Consistency::PerModuleAtomic
+    );
+    assert_eq!(before.at_seq(), Some(0));
+    assert_eq!(before.value.availability, Availability::None);
+
+    q.publish(Ok(Some("payload-secret".to_string())), None);
+    let after = q.inspect();
+    assert!(after.value.has_data);
+    assert_eq!(after.value.availability, Availability::Full);
+    assert!(
+        !format!("{:?}", after.value).contains("payload-secret"),
+        "query result data must never project"
+    );
+    // Only the publish itself emitted; inspections emitted nothing.
+    assert_eq!(sink.take().len(), 1);
 }

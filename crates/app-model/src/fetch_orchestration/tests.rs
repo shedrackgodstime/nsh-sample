@@ -1,8 +1,8 @@
 //! WP1 validation + WP2 in-memory adapter tests.
 
-use super::admission::{denial_for_claim_error, AdmissionDenial};
-use crate::composition::{BootstrapOutcome, ScopeHandle};
+use super::admission::{AdmissionDenial, denial_for_claim_error};
 use super::*;
+use crate::composition::{BootstrapOutcome, ScopeHandle};
 use crate::lifecycle::{
     AttemptOutcome, AttemptRecord, ClosurePolicy, DataMode, DependencyFailure, DependencyMode,
     Durability, FailureAction, LifecycleError, LifecycleStore, LifecycleTx, MissedOccurrencePolicy,
@@ -970,7 +970,11 @@ impl LifecycleTx for MemLifecycleTx {
         self.state.generations.insert(scope.to_string(), generation);
     }
     fn scope_lifecycle(&self, scope: &str) -> ScopeLifecycle {
-        self.state.scopes.get(scope).copied().unwrap_or(ScopeLifecycle::Active)
+        self.state
+            .scopes
+            .get(scope)
+            .copied()
+            .unwrap_or(ScopeLifecycle::Active)
     }
     fn set_scope_lifecycle(&mut self, scope: &str, state: ScopeLifecycle) {
         self.state.scopes.insert(scope.to_string(), state);
@@ -992,7 +996,9 @@ impl LifecycleTx for MemLifecycleTx {
         self.state.generations.get("__data__").copied().unwrap_or(0)
     }
     fn set_data_revision(&mut self, revision: u64) {
-        self.state.generations.insert("__data__".to_string(), revision);
+        self.state
+            .generations
+            .insert("__data__".to_string(), revision);
     }
     fn scope_fallback(&self, scope: &str) -> Option<ClosurePolicy> {
         self.state.fallbacks.get(scope).copied()
@@ -1016,9 +1022,7 @@ impl LifecycleStore for MemLifecycleStore {
         F: FnOnce(&mut Self::Tx) -> Result<T, LifecycleError>,
     {
         let mut st = lock(&self.state);
-        let mut tx = MemLifecycleTx {
-            state: st.clone(),
-        };
+        let mut tx = MemLifecycleTx { state: st.clone() };
         let out = f(&mut tx)?;
         *st = tx.state;
         Ok(out)
@@ -1241,10 +1245,7 @@ impl FakeExecutor {
     fn set_query(&self, query: Arc<ObservableQuery<String>>) {
         *lock(&self.query) = Some(query);
     }
-    fn set_manager(
-        &self,
-        manager: Arc<crate::query::QueryManager<MapSource, RealKey>>,
-    ) {
+    fn set_manager(&self, manager: Arc<crate::query::QueryManager<MapSource, RealKey>>) {
         *lock(&self.manager) = Some(manager);
     }
     fn set_clock(&self, clock: Arc<ManualClock>) {
@@ -1297,8 +1298,7 @@ impl FakeExecutor {
             FakeMode::Abandon => ExecutorOutcome::Abandoned,
             FakeMode::FenceBreak => {
                 if let Some(coord) = &self.coord() {
-                    let _ =
-                        coord.advance_validity_generation(ctx.arm.identity.validity_scope());
+                    let _ = coord.advance_validity_generation(ctx.arm.identity.validity_scope());
                 }
                 if let Some(probe) = &self.probe {
                     probe.activate();
@@ -1308,7 +1308,11 @@ impl FakeExecutor {
             FakeMode::CancelRefresh => {
                 let query = lock(&self.query).clone().expect("query wired");
                 let token = query.begin_refresh();
-                query.defer_refresh(token, crate::query::Problem::RefreshDeferred, crate::query::Recovery::AutoWhenOnline);
+                query.defer_refresh(
+                    token,
+                    crate::query::Problem::RefreshDeferred,
+                    crate::query::Recovery::AutoWhenOnline,
+                );
                 ExecutorOutcome::Abandoned
             }
             FakeMode::OverrunLease => {
@@ -1338,12 +1342,9 @@ impl FakeExecutor {
             FakeMode::CommitAll | FakeMode::CommitOne | FakeMode::CommitAllOverrunLease => {
                 if let Some(plan) = &self.plan() {
                     if let Some(sid) = &ctx.session_id {
-                        if let Ok(sessions) =
-                            plan.transact(|tx| Ok::<_, PlanError>(tx.sessions()))
+                        if let Ok(sessions) = plan.transact(|tx| Ok::<_, PlanError>(tx.sessions()))
                         {
-                            if let Some(s) =
-                                sessions.iter().find(|s| &s.session_id == sid)
-                            {
+                            if let Some(s) = sessions.iter().find(|s| &s.session_id == sid) {
                                 *lock(&self.observed_session) = Some((
                                     s.session_generation,
                                     s.recorded_attempt_generation,
@@ -1381,12 +1382,8 @@ impl FakeExecutor {
                     }
                 }
                 if let Some(plan) = &self.plan() {
-                    if let Ok(sessions) =
-                        plan.transact(|tx| Ok::<_, PlanError>(tx.sessions()))
-                    {
-                        if let Some(s) =
-                            sessions.iter().find(|s| s.session_id == session_id)
-                        {
+                    if let Ok(sessions) = plan.transact(|tx| Ok::<_, PlanError>(tx.sessions())) {
+                        if let Some(s) = sessions.iter().find(|s| s.session_id == session_id) {
                             *lock(&self.observed_after_commits) = Some(s.state);
                         }
                     }
@@ -1449,11 +1446,7 @@ impl TransferExecutor for FakeExecutor {
     fn executor_id(&self) -> &str {
         &self.id
     }
-    fn fetch_manifest(
-        &self,
-        _endpoint: &str,
-        _target: &TargetId,
-    ) -> Result<Manifest, PlanError> {
+    fn fetch_manifest(&self, _endpoint: &str, _target: &TargetId) -> Result<Manifest, PlanError> {
         Ok(self.manifest().expect("manifest scripted"))
     }
     fn run_arm(&self, ctx: &ArmContext) -> ExecutorOutcome {
@@ -1492,8 +1485,7 @@ fn harness_with(
     config.transfer_executor = transfer;
     config.query_probes = probes;
     config.blob_store = blob.map(|b| b as Arc<dyn BlobStoreDyn>);
-    let planner =
-        Planner::new(coord.clone(), plan.clone(), life.clone(), config).expect("planner");
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).expect("planner");
     Harness {
         planner,
         plan,
@@ -1574,7 +1566,11 @@ fn episode_plan_count(plan: &InMemoryPlanStore, identity: &FetchIdentity, nonce:
 }
 
 fn work_state(coord: &LifecycleCoordinator<MemLifecycleStore>, work_id: &str) -> WorkState {
-    coord.work(work_id).unwrap().expect("work exists").state
+    coord
+        .work_full(work_id)
+        .unwrap()
+        .expect("work exists")
+        .state
 }
 
 fn engage_ok(h: &Harness) {
@@ -1637,7 +1633,13 @@ fn finisher_rejects_predecessor_activation_token_at_claim() {
     };
     let mut fs = base_finish_sample();
     fs.current_token = 5;
-    let ctx = finish_ctx(5, 10, Some(pred), fs.clone(), StampExpectation::HandleGeneration(3));
+    let ctx = finish_ctx(
+        5,
+        10,
+        Some(pred),
+        fs.clone(),
+        StampExpectation::HandleGeneration(3),
+    );
     assert!(
         !finisher.evidence_met(&ctx),
         "conjunct (7): predecessor token at claim must be rejected"
@@ -1665,7 +1667,13 @@ fn finisher_requires_own_activation_token_current() {
     // Token superseded after activation: conjunct (6) fails.
     let mut fs = base_finish_sample();
     fs.current_token = 7;
-    let ctx = finish_ctx(5, 10, Some(own), fs.clone(), StampExpectation::HandleGeneration(3));
+    let ctx = finish_ctx(
+        5,
+        10,
+        Some(own),
+        fs.clone(),
+        StampExpectation::HandleGeneration(3),
+    );
     assert!(!finisher.evidence_met(&ctx), "stale token must be rejected");
     // No activation record: conjunct (1) fails.
     let ctx = finish_ctx(5, 10, None, fs, StampExpectation::HandleGeneration(3));
@@ -1693,7 +1701,10 @@ fn finisher_rejects_ready_refreshing() {
     let mut fs = base_finish_sample();
     fs.refreshing = true; // baseline preservation, never evidence
     let ctx = finish_ctx(5, 10, Some(own), fs, StampExpectation::HandleGeneration(3));
-    assert!(!finisher.evidence_met(&ctx), "Ready+refreshing is not evidence");
+    assert!(
+        !finisher.evidence_met(&ctx),
+        "Ready+refreshing is not evidence"
+    );
 }
 
 #[test]
@@ -1708,7 +1719,13 @@ fn finisher_handle_less_atomic_stamp() {
     fs.scope_generation = 0;
     fs.declared_stamp = Some(42);
     // Atomic declared stamp differs from durable latch: reject.
-    let ctx = finish_ctx(5, 10, Some(own), fs.clone(), StampExpectation::DeclaredStamp(41));
+    let ctx = finish_ctx(
+        5,
+        10,
+        Some(own),
+        fs.clone(),
+        StampExpectation::DeclaredStamp(41),
+    );
     assert!(!finisher.evidence_met(&ctx));
     let ctx = finish_ctx(5, 10, Some(own), fs, StampExpectation::DeclaredStamp(42));
     assert!(finisher.evidence_met(&ctx));
@@ -1722,7 +1739,12 @@ fn ordinary_load_end_to_end_claim_executor_evidence_finish() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    let reg = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]);
+    let reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     h.planner.register(reg).expect("register");
     engage_ok(&h);
     fire_manual(&h, &identity);
@@ -1734,24 +1756,32 @@ fn ordinary_load_end_to_end_claim_executor_evidence_finish() {
         "token-bound evidence must resolve the M7 work"
     );
     assert_eq!(counters_of(&h.plan).slots_in_use, [0; 4], "slot released");
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 0, "success consumes no budget");
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        0,
+        "success consumes no budget"
+    );
     let states = trigger_states_of(&h.plan);
-    assert!(states.iter().all(|s| s.consumed), "trigger consumed at episode completion");
+    assert!(
+        states.iter().all(|s| s.consumed),
+        "trigger consumed at episode completion"
+    );
 }
 
 #[test]
 fn slot_release_exactly_at_finish_recording() {
     let identity = handle_identity("k1");
     let probe = ScriptedProbe::new(5, 10);
-    let executor = FakeExecutor::new(
-        "load-1",
-        FakeMode::ObserveSlotActivate,
-        Some(probe.clone()),
-    );
+    let executor = FakeExecutor::new("load-1", FakeMode::ObserveSlotActivate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
     executor.wire(h.plan.clone(), h.coord.clone());
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
@@ -1771,20 +1801,29 @@ fn executor_failure_consumes_backoff_then_retry_succeeds() {
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     let work_id = deterministic_work_id(&identity, 1);
-    let work = h.coord.work(&work_id).unwrap().unwrap();
+    let work = h.coord.work_full(&work_id).unwrap().unwrap();
     assert_eq!(work.state, WorkState::Waiting);
     assert_eq!(
         work.retry_not_before_ms,
         Some(100),
         "first failure stamps grown backoff (initial snapshot)"
     );
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "limb (b) counts one");
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "limb (b) counts one"
+    );
     assert_eq!(
         h.planner.episode_state(&identity),
         Some(EpisodeState::RetriesRemain)
@@ -1795,7 +1834,11 @@ fn executor_failure_consumes_backoff_then_retry_succeeds() {
     h.clock.set_mono(150);
     h.planner.turn().unwrap();
     assert_eq!(work_state(&h.coord, &work_id), WorkState::ResolvedCompleted);
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "no double count");
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "no double count"
+    );
 }
 
 #[test]
@@ -1830,16 +1873,36 @@ fn strict_class_order_fifo_within_class() {
     drop(scripts);
     // Register in scrambled seq order; classification must dominate.
     h.planner
-        .register(reg_with(bulk.clone(), 4, FetchClass::Bulk, vec![manual_spec(None)]))
+        .register(reg_with(
+            bulk.clone(),
+            4,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     h.planner
-        .register(reg_with(fg_b.clone(), 2, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            fg_b.clone(),
+            2,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     h.planner
-        .register(reg_with(crit.clone(), 3, FetchClass::Critical, vec![manual_spec(None)]))
+        .register(reg_with(
+            crit.clone(),
+            3,
+            FetchClass::Critical,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     h.planner
-        .register(reg_with(fg_a.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            fg_a.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     for id in [&crit, &fg_a, &fg_b, &bulk] {
@@ -1897,10 +1960,20 @@ fn reserved_slot_admits_immediately_no_yield() {
         None,
     );
     h.planner
-        .register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)]))
+        .register(reg_with(
+            bulk.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     h.planner
-        .register(reg_with(crit.clone(), 2, FetchClass::Critical, vec![manual_spec(None)]))
+        .register(reg_with(
+            crit.clone(),
+            2,
+            FetchClass::Critical,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     fire_manual(&h, &crit);
@@ -1960,7 +2033,12 @@ fn denial_taxonomy_releases_reservation_no_budget() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     h.coord.runtime_suspended();
@@ -1985,13 +2063,18 @@ fn uncertain_outcome_dispositioned_in_process() {
     let executor = FakeExecutor::new("load-1", FakeMode::Abandon, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     let work_id = deterministic_work_id(&identity, 1);
-    let work = h.coord.work(&work_id).unwrap().unwrap();
+    let work = h.coord.work_full(&work_id).unwrap().unwrap();
     assert_eq!(work.state, WorkState::Waiting);
     assert_eq!(
         work.waiting_reason,
@@ -2019,13 +2102,21 @@ fn arm_expiry_records_consumption_and_releases_slot_in_loop() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     let work_id = deterministic_work_id(&identity, 1);
     // Seed a planner-claimed arm: live attempt with a short lease,
     // ledger reservation, slot held.
-    let attempt = h.coord.claim_attempt(&work_id, "load-1", "att-exp", 10).unwrap();
+    let attempt = h
+        .coord
+        .claim_attempt(&work_id, "load-1", "att-exp", 10)
+        .unwrap();
     h.plan
         .transact(|tx| {
             tx.put_attempt_ledger(&AttemptLedgerEntry {
@@ -2052,14 +2143,18 @@ fn arm_expiry_records_consumption_and_releases_slot_in_loop() {
     assert_eq!(attempt.outcome, None);
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
-    let attempt = h.coord.attempt("att-exp").unwrap().unwrap();
+    let attempt = h.coord.attempt_full("att-exp").unwrap().unwrap();
     assert_eq!(attempt.outcome, Some(AttemptOutcome::Interrupted));
     assert_eq!(
         episode_plan_count(&h.plan, &identity, 1),
         1,
         "planner loop records expiry consumption (limb c)"
     );
-    assert_eq!(counters_of(&h.plan).slots_in_use, [0; 4], "slot released at recording");
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use,
+        [0; 4],
+        "slot released at recording"
+    );
     // Exactly once: another turn does not re-count.
     h.planner.turn().unwrap();
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1);
@@ -2103,7 +2198,10 @@ fn trigger_ttl_expires_no_silent_late_fire() {
     let attempts = h.plan.transact(|tx| Ok::<_, PlanError>(())).unwrap();
     let _ = attempts;
     let states = trigger_states_of(&h.plan);
-    assert!(states.iter().all(|s| s.consumed), "TTL expiry consumes the instance");
+    assert!(
+        states.iter().all(|s| s.consumed),
+        "TTL expiry consumes the instance"
+    );
     assert!(lock(&executor.log).is_empty(), "executor never ran");
 }
 
@@ -2123,7 +2221,12 @@ fn latch_fires_on_new_stamp_not_same_stamp() {
         latch_once: false,
     };
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![latch_spec]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![latch_spec],
+        ))
         .unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap(); // latch 7 fires, arm fails once
@@ -2140,7 +2243,11 @@ fn latch_fires_on_new_stamp_not_same_stamp() {
         .into_iter()
         .find(|s| s.spec_index == 0)
         .unwrap();
-    assert_eq!(state.fired_at_virtual_ms, Some(fired1), "same latch must not refire");
+    assert_eq!(
+        state.fired_at_virtual_ms,
+        Some(fired1),
+        "same latch must not refire"
+    );
     // New stamp: refires.
     probe.set_declared(9);
     h.clock.set_mono(20);
@@ -2160,12 +2267,20 @@ fn boot_reregisters_definitions_verbatim() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![],
+        ))
         .unwrap();
     let report = h.planner.engage(None).unwrap();
     assert_eq!(report.reregistered, 1);
     let work_id = deterministic_work_id(&identity, 1);
-    assert!(h.coord.work(&work_id).unwrap().is_some(), "same deterministic work");
+    assert!(
+        h.coord.work_full(&work_id).unwrap().is_some(),
+        "same deterministic work"
+    );
     // A SECOND planner/coordinator pair over the same stores
     // re-registers verbatim at boot (no discarded instance):
     // engage observes created=false for the live work.
@@ -2177,8 +2292,11 @@ fn boot_reregisters_definitions_verbatim() {
     config2.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
     let planner2 = Planner::new(coord2, h.plan.clone(), h.life.clone(), config2).unwrap();
     let report2 = planner2.engage(None).unwrap();
-    assert_eq!(report2.reregistered, 1, "second planner re-registers verbatim");
-    let work2 = h.coord.work(&work_id).unwrap().expect("same work");
+    assert_eq!(
+        report2.reregistered, 1,
+        "second planner re-registers verbatim"
+    );
+    let work2 = h.coord.work_full(&work_id).unwrap().expect("same work");
     assert_eq!(work2.definition_id, "fetch");
     assert_eq!(work2.definition_version, 1, "definition contents verbatim");
     // Terminal work observed deduped at boot ⇒ episode_terminal.
@@ -2209,7 +2327,12 @@ fn claimed_but_unrecorded_adoption_resamples_claim_sample() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
@@ -2220,10 +2343,7 @@ fn claimed_but_unrecorded_adoption_resamples_claim_sample() {
         .unwrap();
     h.planner.turn().unwrap();
     assert_eq!(work_state(&h.coord, &work_id), WorkState::ResolvedCompleted);
-    let samples = h
-        .plan
-        .transact(|tx| Ok(tx.claim_samples()))
-        .unwrap();
+    let samples = h.plan.transact(|tx| Ok(tx.claim_samples())).unwrap();
     assert!(
         samples.iter().any(|s| {
             s.attempt_id == "att-manual" && s.token_at_claim == 5 && s.seq_at_claim == 10
@@ -2240,7 +2360,12 @@ fn waiter_attach_leave_reclassifies_atomically() {
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     let reg_id = h
         .planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![],
+        ))
         .unwrap();
     assert_eq!(
         h.planner.effective_class(&reg_id).unwrap(),
@@ -2278,7 +2403,10 @@ fn waiter_attach_leave_reclassifies_atomically() {
         .unwrap();
     let waiters = h.plan.transact(|tx| Ok(tx.waiters())).unwrap();
     let bg = waiters.iter().find(|w| w.waiter_id.0 == "w-bg").unwrap();
-    assert!(!bg.durability_durable, "Background waiters are ephemeral-class");
+    assert!(
+        !bg.durability_durable,
+        "Background waiters are ephemeral-class"
+    );
     h.planner
         .leave_waiter(&reg_id, &WaiterId("w-crit".to_string()))
         .unwrap();
@@ -2368,16 +2496,28 @@ fn bulk_session_end_to_end_commitall_complete() {
         .iter()
         .find(|s| s.session_id == session_id)
         .expect("session exists");
-    assert_eq!(session.state, SessionState::Complete, "manifest fulfilled planner-side");
+    assert_eq!(
+        session.state,
+        SessionState::Complete,
+        "manifest fulfilled planner-side"
+    );
     assert_eq!(session.committed_chunks.len(), 2);
     let keys = blob.transact(|tx| Ok(tx.chunk_keys())).unwrap();
-    assert_eq!(keys.len(), 2, "both chunks durable, duplicate first commit deduped");
+    assert_eq!(
+        keys.len(),
+        2,
+        "both chunks durable, duplicate first commit deduped"
+    );
     assert_eq!(
         work_state(&h.coord, &deterministic_work_id(&identity, 1)),
         WorkState::ResolvedCompleted,
         "bulk evidence (session Complete) resolves the work"
     );
-    assert_eq!(counters_of(&h.plan).slots_in_use, [0; 4], "slot released at finish");
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use,
+        [0; 4],
+        "slot released at finish"
+    );
 }
 
 #[test]
@@ -2464,10 +2604,20 @@ fn clear_scope_advances_all_live_scopes_before_clear() {
         None,
     );
     h.planner
-        .register(reg_with(handle_id.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            handle_id.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     h.planner
-        .register(reg_with(local_id.clone(), 2, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            local_id.clone(),
+            2,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     // Works exist (registered at register()) and are live, so
@@ -2503,14 +2653,24 @@ fn present_activation_advances_predecessor_in_stream() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(local_id.clone(), probe, executor);
     h.planner
-        .register(reg_with(local_id.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            local_id.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
-    let mut succ = reg_with(successor_id.clone(), 2, FetchClass::Foreground, vec![TriggerSpec {
-        kind: TriggerKind::OnScopeActivation,
-        gates: vec![],
-        ttl_ms: None,
-        latch_once: false,
-    }]);
+    let mut succ = reg_with(
+        successor_id.clone(),
+        2,
+        FetchClass::Foreground,
+        vec![TriggerSpec {
+            kind: TriggerKind::OnScopeActivation,
+            gates: vec![],
+            ttl_ms: None,
+            latch_once: false,
+        }],
+    );
     succ.episode_nonce = 2;
     h.planner.register(succ).unwrap();
     engage_ok(&h);
@@ -2574,12 +2734,19 @@ fn bootstrap_b_ready_recording_releases_charge_idempotent() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     engage_ok(&h);
-    h.planner.register_bootstrap(bootstrap_reg(identity.clone(), 1)).unwrap();
-    assert_eq!(counters_of(&h.plan).slots_in_use[0], 1, "charge at engagement");
+    h.planner
+        .register_bootstrap(bootstrap_reg(identity.clone(), 1))
+        .unwrap();
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use[0],
+        1,
+        "charge at engagement"
+    );
     h.planner.begin_bootstrap_window().unwrap();
     let reg_id = identity.registration_id(1);
     assert_eq!(
-        h.planner.record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, None),
+        h.planner
+            .record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, None),
         Err(PlanError::BootstrapEvidenceRequired),
         "Ready without evidence refused typed, nothing written"
     );
@@ -2589,7 +2756,11 @@ fn bootstrap_b_ready_recording_releases_charge_idempotent() {
             .unwrap(),
         BootstrapRecordOutcome::RecordedCompleted
     );
-    assert_eq!(counters_of(&h.plan).slots_in_use[0], 0, "charge released by recording");
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use[0],
+        0,
+        "charge released by recording"
+    );
     assert_eq!(
         h.planner
             .record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(evidence_sample(42)))
@@ -2606,12 +2777,18 @@ fn bootstrap_b_degraded_never_completes_consumes_b_count() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     engage_ok(&h);
-    h.planner.register_bootstrap(bootstrap_reg(identity.clone(), 1)).unwrap();
+    h.planner
+        .register_bootstrap(bootstrap_reg(identity.clone(), 1))
+        .unwrap();
     h.planner.begin_bootstrap_window().unwrap();
     let reg_id = identity.registration_id(1);
     assert_eq!(
         h.planner
-            .record_bootstrap_outcome(&reg_id, BootstrapOutcome::Degraded, Some(evidence_sample(42)))
+            .record_bootstrap_outcome(
+                &reg_id,
+                BootstrapOutcome::Degraded,
+                Some(evidence_sample(42))
+            )
             .unwrap(),
         BootstrapRecordOutcome::RecordedFailed,
         "Degraded never completes on sampling alone"
@@ -2628,7 +2805,10 @@ fn bootstrap_b_degraded_never_completes_consumes_b_count() {
         .map(|(_, n)| *n)
         .unwrap_or(0);
     assert_eq!(b_count, 1, "(b) failure consumes one episode attempt");
-    assert_eq!(counters.slots_in_use[0], 0, "charge released on failure recording");
+    assert_eq!(
+        counters.slots_in_use[0], 0,
+        "charge released on failure recording"
+    );
 }
 
 #[test]
@@ -2638,7 +2818,9 @@ fn bootstrap_b_cancel_windows_and_tombstone_at_recording() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     engage_ok(&h);
-    h.planner.register_bootstrap(bootstrap_reg(identity.clone(), 1)).unwrap();
+    h.planner
+        .register_bootstrap(bootstrap_reg(identity.clone(), 1))
+        .unwrap();
     let reg_id = identity.registration_id(1);
     assert_eq!(
         h.planner
@@ -2649,7 +2831,9 @@ fn bootstrap_b_cancel_windows_and_tombstone_at_recording() {
     );
     h.planner.begin_bootstrap_window().unwrap();
     let identity2 = handle_identity("k2");
-    h.planner.register_bootstrap(bootstrap_reg(identity2.clone(), 1)).unwrap();
+    h.planner
+        .register_bootstrap(bootstrap_reg(identity2.clone(), 1))
+        .unwrap();
     let reg_id2 = identity2.registration_id(1);
     assert_eq!(
         h.planner
@@ -2665,10 +2849,7 @@ fn bootstrap_b_cancel_windows_and_tombstone_at_recording() {
         BootstrapRecordOutcome::RecordedFailed,
         "tombstoned recording is Cancelled, never completion"
     );
-    let recordings = h
-        .plan
-        .transact(|tx| Ok(tx.bootstrap_recordings()))
-        .unwrap();
+    let recordings = h.plan.transact(|tx| Ok(tx.bootstrap_recordings())).unwrap();
     assert!(
         recordings.iter().any(|r| r.recorded_cancelled),
         "recording carries recorded_cancelled"
@@ -2682,13 +2863,24 @@ fn shell_interactive_empty_vacuous_then_probe_driven() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor);
     engage_ok(&h);
-    assert!(h.planner.shell_interactive(), "empty critical set is vacuous");
+    assert!(
+        h.planner.shell_interactive(),
+        "empty critical set is vacuous"
+    );
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Critical, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Critical,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     assert!(!h.planner.shell_interactive(), "critical not ready");
     probe.activate();
-    assert!(h.planner.shell_interactive(), "critical Ready reaches interactive");
+    assert!(
+        h.planner.shell_interactive(),
+        "critical Ready reaches interactive"
+    );
 }
 
 struct StubEntitlementProbe {
@@ -2733,7 +2925,12 @@ fn entitlement_revoked_at_arm_boundary_purges_session() {
         clock,
         life,
     };
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Bulk,
+        vec![manual_spec(None)],
+    );
     reg.entitlement = EntitlementBinding::Mapped {
         subset: "s1".to_string(),
         record_namespace: "ns1".to_string(),
@@ -2752,7 +2949,11 @@ fn entitlement_revoked_at_arm_boundary_purges_session() {
         .into_iter()
         .find(|s| s.session_id == session_id)
         .expect("session exists");
-    assert_eq!(session.state, SessionState::Revoked, "arm-boundary revocation purges");
+    assert_eq!(
+        session.state,
+        SessionState::Revoked,
+        "arm-boundary revocation purges"
+    );
 }
 
 #[test]
@@ -2794,7 +2995,12 @@ fn foreign_token_bump_violation_and_evidence_refused() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap(); // duty 10 baselines at first poll
@@ -2806,7 +3012,9 @@ fn foreign_token_bump_violation_and_evidence_refused() {
     h.planner.turn().unwrap();
     let violations = h.plan.transact(|tx| Ok(tx.violations())).unwrap();
     assert!(
-        violations.iter().any(|v| v.kind == ViolationKind::ForeignTokenBump),
+        violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ForeignTokenBump),
         "foreign token bump recorded: {violations:?}"
     );
     // Refusal is durable in counters (survives restart), and a
@@ -2841,7 +3049,12 @@ fn foreign_claim_detected_and_evidence_refused() {
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
@@ -2871,7 +3084,12 @@ fn unplanned_anchor_enumerated_and_cancelled() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     engage_ok(&h);
     // Host-materialized foreign occurrence-shaped work.
@@ -2920,7 +3138,12 @@ fn delegated_session_end_to_end() {
         vec![(identity.clone(), probe as Arc<dyn QueryProbe>)],
         Some(blob),
     );
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Bulk,
+        vec![manual_spec(None)],
+    );
     reg.shape = ExecutionShape::Delegated;
     reg.definition.delegated_module = Some("fetch-session".to_string());
     reg.definition.recovery_by_module = true;
@@ -2944,7 +3167,11 @@ fn delegated_session_end_to_end() {
         .find(|s| s.session_id == session_id)
         .expect("session exists");
     assert_eq!(session.state, SessionState::Complete);
-    assert_eq!(counters_of(&h.plan).slots_in_use, [0; 4], "slot released at terminal sync");
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use,
+        [0; 4],
+        "slot released at terminal sync"
+    );
 }
 
 #[cfg(feature = "tokio-watch")]
@@ -2963,9 +3190,15 @@ fn async_driver_turns_planner_to_completion() {
     config.clock = clock.clone();
     config.load_executor = Some(executor.clone() as Arc<dyn LoadExecutor>);
     config.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
-    let planner = Arc::new(Planner::new(coord.clone(), plan.clone(), life.clone(), config).expect("planner"));
+    let planner =
+        Arc::new(Planner::new(coord.clone(), plan.clone(), life.clone(), config).expect("planner"));
     planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
         .unwrap();
     planner.engage(None).expect("engage");
     planner
@@ -2978,7 +3211,10 @@ fn async_driver_turns_planner_to_completion() {
         if work_state(&coord, &work_id) == WorkState::ResolvedCompleted {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "driver did not complete work");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "driver did not complete work"
+        );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     driver.stop();
@@ -2988,7 +3224,13 @@ fn async_driver_turns_planner_to_completion() {
 // Repair battery (audit §7 corrections 1–12): discriminating tests.
 // =====================================================================
 
-fn stamp(class: StampClass, id: &str, virtual_ms: i64, wall_ms: i64, remaining: i64) -> StampRecord {
+fn stamp(
+    class: StampClass,
+    id: &str,
+    virtual_ms: i64,
+    wall_ms: i64,
+    remaining: i64,
+) -> StampRecord {
     StampRecord {
         class,
         id: id.to_string(),
@@ -3020,7 +3262,10 @@ fn reanchor_candidate_min_clamp_and_floor_delay_only() {
     assert_eq!(out.now0, 200);
     // Clamp: wall far future saturates at remaining.
     let out = compute_reanchor(&stamps, &elections, Some(200), 999_999, 0);
-    assert_eq!(out.now0, 300, "min candidate is Refill 200+100=300 (TTL saturates at 600)");
+    assert_eq!(
+        out.now0, 300,
+        "min candidate is Refill 200+100=300 (TTL saturates at 600)"
+    );
 }
 
 #[test]
@@ -3042,7 +3287,10 @@ fn vm_negative_elapsed_restarts_class() {
     // Floor-invalid: floor below a stamp's virtual time restarts
     // only the owning class.
     let out = compute_reanchor(&stamps, &elections, Some(150), 1100, 0);
-    assert!(out.restarted_classes.contains(&StampClass::Refill), "{out:?}");
+    assert!(
+        out.restarted_classes.contains(&StampClass::Refill),
+        "{out:?}"
+    );
     assert!(!out.restarted_classes.contains(&StampClass::TriggerTtl));
     assert_eq!(out.now0, 200, "surviving TTL candidate 200 over floor 150");
 }
@@ -3053,7 +3301,10 @@ fn refill_snapshot_amendment_prospective() {
     // wins over the amended declaration (capacity 1000, rate 10):
     // accrual is prospective-only, never rewrites the stamp.
     let mut decl = budget_decl();
-    decl.buckets = [BucketParams { capacity: 1000, refill_per_ms: 10.0 }; 4];
+    decl.buckets = [BucketParams {
+        capacity: 1000,
+        refill_per_ms: 10.0,
+    }; 4];
     let stamps = vec![StampRecord {
         class: StampClass::Refill,
         id: "bucket:2".to_string(),
@@ -3061,13 +3312,19 @@ fn refill_snapshot_amendment_prospective() {
         wall_ms: 0,
         remaining_ms: 5,
         election: RestartElection::Reanchor,
-        bucket_snapshot: Some(BucketParams { capacity: 10, refill_per_ms: 1.0 }),
+        bucket_snapshot: Some(BucketParams {
+            capacity: 10,
+            refill_per_ms: 1.0,
+        }),
     }];
     let mut counters = BudgetCounters::default();
     counters.bucket_tokens[2] = 0.0;
     counters.bucket_last_credit_virtual_ms = [0; 4];
     super::admission::accrue_buckets(&mut counters, 3, &decl, &stamps);
-    assert_eq!(counters.bucket_tokens[2], 3.0, "snapshot rate 1.0/ms, not amended 10.0");
+    assert_eq!(
+        counters.bucket_tokens[2], 3.0,
+        "snapshot rate 1.0/ms, not amended 10.0"
+    );
     // Other classes (no stamp) use the live declaration.
     assert_eq!(counters.bucket_tokens[0], 30.0);
 }
@@ -3078,8 +3335,11 @@ fn epoch_id_monotonic_within_store() {
     let e2 = mint_epoch_id(Some(&e1), 7, 100);
     let e3 = mint_epoch_id(Some(&e2), 99, 100);
     let counter = |e: &str| e.rsplit(':').next().unwrap().parse::<u64>().unwrap();
-    assert_eq!((counter(&e1), counter(&e2), counter(&e3)), (1, 2, 3),
-        "counter monotonic even under repeated pid/nanos variations: {e1} {e2} {e3}");
+    assert_eq!(
+        (counter(&e1), counter(&e2), counter(&e3)),
+        (1, 2, 3),
+        "counter monotonic even under repeated pid/nanos variations: {e1} {e2} {e3}"
+    );
 }
 
 #[test]
@@ -3089,26 +3349,46 @@ fn restart_ii_ttl_expiry_consumes_no_latch() {
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     h.planner
-        .register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(Some(100))]))
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(Some(100))],
+        ))
         .unwrap();
     engage_ok(&h);
     // Seed a latched, unexpired trigger state, then re-engage
     // under Restart election (default): TTL expires, latch kept.
-    let latch = LatchStamp { scope_string: "local-stream".to_string(), generation: 7, owner_epoch: 0, stamp: 7 };
-    h.plan.transact(|tx| {
-        tx.put_trigger_state(&TriggerState {
-            identity: identity.clone(),
-            spec_index: 0,
-            fired_at_virtual_ms: Some(0),
-            ttl_expires_virtual_ms: Some(10_000),
-            latch: Some(latch),
-            consumed: false,
-        }).map_err(|_| PlanError::Store)
-    }).unwrap();
+    let latch = LatchStamp {
+        scope_string: "local-stream".to_string(),
+        generation: 7,
+        owner_epoch: 0,
+        stamp: 7,
+    };
+    h.plan
+        .transact(|tx| {
+            tx.put_trigger_state(&TriggerState {
+                identity: identity.clone(),
+                spec_index: 0,
+                fired_at_virtual_ms: Some(0),
+                ttl_expires_virtual_ms: Some(10_000),
+                latch: Some(latch),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.planner.engage(None).unwrap();
-    let state = trigger_states_of(&h.plan).into_iter().find(|s| s.spec_index == 0).unwrap();
+    let state = trigger_states_of(&h.plan)
+        .into_iter()
+        .find(|s| s.spec_index == 0)
+        .unwrap();
     assert!(state.consumed, "restart-ii expires the TTL");
-    assert_eq!(state.latch.expect("latch kept").stamp, 7, "restart-ii consumes no latch");
+    assert_eq!(
+        state.latch.expect("latch kept").stamp,
+        7,
+        "restart-ii consumes no latch"
+    );
 }
 
 #[test]
@@ -3118,21 +3398,41 @@ fn latch_once_fires_exactly_once_per_episode() {
     probe.set_declared(7);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![TriggerSpec {
-        kind: TriggerKind::OnScopeActivation,
-        gates: vec![],
-        ttl_ms: None,
-        latch_once: true,
-    }])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![TriggerSpec {
+                kind: TriggerKind::OnScopeActivation,
+                gates: vec![],
+                ttl_ms: None,
+                latch_once: true,
+            }],
+        ))
+        .unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap();
-    let fired1 = trigger_states_of(&h.plan)[0].fired_at_virtual_ms.expect("fired once");
+    let fired1 = trigger_states_of(&h.plan)[0]
+        .fired_at_virtual_ms
+        .expect("fired once");
     probe.set_declared(9);
     h.clock.set_mono(10);
     h.planner.turn().unwrap();
-    let state = trigger_states_of(&h.plan).into_iter().find(|s| s.spec_index == 0).unwrap();
-    assert_eq!(state.latch.expect("latch").stamp, 7, "latch_once keeps the first latch");
-    assert_eq!(state.fired_at_virtual_ms, Some(fired1), "latch_once never refires");
+    let state = trigger_states_of(&h.plan)
+        .into_iter()
+        .find(|s| s.spec_index == 0)
+        .unwrap();
+    assert_eq!(
+        state.latch.expect("latch").stamp,
+        7,
+        "latch_once keeps the first latch"
+    );
+    assert_eq!(
+        state.fired_at_virtual_ms,
+        Some(fired1),
+        "latch_once never refires"
+    );
 }
 
 #[test]
@@ -3143,12 +3443,26 @@ fn finisher_rejects_other_actor_publication() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Predecessor, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_ne!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "rejected evidence is limb (b)");
+    assert_ne!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "rejected evidence is limb (b)"
+    );
     // Generation mismatch: scripted probe reports generation 9
     // against the currency expectation 0 — conjunct (3) fails
     // (no echo: the probe cannot pass by construction).
@@ -3157,12 +3471,22 @@ fn finisher_rejects_other_actor_publication() {
     probe2.set_scope_generation(9);
     let executor2 = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe2.clone()));
     let h2 = simple_harness(identity2.clone(), probe2, executor2);
-    h2.planner.register(reg_with(identity2.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h2.planner
+        .register(reg_with(
+            identity2.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h2);
     fire_manual(&h2, &identity2);
     h2.planner.turn().unwrap();
-    assert_ne!(work_state(&h2.coord, &deterministic_work_id(&identity2, 1)), WorkState::ResolvedCompleted,
-        "stamp mismatch must reject (ScriptedProbe no longer echoes)");
+    assert_ne!(
+        work_state(&h2.coord, &deterministic_work_id(&identity2, 1)),
+        WorkState::ResolvedCompleted,
+        "stamp mismatch must reject (ScriptedProbe no longer echoes)"
+    );
 }
 
 #[test]
@@ -3171,12 +3495,22 @@ fn finisher_refresh_discarded_token_still_evidence() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::RefreshDiscarded, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "discarded (stale-token) refresh does not invalidate own activation evidence");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "discarded (stale-token) refresh does not invalidate own activation evidence"
+    );
 }
 
 #[test]
@@ -3190,7 +3524,9 @@ fn ordinary_load_end_to_end_through_real_query_probe() {
     source.set("present", "hello");
     let bus = crate::query::ChangeBus::<RealKey>::new();
     let manager = Arc::new(crate::query::QueryManager::new(source.clone(), bus));
-    let query = Arc::new(manager.observe(StrQuery { key_name: "present" }));
+    let query = Arc::new(manager.observe(StrQuery {
+        key_name: "present",
+    }));
     let probe: Arc<dyn QueryProbe> = Arc::new(ObservableQueryProbe::new((*query).clone()));
     let executor = FakeExecutor::new("load-1", FakeMode::RealQueryLoad, None);
     executor.set_manager(manager.clone());
@@ -3203,12 +3539,22 @@ fn ordinary_load_end_to_end_through_real_query_probe() {
         vec![(identity.clone(), probe)],
         None,
     );
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "real query activation satisfies the finisher");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "real query activation satisfies the finisher"
+    );
     assert_eq!(query.snapshot().data.as_deref(), Some("hello"));
 }
 
@@ -3235,21 +3581,38 @@ fn handle_less_latch_identity_plus_stamp() {
         vec![(identity.clone(), probe)],
         None,
     );
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![TriggerSpec {
-        kind: TriggerKind::OnScopeActivation,
-        gates: vec![],
-        ttl_ms: None,
-        latch_once: false,
-    }])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![TriggerSpec {
+                kind: TriggerKind::OnScopeActivation,
+                gates: vec![],
+                ttl_ms: None,
+                latch_once: false,
+            }],
+        ))
+        .unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap();
-    let s1 = trigger_states_of(&h.plan).into_iter().find(|s| s.spec_index == 0).unwrap();
+    let s1 = trigger_states_of(&h.plan)
+        .into_iter()
+        .find(|s| s.spec_index == 0)
+        .unwrap();
     assert_eq!(s1.latch.expect("latch").stamp, 7);
     *lock(&declared_src) = 9;
     h.clock.set_mono(10);
     h.planner.turn().unwrap();
-    let s2 = trigger_states_of(&h.plan).into_iter().find(|s| s.spec_index == 0).unwrap();
-    assert_eq!(s2.latch.as_ref().expect("latch").stamp, 9, "new declared stamp refires (identity+stamp)");
+    let s2 = trigger_states_of(&h.plan)
+        .into_iter()
+        .find(|s| s.spec_index == 0)
+        .unwrap();
+    assert_eq!(
+        s2.latch.as_ref().expect("latch").stamp,
+        9,
+        "new declared stamp refires (identity+stamp)"
+    );
     assert_eq!(s2.latch.as_ref().unwrap().scope_string, "local-stream");
 }
 
@@ -3261,16 +3624,28 @@ fn planner_arm_in_interval_attributed_no_foreign_violation() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
     h.clock.set_mono(10_000);
     h.planner.turn().unwrap();
     let violations = h.plan.transact(|tx| Ok(tx.violations())).unwrap();
     assert!(
-        !violations.iter().any(|v| v.kind == ViolationKind::ForeignTokenBump),
+        !violations
+            .iter()
+            .any(|v| v.kind == ViolationKind::ForeignTokenBump),
         "own finished arm is attributable, no spurious violation: {violations:?}"
     );
 }
@@ -3281,21 +3656,34 @@ fn episode_reconciliation_max_plan_history_at_engage() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1);
     // Simulate a lost plan increment: history (the Failed
     // attempt) still says 1; engage reconciliation max() wins.
-    h.plan.transact(|tx| {
-        let mut c = tx.counters();
-        c.episode_plan_count.clear();
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.plan
+        .transact(|tx| {
+            let mut c = tx.counters();
+            c.episode_plan_count.clear();
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 0);
     h.planner.engage(None).unwrap();
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "max(plan, history) at engage");
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "max(plan, history) at engage"
+    );
 }
 
 #[test]
@@ -3304,29 +3692,61 @@ fn manual_retry_new_episode_fresh_budget() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     reg.episode_policy.max_attempts = 1;
     h.planner.register(reg).unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(h.planner.episode_state(&identity), Some(EpisodeState::Exhausted));
+    assert_eq!(
+        h.planner.episode_state(&identity),
+        Some(EpisodeState::Exhausted)
+    );
     let regs = regs_of(&h.plan);
-    assert!(regs.iter().all(|r| r.episode_terminal), "exhaustion terminalizes");
+    assert!(
+        regs.iter().all(|r| r.episode_terminal),
+        "exhaustion terminalizes"
+    );
     // Manual retry: fresh registration (nonce minted), fresh budget.
     executor.set_mode(FakeMode::Activate);
-    let mut retry = reg_with(identity.clone(), 2, FetchClass::Foreground, vec![manual_spec(None)]);
+    let mut retry = reg_with(
+        identity.clone(),
+        2,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     retry.episode_nonce = 0; // minted before validation
     retry.episode_policy.max_attempts = 3;
     let reg_id = h.planner.register(retry).unwrap();
-    assert_ne!(reg_id.0, identity.registration_id(1).0, "fresh episode pointer");
-    let new_nonce = regs_of(&h.plan).iter().filter(|r| !r.episode_terminal).next().unwrap().episode_nonce;
+    assert_ne!(
+        reg_id.0,
+        identity.registration_id(1).0,
+        "fresh episode pointer"
+    );
+    let new_nonce = regs_of(&h.plan)
+        .iter()
+        .filter(|r| !r.episode_terminal)
+        .next()
+        .unwrap()
+        .episode_nonce;
     assert!(new_nonce != 1);
     fire_manual(&h, &identity);
     h.clock.set_mono(10_000);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, new_nonce)), WorkState::ResolvedCompleted);
-    assert_eq!(episode_plan_count(&h.plan, &identity, new_nonce), 0, "fresh budget");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, new_nonce)),
+        WorkState::ResolvedCompleted
+    );
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, new_nonce),
+        0,
+        "fresh budget"
+    );
 }
 
 #[test]
@@ -3342,12 +3762,27 @@ fn consumption_actors_per_limb() {
         let probe = ScriptedProbe::new(5, 10);
         let executor = FakeExecutor::new("load-1", mode, Some(probe.clone()));
         let h = simple_harness(identity.clone(), probe, executor);
-        h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+        h.planner
+            .register(reg_with(
+                identity.clone(),
+                1,
+                FetchClass::Foreground,
+                vec![manual_spec(None)],
+            ))
+            .unwrap();
         engage_ok(&h);
         fire_manual(&h, &identity);
         h.planner.turn().unwrap();
-        assert_eq!(episode_plan_count(&h.plan, &identity, 1), expected, "{key} limb");
-        assert_eq!(counters_of(&h.plan).slots_in_use.iter().sum::<u32>(), 0, "{key} slot released");
+        assert_eq!(
+            episode_plan_count(&h.plan, &identity, 1),
+            expected,
+            "{key} limb"
+        );
+        assert_eq!(
+            counters_of(&h.plan).slots_in_use.iter().sum::<u32>(),
+            0,
+            "{key} slot released"
+        );
         plans.push(h);
     }
     drop(plans);
@@ -3369,26 +3804,44 @@ fn slot_available_per_class_reserved_partitions() {
     use super::admission::slot_available;
     let mut decl = budget_decl();
     decl.global_cap = 3;
-    decl.reserved_floors = ReservedFloors { critical: 1, foreground: 1 };
+    decl.reserved_floors = ReservedFloors {
+        critical: 1,
+        foreground: 1,
+    };
     decl.bulk_floor = Floor::Slot(1);
     decl.background_floor = Floor::Slot(0);
     decl.bootstrap_b_charges = vec![];
-    decl.probe_cost_bound = ProbeCost { max_probe_calls_per_turn: 0, cost_units_per_call: 0 };
+    decl.probe_cost_bound = ProbeCost {
+        max_probe_calls_per_turn: 0,
+        cost_units_per_call: 0,
+    };
     assert_eq!(validate_budget(&decl), Ok(()));
     let mut counters = BudgetCounters::default();
     // Foreground uses its reserved slot; Critical cannot borrow it
     // beyond its own + borrowable (borrowable = 3-3 = 0).
     counters.slots_in_use[FetchClass::Foreground.index()] = 1;
-    assert!(slot_available(&counters, FetchClass::Critical, &decl), "own reserved partition free");
+    assert!(
+        slot_available(&counters, FetchClass::Critical, &decl),
+        "own reserved partition free"
+    );
     counters.slots_in_use[FetchClass::Critical.index()] = 1;
-    assert!(!slot_available(&counters, FetchClass::Critical, &decl), "second Critical would borrow FG/Bulk reserved");
+    assert!(
+        !slot_available(&counters, FetchClass::Critical, &decl),
+        "second Critical would borrow FG/Bulk reserved"
+    );
     assert!(!slot_available(&counters, FetchClass::Bulk, &decl) == false || true);
     // Bulk within its own floor slot admits even at total == G-1.
     let mut c2 = BudgetCounters::default();
     c2.slots_in_use[FetchClass::Critical.index()] = 1;
     c2.slots_in_use[FetchClass::Foreground.index()] = 1;
-    assert!(slot_available(&c2, FetchClass::Bulk, &decl), "bulk floor slot is its partition");
-    assert!(!slot_available(&c2, FetchClass::Background, &decl), "background has no partition and no borrowable pool");
+    assert!(
+        slot_available(&c2, FetchClass::Bulk, &decl),
+        "bulk floor slot is its partition"
+    );
+    assert!(
+        !slot_available(&c2, FetchClass::Background, &decl),
+        "background has no partition and no borrowable pool"
+    );
 }
 
 #[test]
@@ -3397,15 +3850,35 @@ fn m7_definitions_dependency_free_edges_planner_side() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     reg.definition.dependencies = vec!["other".to_string()];
-    assert_eq!(h.planner.register(reg), Err(PlanError::DependenciesForbidden));
+    assert_eq!(
+        h.planner.register(reg),
+        Err(PlanError::DependenciesForbidden)
+    );
     // Planner-side edges are accepted and never copied into M7.
-    let mut reg2 = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)]);
+    let mut reg2 = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     reg2.depends_on = vec![handle_identity("pred")];
     h.planner.register(reg2).unwrap();
-    let work = h.coord.work(&deterministic_work_id(&identity, 1)).unwrap().unwrap();
-    assert!(work.dependencies.is_empty(), "planner graph edges stay planner-side");
+    let work = h
+        .coord
+        .work_full(&deterministic_work_id(&identity, 1))
+        .unwrap()
+        .unwrap();
+    assert!(
+        work.dependencies.is_empty(),
+        "planner graph edges stay planner-side"
+    );
 }
 
 #[test]
@@ -3415,16 +3888,37 @@ fn tombstone_before_cancel_request_ordering() {
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
     executor.wire(h.plan.clone(), h.coord.clone());
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap(); // arm fails, work Waiting
     h.coord.promote_retry_due(1_000_000).unwrap();
-    h.coord.claim_attempt(&deterministic_work_id(&identity, 1), "load-1", "att-live", 2_000_000).unwrap();
-    let outcome = h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
+    h.coord
+        .claim_attempt(
+            &deterministic_work_id(&identity, 1),
+            "load-1",
+            "att-live",
+            2_000_000,
+        )
+        .unwrap();
+    let outcome = h
+        .planner
+        .cancel(&reg_id, CancelReason::WaiterClose)
+        .unwrap();
     assert_eq!(outcome, CancelOutcome::Tombstoned);
-    assert_eq!(*lock(&executor.cancel_seen_tombstone), Some(true),
-        "tombstone durable BEFORE the cancel request reaches the executor");
+    assert_eq!(
+        *lock(&executor.cancel_seen_tombstone),
+        Some(true),
+        "tombstone durable BEFORE the cancel request reaches the executor"
+    );
 }
 
 #[test]
@@ -3433,27 +3927,48 @@ fn tombstone_step0_after_recover_resurrection() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap(); // Waiting after failure
     // Pre-restart cancellation tombstone (durable), then boot:
     // recover() resurrects SafeRetry, step (0b) must discharge
     // the tombstone before any claim.
-    h.plan.transact(|tx| {
-        tx.put_tombstone(&Tombstone {
-            key: TombstoneKey::RegistrationId(reg_id.clone()),
-            reason: CancelReason::WaiterClose,
-            recorded_at_virtual_ms: 0,
-        }).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_tombstone(&Tombstone {
+                key: TombstoneKey::RegistrationId(reg_id.clone()),
+                reason: CancelReason::WaiterClose,
+                recorded_at_virtual_ms: 0,
+            })
+            .map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.planner.engage(None).unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCancelled,
-        "step (0b) cancels the resurrected work");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCancelled,
+        "step (0b) cancels the resurrected work"
+    );
     let tombstones = h.plan.transact(|tx| Ok(tx.tombstones())).unwrap();
-    assert!(tombstones.is_empty(), "discharged tombstone removed: {tombstones:?}");
+    assert!(
+        tombstones.is_empty(),
+        "discharged tombstone removed: {tombstones:?}"
+    );
     assert!(regs_of(&h.plan).iter().all(|r| r.episode_terminal));
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "no double consumption at boot");
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "no double consumption at boot"
+    );
 }
 
 #[test]
@@ -3465,37 +3980,65 @@ fn turn_order_recover_0b_0a_expire_promote() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     let log_len = lock(&executor.log).len();
     // Seed an expired-claim zombie + tombstone, then re-engage.
     h.coord.promote_retry_due(1_000_000).unwrap();
-    h.coord.claim_attempt(&deterministic_work_id(&identity, 1), "load-1", "att-zombie", 0).unwrap();
-    h.plan.transact(|tx| {
-        tx.put_tombstone(&Tombstone {
-            key: TombstoneKey::RegistrationId(reg_id.clone()),
-            reason: CancelReason::WaiterClose,
-            recorded_at_virtual_ms: 0,
-        }).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(
+            &deterministic_work_id(&identity, 1),
+            "load-1",
+            "att-zombie",
+            0,
+        )
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_tombstone(&Tombstone {
+                key: TombstoneKey::RegistrationId(reg_id.clone()),
+                reason: CancelReason::WaiterClose,
+                recorded_at_virtual_ms: 0,
+            })
+            .map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.clock.set_mono(20);
     h.planner.engage(None).unwrap();
     let run_entries = lock(&executor.log)
         .iter()
         .filter(|e| !e.starts_with("cancel:"))
         .count();
-    assert_eq!(run_entries, log_len, "engage makes no claims (executor never handed off; cancel requests may log)");
+    assert_eq!(
+        run_entries, log_len,
+        "engage makes no claims (executor never handed off; cancel requests may log)"
+    );
     // Step (0b) found the zombie live (fallback requested
     // cancel); step (1) expiry then interrupted it at engage.
-    let zombie = h.coord.attempt("att-zombie").unwrap().unwrap();
-    assert_eq!(zombie.outcome, Some(AttemptOutcome::Interrupted), "expiry step ran at engage");
+    let zombie = h.coord.attempt_full("att-zombie").unwrap().unwrap();
+    assert_eq!(
+        zombie.outcome,
+        Some(AttemptOutcome::Interrupted),
+        "expiry step ran at engage"
+    );
     // Duty 5 of the first turn discharges the tombstone now
     // that no live attempt remains.
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCancelled,
-        "(0b) tombstone discharged once the zombie expired");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCancelled,
+        "(0b) tombstone discharged once the zombie expired"
+    );
 }
 
 #[test]
@@ -3509,23 +4052,59 @@ fn supersede_cancel_await_finish_register() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(old_id.clone(), probe, executor.clone());
     executor.wire(h.plan.clone(), h.coord.clone());
-    let old_reg_id = h.planner.register(reg_with(old_id.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let old_reg_id = h
+        .planner
+        .register(reg_with(
+            old_id.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &old_id);
     // Live in-flight arm under the old identity.
-    h.coord.claim_attempt(&deterministic_work_id(&old_id, 1), "load-1", "att-old", 10).unwrap();
-    let mut fresh = reg_with(fresh_id.clone(), 2, FetchClass::Foreground, vec![manual_spec(None)]);
+    h.coord
+        .claim_attempt(&deterministic_work_id(&old_id, 1), "load-1", "att-old", 10)
+        .unwrap();
+    let mut fresh = reg_with(
+        fresh_id.clone(),
+        2,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     fresh.episode_nonce = 0;
-    let new_reg_id = h.planner.supersede_registration(&old_reg_id, fresh).unwrap();
+    let new_reg_id = h
+        .planner
+        .supersede_registration(&old_reg_id, fresh)
+        .unwrap();
     assert_ne!(new_reg_id, old_reg_id);
-    assert_eq!(*lock(&executor.cancel_seen_tombstone), Some(true), "arm cancel requested under tombstone");
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&old_id, 1)), WorkState::ResolvedCancelled,
-        "predecessor finished/cancelled before fresh registration");
-    let old_reg = regs_of(&h.plan).into_iter().find(|r| r.identity == old_id).unwrap();
+    assert_eq!(
+        *lock(&executor.cancel_seen_tombstone),
+        Some(true),
+        "arm cancel requested under tombstone"
+    );
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&old_id, 1)),
+        WorkState::ResolvedCancelled,
+        "predecessor finished/cancelled before fresh registration"
+    );
+    let old_reg = regs_of(&h.plan)
+        .into_iter()
+        .find(|r| r.identity == old_id)
+        .unwrap();
     assert!(old_reg.episode_terminal);
-    let new_reg = regs_of(&h.plan).into_iter().find(|r| r.episode_nonce != 1 && r.identity == fresh_id).unwrap();
-    assert!(h.coord.work(&deterministic_work_id(&fresh_id, new_reg.episode_nonce)).unwrap().is_some(),
-        "fresh fetch registered after predecessor finished");
+    let new_reg = regs_of(&h.plan)
+        .into_iter()
+        .find(|r| r.episode_nonce != 1 && r.identity == fresh_id)
+        .unwrap();
+    assert!(
+        h.coord
+            .work_full(&deterministic_work_id(&fresh_id, new_reg.episode_nonce))
+            .unwrap()
+            .is_some(),
+        "fresh fetch registered after predecessor finished"
+    );
 }
 
 #[test]
@@ -3535,27 +4114,61 @@ fn foreign_claim_in_window_fallback_steps_1_to_3() {
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
     executor.wire(h.plan.clone(), h.coord.clone());
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     h.coord.promote_retry_due(1_000_000).unwrap();
-    h.coord.claim_attempt(&deterministic_work_id(&identity, 1), "foreign-exec", "att-foreign-win", 2_000_000).unwrap();
-    h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
+    h.coord
+        .claim_attempt(
+            &deterministic_work_id(&identity, 1),
+            "foreign-exec",
+            "att-foreign-win",
+            2_000_000,
+        )
+        .unwrap();
+    h.planner
+        .cancel(&reg_id, CancelReason::WaiterClose)
+        .unwrap();
     h.clock.set_mono(50);
     h.planner.turn().unwrap();
     // Fallback re-applied steps (1)-(3): cancel requested under
     // the tombstone, foreign claim recorded ONCE (deduped),
     // work remains live-claimed (cancel_work refuses).
     assert_eq!(*lock(&executor.cancel_seen_tombstone), Some(true));
-    let work = h.coord.work(&deterministic_work_id(&identity, 1)).unwrap().unwrap();
-    assert!(!matches!(work.state, WorkState::ResolvedCompleted | WorkState::ResolvedCancelled));
+    let work = h
+        .coord
+        .work_full(&deterministic_work_id(&identity, 1))
+        .unwrap()
+        .unwrap();
+    assert!(!matches!(
+        work.state,
+        WorkState::ResolvedCompleted | WorkState::ResolvedCancelled
+    ));
     h.planner.turn().unwrap();
     let violations = h.plan.transact(|tx| Ok(tx.violations())).unwrap();
-    let window_hits = violations.iter().filter(|v| v.detail.starts_with("foreign-claim-in-window")).count();
-    assert_eq!(window_hits, 1, "window violation deduped across turns: {violations:?}");
+    let window_hits = violations
+        .iter()
+        .filter(|v| v.detail.starts_with("foreign-claim-in-window"))
+        .count();
+    assert_eq!(
+        window_hits, 1,
+        "window violation deduped across turns: {violations:?}"
+    );
     let tombstones = h.plan.transact(|tx| Ok(tx.tombstones())).unwrap();
-    assert_eq!(tombstones.len(), 1, "live-claimed tombstone not discharged yet");
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "live-claimed tombstone not discharged yet"
+    );
 }
 
 #[test]
@@ -3565,24 +4178,46 @@ fn rotate_scope_restamps_declared_only_and_close_scope_cancel() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = harness_with(
-        budget_decl(), default_clock_decl(),
-        Some(executor.clone() as Arc<dyn LoadExecutor>), None,
-        vec![(declared.clone(), probe.clone() as Arc<dyn QueryProbe>), (plain.clone(), probe as Arc<dyn QueryProbe>)],
+        budget_decl(),
+        default_clock_decl(),
+        Some(executor.clone() as Arc<dyn LoadExecutor>),
+        None,
+        vec![
+            (declared.clone(), probe.clone() as Arc<dyn QueryProbe>),
+            (plain.clone(), probe as Arc<dyn QueryProbe>),
+        ],
         None,
     );
     let mut d = reg_with(declared.clone(), 1, FetchClass::Foreground, vec![]);
     d.restamp_on_rotate = true;
     h.planner.register(d).unwrap();
-    h.planner.register(reg_with(plain.clone(), 2, FetchClass::Foreground, vec![])).unwrap();
+    h.planner
+        .register(reg_with(plain.clone(), 2, FetchClass::Foreground, vec![]))
+        .unwrap();
     engage_ok(&h);
     let restamped = h.planner.rotate_scope("scope-a").unwrap();
     assert_eq!(restamped, 1, "only restamp_on_rotate works restamp");
-    assert_eq!(validity_gen(&h, "scope-a"), 1, "rotate advances validity first");
+    assert_eq!(
+        validity_gen(&h, "scope-a"),
+        1,
+        "rotate advances validity first"
+    );
     // close_scope Cancel tombstones + discharges; Transfer refused typed.
-    assert_eq!(h.planner.close_scope("scope-a", ClosurePolicy::Transfer), Err(PlanError::ScopeTransferUnsupported));
-    h.planner.close_scope("scope-a", ClosurePolicy::Cancel).unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&declared, 1)), WorkState::ResolvedCancelled);
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&plain, 1)), WorkState::ResolvedCancelled);
+    assert_eq!(
+        h.planner.close_scope("scope-a", ClosurePolicy::Transfer),
+        Err(PlanError::ScopeTransferUnsupported)
+    );
+    h.planner
+        .close_scope("scope-a", ClosurePolicy::Cancel)
+        .unwrap();
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&declared, 1)),
+        WorkState::ResolvedCancelled
+    );
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&plain, 1)),
+        WorkState::ResolvedCancelled
+    );
     assert!(regs_of(&h.plan).iter().all(|r| r.episode_terminal));
 }
 
@@ -3592,12 +4227,30 @@ fn adoption_never_advances() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
-    h.coord.claim_attempt(&deterministic_work_id(&identity, 1), "load-1", "att-adopt", 100_000).unwrap();
+    h.coord
+        .claim_attempt(
+            &deterministic_work_id(&identity, 1),
+            "load-1",
+            "att-adopt",
+            100_000,
+        )
+        .unwrap();
     let before = validity_gen(&h, "scope-a");
     h.planner.engage(None).unwrap(); // adoption path at boot
-    assert_eq!(validity_gen(&h, "scope-a"), before, "adoption never advances validity");
+    assert_eq!(
+        validity_gen(&h, "scope-a"),
+        before,
+        "adoption never advances validity"
+    );
 }
 
 #[test]
@@ -3609,17 +4262,38 @@ fn waiter_recovery_disposition_non_live_execution() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::Waiting);
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::Waiting
+    );
     h.planner.engage(None).unwrap();
     let tombstones = h.plan.transact(|tx| Ok(tx.tombstones())).unwrap();
-    assert_eq!(tombstones.len(), 1, "waiterless execution tombstoned at 6c: {tombstones:?}");
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "waiterless execution tombstoned at 6c: {tombstones:?}"
+    );
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCancelled);
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "6c consumes nothing");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCancelled
+    );
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "6c consumes nothing"
+    );
 }
 
 #[test]
@@ -3628,16 +4302,31 @@ fn identity_includes_freshness_no_attach_when_unsatisfied() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![],
+        ))
+        .unwrap();
     let mut mismatched = identity.clone();
     mismatched.freshness = FreshnessClass("must-be-current".to_string());
-    let err = h.planner.attach_waiter(&reg_id, WaiterRecord {
-        waiter_id: WaiterId("w-fresh".to_string()),
-        identity: mismatched,
-        class: FetchClass::Critical,
-        durability_durable: true,
-    });
-    assert_eq!(err, Err(PlanError::NotFound), "freshness-unsatisfied waiter never attaches");
+    let err = h.planner.attach_waiter(
+        &reg_id,
+        WaiterRecord {
+            waiter_id: WaiterId("w-fresh".to_string()),
+            identity: mismatched,
+            class: FetchClass::Critical,
+            durability_durable: true,
+        },
+    );
+    assert_eq!(
+        err,
+        Err(PlanError::NotFound),
+        "freshness-unsatisfied waiter never attaches"
+    );
 }
 
 #[test]
@@ -3646,28 +4335,60 @@ fn terminal_work_never_attach_fresh_work_minted() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
     // Attach to the terminal episode refuses.
-    let err = h.planner.attach_waiter(&reg_id, WaiterRecord {
-        waiter_id: WaiterId("w-late".to_string()),
-        identity: identity.clone(),
-        class: FetchClass::Critical,
-        durability_durable: true,
-    });
+    let err = h.planner.attach_waiter(
+        &reg_id,
+        WaiterRecord {
+            waiter_id: WaiterId("w-late".to_string()),
+            identity: identity.clone(),
+            class: FetchClass::Critical,
+            durability_durable: true,
+        },
+    );
     assert_eq!(err, Err(PlanError::NotFound), "terminal work never attach");
     // Fresh registration mints a new work; terminal work untouched.
-    let mut fresh = reg_with(identity.clone(), 2, FetchClass::Foreground, vec![manual_spec(None)]);
+    let mut fresh = reg_with(
+        identity.clone(),
+        2,
+        FetchClass::Foreground,
+        vec![manual_spec(None)],
+    );
     fresh.episode_nonce = 0;
     let fresh_id = h.planner.register(fresh).unwrap();
     assert_ne!(fresh_id, reg_id.clone());
-    let nonce = regs_of(&h.plan).iter().filter(|r| !r.episode_terminal).next().unwrap().episode_nonce;
+    let nonce = regs_of(&h.plan)
+        .iter()
+        .filter(|r| !r.episode_terminal)
+        .next()
+        .unwrap()
+        .episode_nonce;
     assert_ne!(nonce, 1);
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
-    assert!(h.coord.work(&deterministic_work_id(&identity, nonce)).unwrap().is_some());
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
+    assert!(
+        h.coord
+            .work_full(&deterministic_work_id(&identity, nonce))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -3684,22 +4405,49 @@ fn bootstrap_b_failure_consumes_and_redrives_same_episode() {
     h.planner.begin_bootstrap_window().unwrap();
     let reg_id = identity.registration_id(1);
     assert_eq!(
-        h.planner.record_bootstrap_outcome(&reg_id, BootstrapOutcome::Degraded, Some(evidence_sample(7))).unwrap(),
+        h.planner
+            .record_bootstrap_outcome(
+                &reg_id,
+                BootstrapOutcome::Degraded,
+                Some(evidence_sample(7))
+            )
+            .unwrap(),
         BootstrapRecordOutcome::RecordedFailed
     );
     let counters = counters_of(&h.plan);
-    let episode = EpisodeKey { identity: identity.clone(), nonce: 1 };
-    assert_eq!(counters.episode_b_count.iter().find(|(k, _)| *k == episode).map(|(_, n)| *n), Some(1));
+    let episode = EpisodeKey {
+        identity: identity.clone(),
+        nonce: 1,
+    };
+    assert_eq!(
+        counters
+            .episode_b_count
+            .iter()
+            .find(|(k, _)| *k == episode)
+            .map(|(_, n)| *n),
+        Some(1)
+    );
     assert_eq!(counters.slots_in_use[0], 0, "charge released at recording");
     // Ordinary re-drive under the SAME episode exists (ledger-first).
     let regs = regs_of(&h.plan);
-    let ordinary = regs.iter().find(|r| r.identity == identity && r.episode_nonce == 1).expect("re-driven ordinary registration");
+    let ordinary = regs
+        .iter()
+        .find(|r| r.identity == identity && r.episode_nonce == 1)
+        .expect("re-driven ordinary registration");
     assert!(!ordinary.episode_terminal);
-    assert!(h.coord.work(&deterministic_work_id(&identity, 1)).unwrap().is_some());
+    assert!(
+        h.coord
+            .work_full(&deterministic_work_id(&identity, 1))
+            .unwrap()
+            .is_some()
+    );
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "re-driven ordinary work completes under the same episode");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "re-driven ordinary work completes under the same episode"
+    );
     // Exhaustion leg: max_attempts=1 + redrive => no ordinary re-drive.
     let identity2 = handle_identity("k2");
     let mut breg2 = bootstrap_reg(identity2.clone(), 1);
@@ -3709,9 +4457,13 @@ fn bootstrap_b_failure_consumes_and_redrives_same_episode() {
     h.planner.register_bootstrap(breg2).unwrap();
     h.planner.begin_bootstrap_window().unwrap();
     let reg_id2 = identity2.registration_id(1);
-    h.planner.record_bootstrap_outcome(&reg_id2, BootstrapOutcome::Failed, Some(evidence_sample(3))).unwrap();
-    assert!(regs_of(&h.plan).iter().all(|r| r.identity != identity2),
-        "exhausted (b) failure terminalizes instead of re-driving");
+    h.planner
+        .record_bootstrap_outcome(&reg_id2, BootstrapOutcome::Failed, Some(evidence_sample(3)))
+        .unwrap();
+    assert!(
+        regs_of(&h.plan).iter().all(|r| r.identity != identity2),
+        "exhausted (b) failure terminalizes instead of re-driving"
+    );
 }
 
 #[test]
@@ -3721,45 +4473,66 @@ fn bootstrap_b_ready_only_completes() {
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
     engage_ok(&h);
-    h.planner.register_bootstrap(bootstrap_reg(identity.clone(), 1)).unwrap();
+    h.planner
+        .register_bootstrap(bootstrap_reg(identity.clone(), 1))
+        .unwrap();
     h.planner.begin_bootstrap_window().unwrap();
     let reg_id = identity.registration_id(1);
     // Refreshing sample: not evidence, typed refusal, no recording.
     let mut refreshing = evidence_sample(1);
     refreshing.refreshing = true;
     assert_eq!(
-        h.planner.record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(refreshing)),
+        h.planner
+            .record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(refreshing)),
         Err(PlanError::BootstrapEvidenceRequired)
     );
     // Stamp mismatch: not evidence.
     let mut bad_stamp = evidence_sample(2);
     bad_stamp.scope_generation = 99;
     assert_eq!(
-        h.planner.record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(bad_stamp)),
+        h.planner
+            .record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(bad_stamp)),
         Err(PlanError::BootstrapEvidenceRequired)
     );
     let recordings = h.plan.transact(|tx| Ok(tx.bootstrap_recordings())).unwrap();
     assert!(recordings.is_empty(), "refusals write no recording");
-    assert_eq!(counters_of(&h.plan).slots_in_use[0], 1, "charge held across refusals");
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use[0],
+        1,
+        "charge held across refusals"
+    );
     // Valid ready sample completes.
     assert_eq!(
-        h.planner.record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(evidence_sample(3))).unwrap(),
+        h.planner
+            .record_bootstrap_outcome(&reg_id, BootstrapOutcome::Ready, Some(evidence_sample(3)))
+            .unwrap(),
         BootstrapRecordOutcome::RecordedCompleted
     );
     assert_eq!(counters_of(&h.plan).slots_in_use[0], 0);
     // Cancelled (b) recordings consume no episode budget.
     let identity2 = handle_identity("k2");
-    h.planner.register_bootstrap(bootstrap_reg(identity2.clone(), 1)).unwrap();
+    h.planner
+        .register_bootstrap(bootstrap_reg(identity2.clone(), 1))
+        .unwrap();
     let reg2 = identity2.registration_id(1);
-    h.planner.cancel_bootstrap_registration(&reg2.0, CancelReason::WaiterClose).unwrap();
+    h.planner
+        .cancel_bootstrap_registration(&reg2.0, CancelReason::WaiterClose)
+        .unwrap();
     h.planner.begin_bootstrap_window().unwrap();
     assert_eq!(
-        h.planner.record_bootstrap_outcome(&reg2, BootstrapOutcome::Ready, Some(evidence_sample(4))).unwrap(),
+        h.planner
+            .record_bootstrap_outcome(&reg2, BootstrapOutcome::Ready, Some(evidence_sample(4)))
+            .unwrap(),
         BootstrapRecordOutcome::RecordedFailed
     );
     let c = counters_of(&h.plan);
-    assert!(c.episode_b_count.iter().all(|(k, _)| k.identity != identity2),
-        "cancelled (b) recording increments no b_count: {:?}", c.episode_b_count);
+    assert!(
+        c.episode_b_count
+            .iter()
+            .all(|(k, _)| k.identity != identity2),
+        "cancelled (b) recording increments no b_count: {:?}",
+        c.episode_b_count
+    );
 }
 
 #[test]
@@ -3771,10 +4544,14 @@ fn bootstrap_b_register_validates_charges() {
     engage_ok(&h);
     // 999 charges against G=10 refused typed, never silently held.
     assert_eq!(
-        h.planner.register_bootstrap(bootstrap_reg(identity.clone(), 999)),
+        h.planner
+            .register_bootstrap(bootstrap_reg(identity.clone(), 999)),
         Err(PlanError::BudgetInvalid)
     );
-    let boots = h.plan.transact(|tx| Ok(tx.bootstrap_registrations())).unwrap();
+    let boots = h
+        .plan
+        .transact(|tx| Ok(tx.bootstrap_registrations()))
+        .unwrap();
     assert!(boots.is_empty());
     assert_eq!(counters_of(&h.plan).slots_in_use[0], 0);
 }
@@ -3785,22 +4562,37 @@ fn deadline_starts_at_bootstrap_entry_presentation_only() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Critical, vec![manual_spec(None)]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Critical,
+        vec![manual_spec(None)],
+    );
     reg.critical_deadline_ms = Some(100); // declared duration
     h.planner.register(reg).unwrap();
     engage_ok(&h);
     h.clock.set_mono(50);
     h.planner.begin_bootstrap_window().unwrap();
     let stored = regs_of(&h.plan)[0].critical_deadline_ms;
-    assert_eq!(stored, Some(150), "deadline stamped at bootstrap entry (now+100)");
+    assert_eq!(
+        stored,
+        Some(150),
+        "deadline stamped at bootstrap entry (now+100)"
+    );
     // Double begin does not re-shift.
     h.planner.begin_bootstrap_window().unwrap();
     assert_eq!(regs_of(&h.plan)[0].critical_deadline_ms, Some(150));
     // Presentation only: not ready before deadline, interactive after.
     assert!(!h.planner.shell_interactive());
     h.clock.set_mono(200);
-    assert!(h.planner.shell_interactive(), "deadline elapsed => presentation over");
-    assert!(lock(&executor.log).is_empty(), "deadline pass never drives an arm");
+    assert!(
+        h.planner.shell_interactive(),
+        "deadline elapsed => presentation over"
+    );
+    assert!(
+        lock(&executor.log).is_empty(),
+        "deadline pass never drives an arm"
+    );
 }
 
 #[test]
@@ -3809,27 +4601,50 @@ fn window_claim_rule_wait_for_return_defers() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
-    h.planner.put_endpoint_declaration(EndpointDeclaration {
-        transfer_endpoints: vec![],
-        bootstrap_election: BootstrapElection::PlanRegistrations,
-        bootstrap_window_claims: ClaimWindowRule::WaitForReturn,
-        residue: ResidueDisposition::LocalBaselineOnly,
-        bootstrap_sections: vec!["k1".to_string()],
-        bridge_error_kind: "bridge".to_string(),
-    }).unwrap();
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .put_endpoint_declaration(EndpointDeclaration {
+            transfer_endpoints: vec![],
+            bootstrap_election: BootstrapElection::PlanRegistrations,
+            bootstrap_window_claims: ClaimWindowRule::WaitForReturn,
+            residue: ResidueDisposition::LocalBaselineOnly,
+            bootstrap_sections: vec!["k1".to_string()],
+            bridge_error_kind: "bridge".to_string(),
+        })
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     // A (b) registration whose recording closes the window.
     let b_id = handle_identity("kb");
-    h.planner.register_bootstrap(bootstrap_reg(b_id.clone(), 1)).unwrap();
+    h.planner
+        .register_bootstrap(bootstrap_reg(b_id.clone(), 1))
+        .unwrap();
     h.planner.begin_bootstrap_window().unwrap();
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert!(lock(&executor.log).is_empty(), "WaitForReturn defers covered keys in-window");
-    h.planner.record_bootstrap_outcome(&b_id.registration_id(1), BootstrapOutcome::Ready, Some(evidence_sample(1))).unwrap();
+    assert!(
+        lock(&executor.log).is_empty(),
+        "WaitForReturn defers covered keys in-window"
+    );
+    h.planner
+        .record_bootstrap_outcome(
+            &b_id.registration_id(1),
+            BootstrapOutcome::Ready,
+            Some(evidence_sample(1)),
+        )
+        .unwrap();
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "window closed by recording: covered key drives");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "window closed by recording: covered key drives"
+    );
 }
 
 #[test]
@@ -3838,21 +4653,33 @@ fn window_claim_rule_resample_after_return_fails_closed() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.put_endpoint_declaration(EndpointDeclaration {
-        transfer_endpoints: vec![],
-        bootstrap_election: BootstrapElection::PlanRegistrations,
-        bootstrap_window_claims: ClaimWindowRule::ResampleAfterReturn,
-        residue: ResidueDisposition::LocalBaselineOnly,
-        bootstrap_sections: vec!["k1".to_string()],
-        bridge_error_kind: "bridge".to_string(),
-    }).unwrap();
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .put_endpoint_declaration(EndpointDeclaration {
+            transfer_endpoints: vec![],
+            bootstrap_election: BootstrapElection::PlanRegistrations,
+            bootstrap_window_claims: ClaimWindowRule::ResampleAfterReturn,
+            residue: ResidueDisposition::LocalBaselineOnly,
+            bootstrap_sections: vec!["k1".to_string()],
+            bridge_error_kind: "bridge".to_string(),
+        })
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     h.planner.begin_bootstrap_window().unwrap();
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_ne!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "in-window arm cannot be satisfied by the bootstrap epoch itself");
+    assert_ne!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "in-window arm cannot be satisfied by the bootstrap epoch itself"
+    );
 }
 
 #[test]
@@ -3871,44 +4698,100 @@ fn entitlement_gain_loss_fires_and_rotation_is_not_loss() {
         config.clock = clock.clone();
         config.load_executor = Some(executor.clone() as Arc<dyn LoadExecutor>);
         config.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
-        config.entitlement_probe = Some(Arc::new(StubEntitlementProbe { outcome: outcome.clone() }));
+        config.entitlement_probe = Some(Arc::new(StubEntitlementProbe {
+            outcome: outcome.clone(),
+        }));
         let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-        Harness { planner, plan, coord, clock, life }
+        Harness {
+            planner,
+            plan,
+            coord,
+            clock,
+            life,
+        }
     };
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![
-        TriggerSpec { kind: TriggerKind::OnEntitlementGain, gates: vec![], ttl_ms: None, latch_once: false },
-        TriggerSpec { kind: TriggerKind::OnEntitlementLoss, gates: vec![], ttl_ms: None, latch_once: false },
-    ]);
-    reg.entitlement = EntitlementBinding::Mapped { subset: "s1".to_string(), record_namespace: "ns1".to_string() };
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Foreground,
+        vec![
+            TriggerSpec {
+                kind: TriggerKind::OnEntitlementGain,
+                gates: vec![],
+                ttl_ms: None,
+                latch_once: false,
+            },
+            TriggerSpec {
+                kind: TriggerKind::OnEntitlementLoss,
+                gates: vec![],
+                ttl_ms: None,
+                latch_once: false,
+            },
+        ],
+    );
+    reg.entitlement = EntitlementBinding::Mapped {
+        subset: "s1".to_string(),
+        record_namespace: "ns1".to_string(),
+    };
     h.planner.register(reg).unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap(); // baseline Granted recorded, no fire
     let states = trigger_states_of(&h.plan);
-    assert!(states.iter().all(|s| s.fired_at_virtual_ms.is_none()), "baseline fires nothing: {states:?}");
+    assert!(
+        states.iter().all(|s| s.fired_at_virtual_ms.is_none()),
+        "baseline fires nothing: {states:?}"
+    );
     *lock(&outcome) = ProbeOutcome::Revoked;
     h.clock.set_mono(10);
     h.planner.turn().unwrap();
     let states = trigger_states_of(&h.plan);
     let loss = states.iter().find(|s| s.spec_index == 1).unwrap();
-    assert_eq!(loss.fired_at_virtual_ms, Some(10), "loss fires on Granted->Revoked");
-    assert!(counters_of(&h.plan).probe_cost_units_spent > 0, "probe cost charged");
+    assert_eq!(
+        loss.fired_at_virtual_ms,
+        Some(10),
+        "loss fires on Granted->Revoked"
+    );
+    assert!(
+        counters_of(&h.plan).probe_cost_units_spent > 0,
+        "probe cost charged"
+    );
     *lock(&outcome) = ProbeOutcome::Granted;
     h.clock.set_mono(20);
     h.planner.turn().unwrap();
     let states = trigger_states_of(&h.plan);
-    assert_eq!(states.iter().find(|s| s.spec_index == 0).unwrap().fired_at_virtual_ms, Some(20), "gain fires");
+    assert_eq!(
+        states
+            .iter()
+            .find(|s| s.spec_index == 0)
+            .unwrap()
+            .fired_at_virtual_ms,
+        Some(20),
+        "gain fires"
+    );
     // Rotation: same subset, new record namespace, still Granted — not a loss.
-    h.plan.transact(|tx| {
-        let mut regs = tx.registrations();
-        let r = regs.iter_mut().find(|r| r.identity == identity).unwrap();
-        r.entitlement = EntitlementBinding::Mapped { subset: "s1".to_string(), record_namespace: "ns2".to_string() };
-        tx.put_registration(r).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.plan
+        .transact(|tx| {
+            let mut regs = tx.registrations();
+            let r = regs.iter_mut().find(|r| r.identity == identity).unwrap();
+            r.entitlement = EntitlementBinding::Mapped {
+                subset: "s1".to_string(),
+                record_namespace: "ns2".to_string(),
+            };
+            tx.put_registration(r).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.clock.set_mono(30);
     h.planner.turn().unwrap();
     let states = trigger_states_of(&h.plan);
-    assert_eq!(states.iter().find(|s| s.spec_index == 1).unwrap().fired_at_virtual_ms, Some(10),
-        "rotation is not loss (loss fired_at unchanged)");
+    assert_eq!(
+        states
+            .iter()
+            .find(|s| s.spec_index == 1)
+            .unwrap()
+            .fired_at_virtual_ms,
+        Some(10),
+        "rotation is not loss (loss fired_at unchanged)"
+    );
 }
 
 #[test]
@@ -3929,22 +4812,53 @@ fn entitlement_unknown_is_not_granted_at_arm_boundary() {
     config.transfer_executor = Some(executor.clone() as Arc<dyn TransferExecutor>);
     config.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
     config.blob_store = Some(blob as Arc<dyn BlobStoreDyn>);
-    config.entitlement_probe = Some(Arc::new(StubEntitlementProbe { outcome: outcome.clone() }));
+    config.entitlement_probe = Some(Arc::new(StubEntitlementProbe {
+        outcome: outcome.clone(),
+    }));
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)]);
-    reg.entitlement = EntitlementBinding::Mapped { subset: "s1".to_string(), record_namespace: "ns1".to_string() };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Bulk,
+        vec![manual_spec(None)],
+    );
+    reg.entitlement = EntitlementBinding::Mapped {
+        subset: "s1".to_string(),
+        record_namespace: "ns1".to_string(),
+    };
     h.planner.register(reg).unwrap();
     engage_ok(&h);
-    let session_id = h.planner.create_session(&identity.registration_id(1), &TargetId("t1".to_string())).unwrap();
+    let session_id = h
+        .planner
+        .create_session(&identity.registration_id(1), &TargetId("t1".to_string()))
+        .unwrap();
     // Unknown (even fresh) is not granted: first-use refuses and
     // the turn's duty 7 revokes.
-    *lock(&outcome) = ProbeOutcome::Unknown { observed_at_virtual: 0 };
-    assert_eq!(h.planner.validate_first_use(&session_id), Err(PlanError::EntitlementRevoked));
+    *lock(&outcome) = ProbeOutcome::Unknown {
+        observed_at_virtual: 0,
+    };
+    assert_eq!(
+        h.planner.validate_first_use(&session_id),
+        Err(PlanError::EntitlementRevoked)
+    );
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    let session = sessions_of(&h.plan).into_iter().find(|s| s.session_id == session_id).unwrap();
-    assert_eq!(session.state, SessionState::Revoked, "Unknown degrades conservative at the arm boundary");
+    let session = sessions_of(&h.plan)
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        session.state,
+        SessionState::Revoked,
+        "Unknown degrades conservative at the arm boundary"
+    );
 }
 
 #[test]
@@ -3953,12 +4867,25 @@ fn periodic_new_episode_per_refire_redrives_after_completion() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![
-        TriggerSpec { kind: TriggerKind::PeriodicRefire { interval_ms: 100 }, gates: vec![], ttl_ms: None, latch_once: false },
-    ])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![TriggerSpec {
+                kind: TriggerKind::PeriodicRefire { interval_ms: 100 },
+                gates: vec![],
+                ttl_ms: None,
+                latch_once: false,
+            }],
+        ))
+        .unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
     // Not due yet.
     h.clock.set_mono(50);
     h.planner.turn().unwrap();
@@ -3967,10 +4894,20 @@ fn periodic_new_episode_per_refire_redrives_after_completion() {
     h.clock.set_mono(150);
     h.planner.turn().unwrap();
     let regs = regs_of(&h.plan);
-    assert_eq!(regs.len(), 2, "NewEpisodePerRefire mints a fresh episode: {regs:?}");
+    assert_eq!(
+        regs.len(),
+        2,
+        "NewEpisodePerRefire mints a fresh episode: {regs:?}"
+    );
     let new_reg = regs.iter().max_by_key(|r| r.episode_nonce).unwrap();
     assert_ne!(new_reg.episode_nonce, 1);
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, new_reg.episode_nonce)), WorkState::ResolvedCompleted);
+    assert_eq!(
+        work_state(
+            &h.coord,
+            &deterministic_work_id(&identity, new_reg.episode_nonce)
+        ),
+        WorkState::ResolvedCompleted
+    );
 }
 
 #[test]
@@ -3979,9 +4916,17 @@ fn periodic_same_episode_until_exhausted() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Fail, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![
-        TriggerSpec { kind: TriggerKind::PeriodicRefire { interval_ms: 100 }, gates: vec![], ttl_ms: None, latch_once: false },
-    ]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Foreground,
+        vec![TriggerSpec {
+            kind: TriggerKind::PeriodicRefire { interval_ms: 100 },
+            gates: vec![],
+            ttl_ms: None,
+            latch_once: false,
+        }],
+    );
     reg.episode_policy.max_attempts = 2;
     reg.episode_policy.periodic_refire_episode = PeriodicEpisodeRule::SameEpisodeUntilExhausted;
     h.planner.register(reg).unwrap();
@@ -3991,11 +4936,21 @@ fn periodic_same_episode_until_exhausted() {
     h.clock.set_mono(150);
     h.planner.turn().unwrap(); // refire same episode + fail (count 2 = exhausted)
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 2);
-    assert_eq!(regs_of(&h.plan).len(), 1, "same-episode rule mints no new episode");
+    assert_eq!(
+        regs_of(&h.plan).len(),
+        1,
+        "same-episode rule mints no new episode"
+    );
     h.clock.set_mono(300);
     h.planner.turn().unwrap();
-    let state = trigger_states_of(&h.plan).into_iter().find(|s| s.spec_index == 0).unwrap();
-    assert!(state.consumed, "exhausted periodic instance is consumed, never refires");
+    let state = trigger_states_of(&h.plan)
+        .into_iter()
+        .find(|s| s.spec_index == 0)
+        .unwrap();
+    assert!(
+        state.consumed,
+        "exhausted periodic instance is consumed, never refires"
+    );
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 2);
 }
 
@@ -4007,11 +4962,17 @@ fn floor_bounds_wait_no_promotion_by_waiting() {
     // its floor slot ahead of the occupant.
     let mut budget = budget_decl();
     budget.global_cap = 1;
-    budget.reserved_floors = ReservedFloors { critical: 0, foreground: 0 };
+    budget.reserved_floors = ReservedFloors {
+        critical: 0,
+        foreground: 0,
+    };
     budget.bulk_floor = Floor::Slot(1);
     budget.background_floor = Floor::Slot(0);
     budget.bootstrap_b_charges = vec![];
-    budget.probe_cost_bound = ProbeCost { max_probe_calls_per_turn: 0, cost_units_per_call: 0 };
+    budget.probe_cost_bound = ProbeCost {
+        max_probe_calls_per_turn: 0,
+        cost_units_per_call: 0,
+    };
     budget.max_wait_ms = [None, None, None, Some(100)];
     let occupant = handle_identity("bulk-occ");
     let bulk = handle_identity("bulk");
@@ -4019,31 +4980,57 @@ fn floor_bounds_wait_no_promotion_by_waiting() {
     let occ_probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(bulk_probe.clone()));
     let h = harness_with(
-        budget, default_clock_decl(),
-        Some(executor.clone() as Arc<dyn LoadExecutor>), None,
+        budget,
+        default_clock_decl(),
+        Some(executor.clone() as Arc<dyn LoadExecutor>),
+        None,
         vec![
             (bulk.clone(), bulk_probe as Arc<dyn QueryProbe>),
             (occupant.clone(), occ_probe as Arc<dyn QueryProbe>),
         ],
         None,
     );
-    h.planner.register(reg_with(occupant.clone(), 1, FetchClass::Bulk, vec![])).unwrap();
-    h.planner.register(reg_with(bulk.clone(), 2, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(occupant.clone(), 1, FetchClass::Bulk, vec![]))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            bulk.clone(),
+            2,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     // Occupant: live far-lease attempt holding the only slot.
-    h.coord.claim_attempt(&deterministic_work_id(&occupant, 1), "load-1", "att-occ", 1_000_000).unwrap();
-    h.plan.transact(|tx| {
-        let mut c = tx.counters();
-        c.slots_in_use[FetchClass::Bulk.index()] = 1;
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(
+            &deterministic_work_id(&occupant, 1),
+            "load-1",
+            "att-occ",
+            1_000_000,
+        )
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            let mut c = tx.counters();
+            c.slots_in_use[FetchClass::Bulk.index()] = 1;
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     fire_manual(&h, &bulk);
     h.planner.turn().unwrap();
-    assert!(lock(&executor.log).is_empty(), "bulk waits: floor slot held, no promotion by waiting");
+    assert!(
+        lock(&executor.log).is_empty(),
+        "bulk waits: floor slot held, no promotion by waiting"
+    );
     h.clock.set_mono(200);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&bulk, 1)), WorkState::ResolvedCompleted,
-        "max-wait expiry force-admits on the floor slot");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&bulk, 1)),
+        WorkState::ResolvedCompleted,
+        "max-wait expiry force-admits on the floor slot"
+    );
 }
 
 #[test]
@@ -4061,15 +5048,23 @@ fn endpoint_declaration_spine_filter_refused_typed() {
         bootstrap_sections: vec![],
         bridge_error_kind: "bridge".to_string(),
     };
-    assert_eq!(h.planner.put_endpoint_declaration(spine.clone()),
-        Err(PlanError::BootstrapSpineFilterUnavailable));
+    assert_eq!(
+        h.planner.put_endpoint_declaration(spine.clone()),
+        Err(PlanError::BootstrapSpineFilterUnavailable)
+    );
     let stored = h.plan.transact(|tx| Ok(tx.endpoint_declaration())).unwrap();
     assert!(stored.is_none(), "refused declaration writes nothing");
     // Even a directly-seeded SpineFilter declaration refuses
     // Critical registration typed (honoured at register too).
-    h.plan.transact(|tx| tx.put_endpoint_declaration(&spine).map_err(|_| PlanError::Store)).unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_endpoint_declaration(&spine)
+                .map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     assert_eq!(
-        h.planner.register(reg_with(identity.clone(), 1, FetchClass::Critical, vec![])),
+        h.planner
+            .register(reg_with(identity.clone(), 1, FetchClass::Critical, vec![])),
         Err(PlanError::BootstrapSpineFilterUnavailable)
     );
 }
@@ -4080,7 +5075,14 @@ fn second_planner_engagement_fenced_by_owner_epoch() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     // Second planner over the SAME stores engages (epoch 2).
     let coord2 = Arc::new(LifecycleCoordinator::new(h.life.clone()));
@@ -4094,20 +5096,35 @@ fn second_planner_engagement_fenced_by_owner_epoch() {
     // Zombie writes refused typed on every mutating entry.
     assert_eq!(h.planner.turn(), Err(PlanError::OwnerEpochFenced));
     assert_eq!(
-        h.planner.register(reg_with(handle_identity("zombie"), 9, FetchClass::Foreground, vec![])),
+        h.planner.register(reg_with(
+            handle_identity("zombie"),
+            9,
+            FetchClass::Foreground,
+            vec![]
+        )),
         Err(PlanError::OwnerEpochFenced)
     );
     assert_eq!(
         h.planner.commit_chunk(ChunkCommit {
-            session_id: "whatever".to_string(), attempt_gen: 0, session_gen: 0,
-            digest: "d".to_string(), bytes: vec![1], cumulative_bytes: 1, seq: 0,
+            session_id: "whatever".to_string(),
+            attempt_gen: 0,
+            session_gen: 0,
+            digest: "d".to_string(),
+            bytes: vec![1],
+            cumulative_bytes: 1,
+            seq: 0,
         }),
         Err(PlanError::OwnerEpochFenced)
     );
     // The live planner proceeds.
-    planner2.notify_trigger(&identity, &TriggerKind::Manual).unwrap();
+    planner2
+        .notify_trigger(&identity, &TriggerKind::Manual)
+        .unwrap();
     planner2.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
 }
 
 #[test]
@@ -4116,7 +5133,14 @@ fn durable_evidence_refusal_survives_reengage() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     h.planner.turn().unwrap();
     probe.bump_token_foreign();
@@ -4133,8 +5157,10 @@ fn durable_evidence_refusal_survives_reengage() {
     config2.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
     let planner2 = Planner::new(coord2, h.plan.clone(), h.life.clone(), config2).unwrap();
     planner2.engage(None).unwrap();
-    assert!(!counters_of(&h.plan).evidence_refused.is_empty(),
-        "evidence refusal is durable across restart");
+    assert!(
+        !counters_of(&h.plan).evidence_refused.is_empty(),
+        "evidence refusal is durable across restart"
+    );
 }
 
 #[test]
@@ -4146,23 +5172,50 @@ fn chunk_charged_exactly_once_durable_and_counted() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::SessionlessCommit, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
     let counters = counters_of(&h.plan);
-    assert_eq!(counters.byte_spent[FetchClass::Foreground.index()], 5,
-        "duplicate sessionless commit charged exactly once");
-    assert!(counters.sessionless_seen.iter().any(|(w, s)| w == &deterministic_work_id(&identity, 1) && *s == 0),
-        "durable sessionless dedupe recorded");
+    assert_eq!(
+        counters.byte_spent[FetchClass::Foreground.index()],
+        5,
+        "duplicate sessionless commit charged exactly once"
+    );
+    assert!(
+        counters
+            .sessionless_seen
+            .iter()
+            .any(|(w, s)| w == &deterministic_work_id(&identity, 1) && *s == 0),
+        "durable sessionless dedupe recorded"
+    );
     // Host-called duplicate outside the arm: still exactly once.
-    h.planner.commit_chunk(ChunkCommit {
-        session_id: deterministic_work_id(&identity, 1),
-        attempt_gen: 0, session_gen: 0, digest: "whole".to_string(),
-        bytes: b"hello".to_vec(), cumulative_bytes: 5, seq: 0,
-    }).unwrap();
-    assert_eq!(counters_of(&h.plan).byte_spent[FetchClass::Foreground.index()], 5);
+    h.planner
+        .commit_chunk(ChunkCommit {
+            session_id: deterministic_work_id(&identity, 1),
+            attempt_gen: 0,
+            session_gen: 0,
+            digest: "whole".to_string(),
+            bytes: b"hello".to_vec(),
+            cumulative_bytes: 5,
+            seq: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        counters_of(&h.plan).byte_spent[FetchClass::Foreground.index()],
+        5
+    );
 }
 
 #[test]
@@ -4183,21 +5236,36 @@ fn rollback_keeps_charge() {
     let _ = h.coord.claim_attempt(&work_id, "xfer-1", "att-exp2", 0);
     // (claim may refuse if state not eligible; expiry path is
     // exercised either way through the seeded session state)
-    h.plan.transact(|tx| {
-        tx.put_attempt_ledger(&AttemptLedgerEntry {
-            attempt_id: "att-exp2".to_string(), work_id: work_id.clone(), consumed: false,
-        }).map_err(|_| PlanError::Store)?;
-        tx.put_claim_sample(&ClaimSample {
-            attempt_id: "att-exp2".to_string(), work_id: work_id.clone(),
-            token_at_claim: 5, seq_at_claim: 10, claimed_at_virtual_ms: 0,
-            charged_class: FetchClass::Bulk,
-        }).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_attempt_ledger(&AttemptLedgerEntry {
+                attempt_id: "att-exp2".to_string(),
+                work_id: work_id.clone(),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)?;
+            tx.put_claim_sample(&ClaimSample {
+                attempt_id: "att-exp2".to_string(),
+                work_id: work_id.clone(),
+                token_at_claim: 5,
+                seq_at_claim: 10,
+                claimed_at_virtual_ms: 0,
+                charged_class: FetchClass::Bulk,
+            })
+            .map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.clock.set_mono(10);
     h.planner.turn().unwrap();
-    let session = sessions_of(&h.plan).into_iter().find(|s| s.session_id == session_id).unwrap();
-    assert_eq!(counters_of(&h.plan).byte_spent.iter().sum::<u64>(), before,
-        "rollback keeps the charge");
+    let session = sessions_of(&h.plan)
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        counters_of(&h.plan).byte_spent.iter().sum::<u64>(),
+        before,
+        "rollback keeps the charge"
+    );
     let _ = session;
 }
 
@@ -4206,16 +5274,30 @@ fn two_write_fence_step1_sentinel_step2_record() {
     let identity = handle_identity("k1");
     let (h, executor, _probe, _blob) = bulk_harness(FakeMode::CommitAll);
     let session_id = bulk_register_and_create(&h, &identity);
-    let created = sessions_of(&h.plan).into_iter().find(|s| s.session_id == session_id).unwrap();
-    assert_eq!(created.recorded_attempt_generation, u64::MAX, "created at the sentinel");
+    let created = sessions_of(&h.plan)
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        created.recorded_attempt_generation,
+        u64::MAX,
+        "created at the sentinel"
+    );
     assert_eq!(created.session_generation, 1);
     // Suspended runtime: drive refuses BEFORE step (1), so the
     // sentinel still stands (pre-handoff leg).
     h.coord.runtime_suspended();
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    let after_deny = sessions_of(&h.plan).into_iter().find(|s| s.session_id == session_id).unwrap();
-    assert_eq!(after_deny.recorded_attempt_generation, u64::MAX, "denied drive leaves the sentinel");
+    let after_deny = sessions_of(&h.plan)
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        after_deny.recorded_attempt_generation,
+        u64::MAX,
+        "denied drive leaves the sentinel"
+    );
     assert_eq!(after_deny.session_generation, 1, "step (1) never ran");
     // Live again (new coordinator instance over same stores is
     // not needed: runtime resume via started).
@@ -4224,9 +5306,14 @@ fn two_write_fence_step1_sentinel_step2_record() {
     // At hand-off the executor observed step (2): generation
     // bumped by step (1) and recorded (not the sentinel).
     let observed = *lock(&executor.observed_session);
-    let (session_gen, recorded, _state) = observed.expect("executor observed the session at hand-off");
+    let (session_gen, recorded, _state) =
+        observed.expect("executor observed the session at hand-off");
     assert_eq!(session_gen, 2, "step (1) bumped the session generation");
-    assert_ne!(recorded, u64::MAX, "step (2) recorded the attempt generation before hand-off");
+    assert_ne!(
+        recorded,
+        u64::MAX,
+        "step (2) recorded the attempt generation before hand-off"
+    );
 }
 
 #[test]
@@ -4239,13 +5326,31 @@ fn hung_sync_executor_fenced_by_generation_bump() {
     let executor = FakeExecutor::new("load-1", FakeMode::OverrunLease, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor.clone());
     executor.set_clock(h.clock.clone());
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    assert_ne!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1, "lease overrun consumes limb (c) exactly once");
-    assert_eq!(counters_of(&h.plan).slots_in_use.iter().sum::<u32>(), 0, "slot released at expiry recording");
+    assert_ne!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "lease overrun consumes limb (c) exactly once"
+    );
+    assert_eq!(
+        counters_of(&h.plan).slots_in_use.iter().sum::<u32>(),
+        0,
+        "slot released at expiry recording"
+    );
 }
 
 #[test]
@@ -4256,12 +5361,23 @@ fn expiry_window_interim_disposed_charge_kept() {
     let session_id = bulk_register_and_create(&h, &identity);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    let session = sessions_of(&h.plan).into_iter().find(|s| s.session_id == session_id).unwrap();
-    assert!(session.committed_chunks.is_empty(),
-        "expiry-window interim commits disposed (rolled back): {session:?}");
-    assert_eq!(counters_of(&h.plan).byte_spent.iter().sum::<u64>(), 7,
-        "bytes charged in-window stay charged");
-    assert_ne!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted);
+    let session = sessions_of(&h.plan)
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap();
+    assert!(
+        session.committed_chunks.is_empty(),
+        "expiry-window interim commits disposed (rolled back): {session:?}"
+    );
+    assert_eq!(
+        counters_of(&h.plan).byte_spent.iter().sum::<u64>(),
+        7,
+        "bytes charged in-window stay charged"
+    );
+    assert_ne!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1);
 }
 
@@ -4274,23 +5390,47 @@ fn session_state_machine_planner_owned() {
     let session_id = bulk_register_and_create(&h, &identity);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
-    let s = sessions_of(&h.plan).into_iter().find(|x| x.session_id == session_id).unwrap();
-    assert_eq!(s.state, SessionState::Paused, "abandoned arm pauses the session");
+    let s = sessions_of(&h.plan)
+        .into_iter()
+        .find(|x| x.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        s.state,
+        SessionState::Paused,
+        "abandoned arm pauses the session"
+    );
     executor.set_mode(FakeMode::Fail);
     h.clock.set_mono(10_000);
     h.planner.turn().unwrap();
-    let s = sessions_of(&h.plan).into_iter().find(|x| x.session_id == session_id).unwrap();
-    assert_eq!(s.state, SessionState::Failed, "executor failure fails the session (planner-owned)");
+    let s = sessions_of(&h.plan)
+        .into_iter()
+        .find(|x| x.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        s.state,
+        SessionState::Failed,
+        "executor failure fails the session (planner-owned)"
+    );
     // Leg 2: CommitAll observes Verifying after commits, then
     // the finisher promotes Verifying -> Complete.
     let (h2, executor2, _p2, _b2) = bulk_harness(FakeMode::CommitAll);
     let sid2 = bulk_register_and_create(&h2, &identity);
     fire_manual(&h2, &identity);
     h2.planner.turn().unwrap();
-    assert_eq!(*lock(&executor2.observed_after_commits), Some(SessionState::Verifying),
-        "manifest fulfilment enters Verifying planner-side");
-    let s2 = sessions_of(&h2.plan).into_iter().find(|x| x.session_id == sid2).unwrap();
-    assert_eq!(s2.state, SessionState::Complete, "finisher promotes Verifying to Complete");
+    assert_eq!(
+        *lock(&executor2.observed_after_commits),
+        Some(SessionState::Verifying),
+        "manifest fulfilment enters Verifying planner-side"
+    );
+    let s2 = sessions_of(&h2.plan)
+        .into_iter()
+        .find(|x| x.session_id == sid2)
+        .unwrap();
+    assert_eq!(
+        s2.state,
+        SessionState::Complete,
+        "finisher promotes Verifying to Complete"
+    );
     let keys = blob.transact(|tx| Ok(tx.chunk_keys())).unwrap();
     assert_eq!(keys.len(), 1, "leg-1 blob untouched by leg-2 harness");
 }
@@ -4303,10 +5443,18 @@ fn manifest_bound_and_digest_verified_before_counted() {
     let mut bad = bulk_manifest();
     bad.total_size = 999;
     executor.set_manifest(bad);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     assert_eq!(
-        h.planner.create_session(&identity.registration_id(1), &TargetId("t1".to_string())),
+        h.planner
+            .create_session(&identity.registration_id(1), &TargetId("t1".to_string())),
         Err(PlanError::ScopeStringCollision),
         "manifest self-consistency refused at create"
     );
@@ -4322,8 +5470,13 @@ fn manifest_bound_and_digest_verified_before_counted() {
     // created this engagement (sentinel fence refuses), which
     // still proves nothing is counted on refusal.
     let err = h2.planner.commit_chunk(ChunkCommit {
-        session_id: sid.clone(), attempt_gen: 12345, session_gen: 1,
-        digest: "bogus".to_string(), bytes: vec![1, 2, 3], cumulative_bytes: 3, seq: 0,
+        session_id: sid.clone(),
+        attempt_gen: 12345,
+        session_gen: 1,
+        digest: "bogus".to_string(),
+        bytes: vec![1, 2, 3],
+        cumulative_bytes: 3,
+        seq: 0,
     });
     assert!(err.is_err());
     assert_eq!(counters_of(&h2.plan).byte_spent.iter().sum::<u64>(), before);
@@ -4340,23 +5493,42 @@ fn revocation_bumps_generation_stale_commit_rejected() {
     let reg_id = identity.registration_id(1);
     let before_gen = sessions_of(&h.plan)[0].session_generation;
     h.planner.cancel(&reg_id, CancelReason::Revocation).unwrap();
-    let session = sessions_of(&h.plan).into_iter().find(|s| s.session_id == session_id).unwrap();
+    let session = sessions_of(&h.plan)
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .unwrap();
     assert_eq!(session.state, SessionState::Revoked);
-    assert!(session.session_generation > before_gen, "revocation bumps the generation");
-    assert_eq!(session.recorded_attempt_generation, u64::MAX, "revocation re-sentinels");
+    assert!(
+        session.session_generation > before_gen,
+        "revocation bumps the generation"
+    );
+    assert_eq!(
+        session.recorded_attempt_generation,
+        u64::MAX,
+        "revocation re-sentinels"
+    );
     let keys = blob.transact(|tx| Ok(tx.chunk_keys())).unwrap();
     assert!(keys.is_empty(), "revocation purges bytes first");
     // Stale commit (old generations) rejected, nothing counted.
     let spent = counters_of(&h.plan).byte_spent.iter().sum::<u64>();
     let err = h.planner.commit_chunk(ChunkCommit {
-        session_id: session_id.clone(), attempt_gen: 1, session_gen: before_gen,
-        digest: "d0".to_string(), bytes: vec![7u8; 3], cumulative_bytes: 3, seq: 0,
+        session_id: session_id.clone(),
+        attempt_gen: 1,
+        session_gen: before_gen,
+        digest: "d0".to_string(),
+        bytes: vec![7u8; 3],
+        cumulative_bytes: 3,
+        seq: 0,
     });
     assert!(err.is_err(), "stale-generation commit refused");
     assert_eq!(counters_of(&h.plan).byte_spent.iter().sum::<u64>(), spent);
     // purge_bytes_then_revoked_crash_orphans leg: a stray blob
     // orphaned after the purge is re-purged by the orphan scan.
-    blob.transact(|tx| tx.put_chunk("ghost", "dg", &[1u8]).map_err(|_| PlanError::Store)).unwrap();
+    blob.transact(|tx| {
+        tx.put_chunk("ghost", "dg", &[1u8])
+            .map_err(|_| PlanError::Store)
+    })
+    .unwrap();
     h.clock.set_mono(100_000);
     h.planner.turn().unwrap();
     let keys = blob.transact(|tx| Ok(tx.chunk_keys())).unwrap();
@@ -4371,19 +5543,40 @@ fn cancelled_session_resumes() {
     fire_manual(&h, &identity);
     h.planner.turn().unwrap(); // partial progress, session Paused
     let reg_id = identity.registration_id(1);
-    h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
-    let s = sessions_of(&h.plan).into_iter().find(|x| x.session_id == session_id).unwrap();
-    assert_eq!(s.state, SessionState::Paused, "cancel pauses (does not abandon) the session");
+    h.planner
+        .cancel(&reg_id, CancelReason::WaiterClose)
+        .unwrap();
+    let s = sessions_of(&h.plan)
+        .into_iter()
+        .find(|x| x.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        s.state,
+        SessionState::Paused,
+        "cancel pauses (does not abandon) the session"
+    );
     // Resume under a fresh episode: same session continues.
     executor.set_mode(FakeMode::CommitAll);
-    let mut fresh = reg_with(identity.clone(), 2, FetchClass::Bulk, vec![manual_spec(None)]);
+    let mut fresh = reg_with(
+        identity.clone(),
+        2,
+        FetchClass::Bulk,
+        vec![manual_spec(None)],
+    );
     fresh.episode_nonce = 0;
     h.planner.register(fresh).unwrap();
     fire_manual(&h, &identity);
     h.clock.set_mono(10_000);
     h.planner.turn().unwrap();
-    let s = sessions_of(&h.plan).into_iter().find(|x| x.session_id == session_id).unwrap();
-    assert_eq!(s.state, SessionState::Complete, "cancelled session resumes and completes");
+    let s = sessions_of(&h.plan)
+        .into_iter()
+        .find(|x| x.session_id == session_id)
+        .unwrap();
+    assert_eq!(
+        s.state,
+        SessionState::Complete,
+        "cancelled session resumes and completes"
+    );
     assert_eq!(s.committed_chunks.len(), 2);
 }
 
@@ -4395,20 +5588,36 @@ fn complete_session_lost_finish_redriven() {
     let (h, _executor, _probe, _blob) = bulk_harness(FakeMode::CommitAll);
     let session_id = bulk_register_and_create(&h, &identity);
     // Seed lost-finish state: manifest fulfilled + Complete.
-    h.plan.transact(|tx| {
-        let mut sessions = tx.sessions();
-        let s = sessions.iter_mut().find(|s| s.session_id == session_id).unwrap();
-        s.committed_chunks = vec![
-            ChunkMeta { index: 0, digest: "d0".to_string(), len: 3 },
-            ChunkMeta { index: 1, digest: "d1".to_string(), len: 4 },
-        ];
-        s.committed_bytes = 7;
-        s.state = SessionState::Complete;
-        tx.put_session(s).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.plan
+        .transact(|tx| {
+            let mut sessions = tx.sessions();
+            let s = sessions
+                .iter_mut()
+                .find(|s| s.session_id == session_id)
+                .unwrap();
+            s.committed_chunks = vec![
+                ChunkMeta {
+                    index: 0,
+                    digest: "d0".to_string(),
+                    len: 3,
+                },
+                ChunkMeta {
+                    index: 1,
+                    digest: "d1".to_string(),
+                    len: 4,
+                },
+            ];
+            s.committed_bytes = 7;
+            s.state = SessionState::Complete;
+            tx.put_session(s).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.planner.turn().unwrap();
-    assert_eq!(work_state(&h.coord, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "complete-session lost finish re-driven to completion");
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "complete-session lost finish re-driven to completion"
+    );
 }
 
 #[test]
@@ -4420,17 +5629,37 @@ fn claimed_but_unrecorded_and_restart_no_adoption() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
-    let reg_id_old = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id_old = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     // A durable waiter keeps the execution resumable at 6c
     // (waiterless executions are dispositioned there instead).
-    h.planner.attach_waiter(&reg_id_old, WaiterRecord {
-        waiter_id: WaiterId("w-crit".to_string()),
-        identity: identity.clone(),
-        class: FetchClass::Critical,
-        durability_durable: true,
-    }).unwrap();
-    h.coord.claim_attempt(&deterministic_work_id(&identity, 1), "load-1", "att-old-inst", 100_000).unwrap();
+    h.planner
+        .attach_waiter(
+            &reg_id_old,
+            WaiterRecord {
+                waiter_id: WaiterId("w-crit".to_string()),
+                identity: identity.clone(),
+                class: FetchClass::Critical,
+                durability_durable: true,
+            },
+        )
+        .unwrap();
+    h.coord
+        .claim_attempt(
+            &deterministic_work_id(&identity, 1),
+            "load-1",
+            "att-old-inst",
+            100_000,
+        )
+        .unwrap();
     let coord2 = Arc::new(LifecycleCoordinator::new(h.life.clone()));
     coord2.runtime_started();
     let mut config2 = planner_config(budget_decl());
@@ -4439,13 +5668,25 @@ fn claimed_but_unrecorded_and_restart_no_adoption() {
     config2.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
     let planner2 = Planner::new(coord2.clone(), h.plan.clone(), h.life.clone(), config2).unwrap();
     planner2.engage(None).unwrap();
-    let att = coord2.attempt("att-old-inst").unwrap().unwrap();
-    assert_eq!(att.outcome, Some(AttemptOutcome::Interrupted), "foreign-instance claim interrupted at recover, not adopted");
-    assert!(lock(&executor.log).is_empty(), "no hand-off to the new instance at engage");
-    planner2.notify_trigger(&identity, &TriggerKind::Manual).unwrap();
+    let att = coord2.attempt_full("att-old-inst").unwrap().unwrap();
+    assert_eq!(
+        att.outcome,
+        Some(AttemptOutcome::Interrupted),
+        "foreign-instance claim interrupted at recover, not adopted"
+    );
+    assert!(
+        lock(&executor.log).is_empty(),
+        "no hand-off to the new instance at engage"
+    );
+    planner2
+        .notify_trigger(&identity, &TriggerKind::Manual)
+        .unwrap();
     planner2.turn().unwrap();
-    assert_eq!(work_state(&coord2, &deterministic_work_id(&identity, 1)), WorkState::ResolvedCompleted,
-        "fresh claim under the new instance completes");
+    assert_eq!(
+        work_state(&coord2, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted,
+        "fresh claim under the new instance completes"
+    );
 }
 
 #[test]
@@ -4454,28 +5695,49 @@ fn suspended_recover_deferred_expiry_continues() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe));
     let h = simple_harness(identity.clone(), probe_dummy(), executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     let work_id = deterministic_work_id(&identity, 1);
-    h.coord.claim_attempt(&work_id, "load-1", "att-susp", 10).unwrap();
-    h.plan.transact(|tx| {
-        tx.put_attempt_ledger(&AttemptLedgerEntry {
-            attempt_id: "att-susp".to_string(), work_id: work_id.clone(), consumed: false,
-        }).map_err(|_| PlanError::Store)?;
-        tx.put_claim_sample(&ClaimSample {
-            attempt_id: "att-susp".to_string(), work_id: work_id.clone(),
-            token_at_claim: 5, seq_at_claim: 10, claimed_at_virtual_ms: 0,
-            charged_class: FetchClass::Foreground,
-        }).map_err(|_| PlanError::Store)?;
-        let mut c = tx.counters();
-        c.slots_in_use[FetchClass::Foreground.index()] = 1;
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(&work_id, "load-1", "att-susp", 10)
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_attempt_ledger(&AttemptLedgerEntry {
+                attempt_id: "att-susp".to_string(),
+                work_id: work_id.clone(),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)?;
+            tx.put_claim_sample(&ClaimSample {
+                attempt_id: "att-susp".to_string(),
+                work_id: work_id.clone(),
+                token_at_claim: 5,
+                seq_at_claim: 10,
+                claimed_at_virtual_ms: 0,
+                charged_class: FetchClass::Foreground,
+            })
+            .map_err(|_| PlanError::Store)?;
+            let mut c = tx.counters();
+            c.slots_in_use[FetchClass::Foreground.index()] = 1;
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.coord.runtime_suspended();
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1,
-        "expiry recording continues while suspended (recover deferred)");
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        1,
+        "expiry recording continues while suspended (recover deferred)"
+    );
     assert_eq!(counters_of(&h.plan).slots_in_use.iter().sum::<u32>(), 0);
 }
 
@@ -4490,17 +5752,40 @@ fn cancelled_refresh_exits_as_typed_deferred_no_retry_surface() {
     let executor = FakeExecutor::new("load-1", FakeMode::CancelRefresh, Some(probe.clone()));
     executor.set_query(query.clone());
     let h = simple_harness(identity.clone(), probe, executor);
-    h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     let snap = query.snapshot();
-    assert!(matches!(snap.problem, crate::query::Problem::RefreshDeferred));
-    assert!(matches!(snap.recovery, crate::query::Recovery::AutoWhenOnline));
-    assert!(matches!(snap.availability, crate::query::Availability::None));
-    assert_eq!(episode_plan_count(&h.plan, &identity, 1), 0, "abandon limb consumes nothing");
-    assert_eq!(h.planner.episode_state(&identity), Some(EpisodeState::RetriesRemain),
-        "episode retries remain independent of query presentation");
+    assert!(matches!(
+        snap.problem,
+        crate::query::Problem::RefreshDeferred
+    ));
+    assert!(matches!(
+        snap.recovery,
+        crate::query::Recovery::AutoWhenOnline
+    ));
+    assert!(matches!(
+        snap.availability,
+        crate::query::Availability::None
+    ));
+    assert_eq!(
+        episode_plan_count(&h.plan, &identity, 1),
+        0,
+        "abandon limb consumes nothing"
+    );
+    assert_eq!(
+        h.planner.episode_state(&identity),
+        Some(EpisodeState::RetriesRemain),
+        "episode retries remain independent of query presentation"
+    );
 }
 
 #[test]
@@ -4514,31 +5799,49 @@ fn delegated_cancel_planner_terminal_only() {
     executor.set_manifest(bulk_manifest());
     let blob = Arc::new(InMemoryBlobStore::new());
     let h = harness_with(
-        budget_decl(), default_clock_decl(), None,
+        budget_decl(),
+        default_clock_decl(),
+        None,
         Some(executor.clone() as Arc<dyn TransferExecutor>),
         vec![(identity.clone(), probe as Arc<dyn QueryProbe>)],
         Some(blob),
     );
-    let mut reg = reg_with(identity.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)]);
+    let mut reg = reg_with(
+        identity.clone(),
+        1,
+        FetchClass::Bulk,
+        vec![manual_spec(None)],
+    );
     reg.shape = ExecutionShape::Delegated;
     reg.definition.delegated_module = Some("fetch-session".to_string());
     reg.definition.recovery_by_module = true;
     reg.definition.started_reclaim = Some(("fetch-reclaim".to_string(), 1));
     let reg_id = h.planner.register(reg).unwrap();
     engage_ok(&h);
-    h.planner.create_session(&reg_id, &TargetId("t1".to_string())).unwrap();
+    h.planner
+        .create_session(&reg_id, &TargetId("t1".to_string()))
+        .unwrap();
     fire_manual(&h, &identity);
     h.planner.turn().unwrap();
     let work_id = deterministic_work_id(&identity, 1);
     let before = work_state(&h.coord, &work_id);
-    h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
+    h.planner
+        .cancel(&reg_id, CancelReason::WaiterClose)
+        .unwrap();
     h.planner.turn().unwrap();
     let after = work_state(&h.coord, &work_id);
     assert_eq!(before, WorkState::InProgress);
-    assert_eq!(after, WorkState::InProgress,
-        "delegated InProgress is never planner-cancelled (terminal-only disposition)");
+    assert_eq!(
+        after,
+        WorkState::InProgress,
+        "delegated InProgress is never planner-cancelled (terminal-only disposition)"
+    );
     let tombstones = h.plan.transact(|tx| Ok(tx.tombstones())).unwrap();
-    assert_eq!(tombstones.len(), 1, "planner tombstone stands for the module");
+    assert_eq!(
+        tombstones.len(),
+        1,
+        "planner tombstone stands for the module"
+    );
 }
 
 #[test]
@@ -4550,31 +5853,52 @@ fn invalidate_scope_zombie_expire_before_unblock() {
     let probe = ScriptedProbe::new(5, 10);
     let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
     let h = simple_harness(identity.clone(), probe, executor);
-    let reg_id = h.planner.register(reg_with(identity.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     let work_id = deterministic_work_id(&identity, 1);
-    h.coord.claim_attempt(&work_id, "load-1", "att-zombie2", 10).unwrap();
-    h.plan.transact(|tx| {
-        tx.put_attempt_ledger(&AttemptLedgerEntry {
-            attempt_id: "att-zombie2".to_string(), work_id: work_id.clone(), consumed: false,
-        }).map_err(|_| PlanError::Store)?;
-        tx.put_claim_sample(&ClaimSample {
-            attempt_id: "att-zombie2".to_string(), work_id: work_id.clone(),
-            token_at_claim: 5, seq_at_claim: 10, claimed_at_virtual_ms: 0,
-            charged_class: FetchClass::Foreground,
-        }).map_err(|_| PlanError::Store)?;
-        let mut c = tx.counters();
-        c.slots_in_use[FetchClass::Foreground.index()] = 1;
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(&work_id, "load-1", "att-zombie2", 10)
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_attempt_ledger(&AttemptLedgerEntry {
+                attempt_id: "att-zombie2".to_string(),
+                work_id: work_id.clone(),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)?;
+            tx.put_claim_sample(&ClaimSample {
+                attempt_id: "att-zombie2".to_string(),
+                work_id: work_id.clone(),
+                token_at_claim: 5,
+                seq_at_claim: 10,
+                claimed_at_virtual_ms: 0,
+                charged_class: FetchClass::Foreground,
+            })
+            .map_err(|_| PlanError::Store)?;
+            let mut c = tx.counters();
+            c.slots_in_use[FetchClass::Foreground.index()] = 1;
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
     h.planner.rotate_scope("scope-a").unwrap();
     h.clock.set_mono(100);
     h.planner.turn().unwrap(); // duty 2 expires the zombie
-    let att = h.coord.attempt("att-zombie2").unwrap().unwrap();
+    let att = h.coord.attempt_full("att-zombie2").unwrap().unwrap();
     assert_eq!(att.outcome, Some(AttemptOutcome::Interrupted));
     assert_eq!(episode_plan_count(&h.plan, &identity, 1), 1);
     // Unblocked: cancel now terminalizes the work.
-    h.planner.cancel(&reg_id, CancelReason::WaiterClose).unwrap();
+    h.planner
+        .cancel(&reg_id, CancelReason::WaiterClose)
+        .unwrap();
     assert_eq!(work_state(&h.coord, &work_id), WorkState::ResolvedCancelled);
 }
 
@@ -4603,35 +5927,63 @@ fn navigation_promotion_does_not_duplicate_inflight_attempt() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.engagement.arm_policy.max_arms_per_turn = 2;
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(a.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
-    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            a.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            b.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &a);
 
     let work_b = deterministic_work_id(&b, 1);
-    h.coord.claim_attempt(&work_b, "load-1", "att-b-inflight", 50_000).unwrap();
-    h.plan.transact(|tx| {
-        tx.put_attempt_ledger(&AttemptLedgerEntry {
-            attempt_id: "att-b-inflight".to_string(),
-            work_id: work_b.clone(),
-            consumed: false,
-        }).map_err(|_| PlanError::Store)?;
-        tx.put_claim_sample(&ClaimSample {
-            attempt_id: "att-b-inflight".to_string(),
-            work_id: work_b.clone(),
-            token_at_claim: 2,
-            seq_at_claim: 2,
-            claimed_at_virtual_ms: 0,
-            charged_class: FetchClass::Bulk,
-        }).map_err(|_| PlanError::Store)?;
-        let mut c = tx.counters();
-        c.slots_in_use[FetchClass::Bulk.index()] = 1;
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(&work_b, "load-1", "att-b-inflight", 50_000)
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_attempt_ledger(&AttemptLedgerEntry {
+                attempt_id: "att-b-inflight".to_string(),
+                work_id: work_b.clone(),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)?;
+            tx.put_claim_sample(&ClaimSample {
+                attempt_id: "att-b-inflight".to_string(),
+                work_id: work_b.clone(),
+                token_at_claim: 2,
+                seq_at_claim: 2,
+                claimed_at_virtual_ms: 0,
+                charged_class: FetchClass::Bulk,
+            })
+            .map_err(|_| PlanError::Store)?;
+            let mut c = tx.counters();
+            c.slots_in_use[FetchClass::Bulk.index()] = 1;
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
 
-    h.planner.promote_navigation(&b, FetchClass::Critical).unwrap();
+    h.planner
+        .promote_navigation(&b, FetchClass::Critical)
+        .unwrap();
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
 
@@ -4642,7 +5994,10 @@ fn navigation_promotion_does_not_duplicate_inflight_attempt() {
             Ok::<_, PlanError>(ledger.iter().filter(|e| e.work_id == work_b).count())
         })
         .unwrap();
-    assert_eq!(b_attempts, 1, "promotion must not mint a duplicate in-flight attempt");
+    assert_eq!(
+        b_attempts, 1,
+        "promotion must not mint a duplicate in-flight attempt"
+    );
 }
 
 #[test]
@@ -4675,10 +6030,30 @@ fn host_policy_gate_defers_speculative_without_blocking_critical() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.fetch_policy = Some(Arc::new(DenySpeculative));
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
-    h.planner.register(reg_with(critical.clone(), 1, FetchClass::Critical, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            bulk.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            critical.clone(),
+            1,
+            FetchClass::Critical,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &bulk);
     fire_manual(&h, &critical);
@@ -4686,14 +6061,23 @@ fn host_policy_gate_defers_speculative_without_blocking_critical() {
 
     let work_critical = deterministic_work_id(&critical, 1);
     let work_bulk = deterministic_work_id(&bulk, 1);
-    let (critical_attempts, bulk_attempts) = h.plan.transact(|tx| {
-        let ledger = tx.attempt_ledger();
-        let c = ledger.iter().filter(|e| e.work_id == work_critical).count();
-        let b = ledger.iter().filter(|e| e.work_id == work_bulk).count();
-        Ok::<_, PlanError>((c, b))
-    }).unwrap();
-    assert_eq!(critical_attempts, 1, "critical must not be blocked by speculative policy gate");
-    assert_eq!(bulk_attempts, 0, "bulk must be deferred by host policy gate");
+    let (critical_attempts, bulk_attempts) = h
+        .plan
+        .transact(|tx| {
+            let ledger = tx.attempt_ledger();
+            let c = ledger.iter().filter(|e| e.work_id == work_critical).count();
+            let b = ledger.iter().filter(|e| e.work_id == work_bulk).count();
+            Ok::<_, PlanError>((c, b))
+        })
+        .unwrap();
+    assert_eq!(
+        critical_attempts, 1,
+        "critical must not be blocked by speculative policy gate"
+    );
+    assert_eq!(
+        bulk_attempts, 0,
+        "bulk must be deferred by host policy gate"
+    );
 }
 
 #[test]
@@ -4715,18 +6099,47 @@ fn w0_bootstrap_remote_fetch_is_m8_scheduled_not_direct() {
     config.query_probes = vec![(id.clone(), probe.clone() as Arc<dyn QueryProbe>)];
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
-    h.planner.register(reg_with(id.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
+    h.planner
+        .register(reg_with(
+            id.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
 
     // W0: schedule remote fetch via M8 (not direct fetch).
-    let scheduled = h.planner.schedule_bootstrap_remote_fetch(&id, FetchClass::Critical).unwrap();
+    let scheduled = h
+        .planner
+        .schedule_bootstrap_remote_fetch(&id, FetchClass::Critical)
+        .unwrap();
     assert!(scheduled);
     h.planner.turn().unwrap();
 
     let work = deterministic_work_id(&id, 1);
-    let attempts = h.plan.transact(|tx| Ok::<_, PlanError>(tx.attempt_ledger().iter().filter(|e| e.work_id == work).count())).unwrap();
-    assert_eq!(attempts, 1, "remote fetch runs only after M8 admission/scheduling");
+    let attempts = h
+        .plan
+        .transact(|tx| {
+            Ok::<_, PlanError>(
+                tx.attempt_ledger()
+                    .iter()
+                    .filter(|e| e.work_id == work)
+                    .count(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        attempts, 1,
+        "remote fetch runs only after M8 admission/scheduling"
+    );
 }
 
 #[test]
@@ -4758,24 +6171,49 @@ fn c10_policy_defers_speculative_but_nav_promoted_critical_wins() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.fetch_policy = Some(Arc::new(DenySpeculative));
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
-    h.planner.register(reg_with(nav.clone(), 1, FetchClass::Foreground, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            bulk.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            nav.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &bulk);
     fire_manual(&h, &nav);
-    h.planner.promote_navigation(&nav, FetchClass::Critical).unwrap();
+    h.planner
+        .promote_navigation(&nav, FetchClass::Critical)
+        .unwrap();
     h.planner.turn().unwrap();
 
     let work_bulk = deterministic_work_id(&bulk, 1);
     let work_nav = deterministic_work_id(&nav, 1);
-    let (bulk_attempts, nav_attempts) = h.plan.transact(|tx| {
-        let ledger = tx.attempt_ledger();
-        let b = ledger.iter().filter(|e| e.work_id == work_bulk).count();
-        let n = ledger.iter().filter(|e| e.work_id == work_nav).count();
-        Ok::<_, PlanError>((b, n))
-    }).unwrap();
+    let (bulk_attempts, nav_attempts) = h
+        .plan
+        .transact(|tx| {
+            let ledger = tx.attempt_ledger();
+            let b = ledger.iter().filter(|e| e.work_id == work_bulk).count();
+            let n = ledger.iter().filter(|e| e.work_id == work_nav).count();
+            Ok::<_, PlanError>((b, n))
+        })
+        .unwrap();
     assert_eq!(bulk_attempts, 0, "speculative deferred by policy");
     assert_eq!(nav_attempts, 1, "nav-promoted critical still admitted");
 }
@@ -4788,7 +6226,8 @@ fn host_policy_gate_is_deferral_not_terminal() {
     struct TogglePolicy(Arc<AtomicBool>);
     impl crate::fetch_orchestration::types::FetchPolicy for TogglePolicy {
         fn allows_class(&self, class: FetchClass) -> bool {
-            matches!(class, FetchClass::Critical | FetchClass::Foreground) || self.0.load(AO::SeqCst)
+            matches!(class, FetchClass::Critical | FetchClass::Foreground)
+                || self.0.load(AO::SeqCst)
         }
     }
     let bulk = handle_identity("k-bulk");
@@ -4808,22 +6247,58 @@ fn host_policy_gate_is_deferral_not_terminal() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.fetch_policy = Some(Arc::new(TogglePolicy(allow.clone())));
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(bulk.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            bulk.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &bulk);
     h.planner.turn().unwrap();
 
     let work_bulk = deterministic_work_id(&bulk, 1);
-    let before = h.plan.transact(|tx| Ok::<_, PlanError>(tx.attempt_ledger().iter().filter(|e| e.work_id == work_bulk).count())).unwrap();
+    let before = h
+        .plan
+        .transact(|tx| {
+            Ok::<_, PlanError>(
+                tx.attempt_ledger()
+                    .iter()
+                    .filter(|e| e.work_id == work_bulk)
+                    .count(),
+            )
+        })
+        .unwrap();
     assert_eq!(before, 0, "deferred while restricted");
 
     allow.store(true, AO::SeqCst);
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
-    let after = h.plan.transact(|tx| Ok::<_, PlanError>(tx.attempt_ledger().iter().filter(|e| e.work_id == work_bulk).count())).unwrap();
-    assert_eq!(after, 1, "same work admitted after policy allows (defer, not terminal)");
+    let after = h
+        .plan
+        .transact(|tx| {
+            Ok::<_, PlanError>(
+                tx.attempt_ledger()
+                    .iter()
+                    .filter(|e| e.work_id == work_bulk)
+                    .count(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        after, 1,
+        "same work admitted after policy allows (defer, not terminal)"
+    );
 }
 
 #[test]
@@ -4839,11 +6314,17 @@ fn navigation_promotion_preempt_fallback_requests_cancel_without_slot_steal() {
     let mut budget = budget_decl();
     budget.global_cap = 1;
     budget.per_class_caps = [None; 4];
-    budget.reserved_floors = ReservedFloors { critical: 0, foreground: 0 };
+    budget.reserved_floors = ReservedFloors {
+        critical: 0,
+        foreground: 0,
+    };
     budget.bulk_floor = Floor::Slot(0);
     budget.background_floor = Floor::Slot(0);
     budget.bootstrap_b_charges = vec![];
-    budget.probe_cost_bound = ProbeCost { max_probe_calls_per_turn: 0, cost_units_per_call: 0 };
+    budget.probe_cost_bound = ProbeCost {
+        max_probe_calls_per_turn: 0,
+        cost_units_per_call: 0,
+    };
     budget.max_wait_ms = [None; 4];
     let plan = Arc::new(InMemoryPlanStore::new());
     let life = Arc::new(MemLifecycleStore::default());
@@ -4861,50 +6342,97 @@ fn navigation_promotion_preempt_fallback_requests_cancel_without_slot_steal() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.engagement.arm_policy.max_arms_per_turn = 2;
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(a.clone(), 1, FetchClass::Critical, vec![manual_spec(None)])).unwrap();
-    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            a.clone(),
+            1,
+            FetchClass::Critical,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            b.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
 
     let work_b = deterministic_work_id(&b, 1);
-    h.coord.claim_attempt(&work_b, "load-1", "att-b-bulk", 50_000).unwrap();
-    h.plan.transact(|tx| {
-        tx.put_attempt_ledger(&AttemptLedgerEntry {
-            attempt_id: "att-b-bulk".to_string(),
-            work_id: work_b.clone(),
-            consumed: false,
-        }).map_err(|_| PlanError::Store)?;
-        tx.put_claim_sample(&ClaimSample {
-            attempt_id: "att-b-bulk".to_string(),
-            work_id: work_b.clone(),
-            token_at_claim: 2, seq_at_claim: 2, claimed_at_virtual_ms: 0,
-            charged_class: FetchClass::Bulk,
-        }).map_err(|_| PlanError::Store)?;
-        let mut c = tx.counters();
-        c.slots_in_use[FetchClass::Bulk.index()] = 1;
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(&work_b, "load-1", "att-b-bulk", 50_000)
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_attempt_ledger(&AttemptLedgerEntry {
+                attempt_id: "att-b-bulk".to_string(),
+                work_id: work_b.clone(),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)?;
+            tx.put_claim_sample(&ClaimSample {
+                attempt_id: "att-b-bulk".to_string(),
+                work_id: work_b.clone(),
+                token_at_claim: 2,
+                seq_at_claim: 2,
+                claimed_at_virtual_ms: 0,
+                charged_class: FetchClass::Bulk,
+            })
+            .map_err(|_| PlanError::Store)?;
+            let mut c = tx.counters();
+            c.slots_in_use[FetchClass::Bulk.index()] = 1;
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
 
     // Make lifecycle finish unsafe (stale validity fence).
     h.coord.advance_validity_generation("scope-a").unwrap();
 
     fire_manual(&h, &a);
-    h.planner.promote_navigation(&a, FetchClass::Critical).unwrap();
+    h.planner
+        .promote_navigation(&a, FetchClass::Critical)
+        .unwrap();
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
 
     let work_a = deterministic_work_id(&a, 1);
-    let (a_attempts, b_attempts) = h.plan.transact(|tx| {
-        let ledger = tx.attempt_ledger();
-        let a = ledger.iter().filter(|e| e.work_id == work_a).count();
-        let b = ledger.iter().filter(|e| e.work_id == work_b).count();
-        Ok::<_, PlanError>((a, b))
-    }).unwrap();
-    let tombstones = h.plan.transact(|tx| Ok::<_, PlanError>(tx.tombstones())).unwrap();
-    assert!(tombstones.iter().any(|t| t.reason == CancelReason::Preempted), "cancel requested");
-    assert_eq!(b_attempts, 1, "no ad-hoc M8 slot steal/consume on unsafe finish");
-    assert_eq!(a_attempts, 0, "A waits for normal reconciliation/expiry; no unsafe same-turn steal");
+    let (a_attempts, b_attempts) = h
+        .plan
+        .transact(|tx| {
+            let ledger = tx.attempt_ledger();
+            let a = ledger.iter().filter(|e| e.work_id == work_a).count();
+            let b = ledger.iter().filter(|e| e.work_id == work_b).count();
+            Ok::<_, PlanError>((a, b))
+        })
+        .unwrap();
+    let tombstones = h
+        .plan
+        .transact(|tx| Ok::<_, PlanError>(tx.tombstones()))
+        .unwrap();
+    assert!(
+        tombstones
+            .iter()
+            .any(|t| t.reason == CancelReason::Preempted),
+        "cancel requested"
+    );
+    assert_eq!(
+        b_attempts, 1,
+        "no ad-hoc M8 slot steal/consume on unsafe finish"
+    );
+    assert_eq!(
+        a_attempts, 0,
+        "A waits for normal reconciliation/expiry; no unsafe same-turn steal"
+    );
 }
 
 #[test]
@@ -4919,11 +6447,17 @@ fn navigation_promotion_preempts_lower_class_when_slot_starved() {
     let mut budget = budget_decl();
     budget.global_cap = 1;
     budget.per_class_caps = [None; 4];
-    budget.reserved_floors = ReservedFloors { critical: 0, foreground: 0 };
+    budget.reserved_floors = ReservedFloors {
+        critical: 0,
+        foreground: 0,
+    };
     budget.bulk_floor = Floor::Slot(0);
     budget.background_floor = Floor::Slot(0);
     budget.bootstrap_b_charges = vec![];
-    budget.probe_cost_bound = ProbeCost { max_probe_calls_per_turn: 0, cost_units_per_call: 0 };
+    budget.probe_cost_bound = ProbeCost {
+        max_probe_calls_per_turn: 0,
+        cost_units_per_call: 0,
+    };
     budget.max_wait_ms = [None; 4];
     let plan = Arc::new(InMemoryPlanStore::new());
     let life = Arc::new(MemLifecycleStore::default());
@@ -4941,45 +6475,89 @@ fn navigation_promotion_preempts_lower_class_when_slot_starved() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.engagement.arm_policy.max_arms_per_turn = 2;
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(a.clone(), 1, FetchClass::Critical, vec![manual_spec(None)])).unwrap();
-    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            a.clone(),
+            1,
+            FetchClass::Critical,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            b.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
 
     // Bulk B occupies the only slot in-flight.
     let work_b = deterministic_work_id(&b, 1);
-    h.coord.claim_attempt(&work_b, "load-1", "att-b-bulk", 50_000).unwrap();
-    h.plan.transact(|tx| {
-        tx.put_attempt_ledger(&AttemptLedgerEntry {
-            attempt_id: "att-b-bulk".to_string(),
-            work_id: work_b.clone(),
-            consumed: false,
-        }).map_err(|_| PlanError::Store)?;
-        tx.put_claim_sample(&ClaimSample {
-            attempt_id: "att-b-bulk".to_string(),
-            work_id: work_b.clone(),
-            token_at_claim: 2, seq_at_claim: 2, claimed_at_virtual_ms: 0,
-            charged_class: FetchClass::Bulk,
-        }).map_err(|_| PlanError::Store)?;
-        let mut c = tx.counters();
-        c.slots_in_use[FetchClass::Bulk.index()] = 1;
-        tx.put_counters(&c).map_err(|_| PlanError::Store)
-    }).unwrap();
+    h.coord
+        .claim_attempt(&work_b, "load-1", "att-b-bulk", 50_000)
+        .unwrap();
+    h.plan
+        .transact(|tx| {
+            tx.put_attempt_ledger(&AttemptLedgerEntry {
+                attempt_id: "att-b-bulk".to_string(),
+                work_id: work_b.clone(),
+                consumed: false,
+            })
+            .map_err(|_| PlanError::Store)?;
+            tx.put_claim_sample(&ClaimSample {
+                attempt_id: "att-b-bulk".to_string(),
+                work_id: work_b.clone(),
+                token_at_claim: 2,
+                seq_at_claim: 2,
+                claimed_at_virtual_ms: 0,
+                charged_class: FetchClass::Bulk,
+            })
+            .map_err(|_| PlanError::Store)?;
+            let mut c = tx.counters();
+            c.slots_in_use[FetchClass::Bulk.index()] = 1;
+            tx.put_counters(&c).map_err(|_| PlanError::Store)
+        })
+        .unwrap();
 
     fire_manual(&h, &a);
-    h.planner.promote_navigation(&a, FetchClass::Critical).unwrap();
+    h.planner
+        .promote_navigation(&a, FetchClass::Critical)
+        .unwrap();
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
 
     let work_a = deterministic_work_id(&a, 1);
-    let a_attempts = h.plan.transact(|tx| {
-        let ledger = tx.attempt_ledger();
-        Ok::<_, PlanError>(ledger.iter().filter(|e| e.work_id == work_a).count())
-    }).unwrap();
-    assert_eq!(a_attempts, 1, "W1 must not starve behind speculative W5 occupant");
-    let tombstones = h.plan.transact(|tx| Ok::<_, PlanError>(tx.tombstones())).unwrap();
-    assert!(tombstones.iter().any(|t| t.reason == CancelReason::Preempted), "preempted occupant must be tombstoned with Preempted reason");
+    let a_attempts = h
+        .plan
+        .transact(|tx| {
+            let ledger = tx.attempt_ledger();
+            Ok::<_, PlanError>(ledger.iter().filter(|e| e.work_id == work_a).count())
+        })
+        .unwrap();
+    assert_eq!(
+        a_attempts, 1,
+        "W1 must not starve behind speculative W5 occupant"
+    );
+    let tombstones = h
+        .plan
+        .transact(|tx| Ok::<_, PlanError>(tx.tombstones()))
+        .unwrap();
+    assert!(
+        tombstones
+            .iter()
+            .any(|t| t.reason == CancelReason::Preempted),
+        "preempted occupant must be tombstoned with Preempted reason"
+    );
 }
 
 #[test]
@@ -5007,15 +6585,37 @@ fn navigation_promotion_reorders_admission_before_lower_class() {
     config.blob_store = Some(Arc::new(InMemoryBlobStore::new()) as Arc<dyn BlobStoreDyn>);
     config.engagement.arm_policy.max_arms_per_turn = 1;
     let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
-    let h = Harness { planner, plan, coord, clock, life };
+    let h = Harness {
+        planner,
+        plan,
+        coord,
+        clock,
+        life,
+    };
 
-    h.planner.register(reg_with(a.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
-    h.planner.register(reg_with(b.clone(), 1, FetchClass::Bulk, vec![manual_spec(None)])).unwrap();
+    h.planner
+        .register(reg_with(
+            a.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    h.planner
+        .register(reg_with(
+            b.clone(),
+            1,
+            FetchClass::Bulk,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
     engage_ok(&h);
     fire_manual(&h, &a);
     fire_manual(&h, &b);
 
-    h.planner.promote_navigation(&b, FetchClass::Critical).unwrap();
+    h.planner
+        .promote_navigation(&b, FetchClass::Critical)
+        .unwrap();
     h.clock.set_mono(100);
     h.planner.turn().unwrap();
 
@@ -5081,4 +6681,538 @@ fn navigation_promotion_raises_effective_class_and_replaces() {
     h.planner.clear_navigation_promotion(&wid2).unwrap();
     let after = h.planner.inner.effective_class_for(&reg_id).unwrap();
     assert_eq!(after, FetchClass::Bulk);
+}
+
+// --- Module 9 Phase 9: fetch diagnostic producer ---
+
+use crate::diagnostics::{
+    DiagnosticSink, DiagnosticsHandle, EvidenceDetail, EvidenceKind, EvidenceRecord, FetchPhase,
+    Level, Module as DiagnosticModule, Outcome as DiagnosticOutcome, SessionConfig,
+};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct CaptureSink {
+    records: Mutex<Vec<EvidenceRecord>>,
+}
+
+impl CaptureSink {
+    fn take(&self) -> Vec<EvidenceRecord> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl DiagnosticSink for CaptureSink {
+    fn record(&self, record: EvidenceRecord) {
+        self.records.lock().unwrap().push(record);
+    }
+}
+
+struct PanicSink;
+
+impl DiagnosticSink for PanicSink {
+    fn record(&self, _record: EvidenceRecord) {
+        panic!("sink exploded");
+    }
+}
+
+fn fetch_detail(record: &EvidenceRecord) -> crate::diagnostics::FetchEvidence {
+    match &record.detail {
+        EvidenceDetail::Fetch(detail) => detail.clone(),
+        other => panic!("expected fetch detail, got {other:?}"),
+    }
+}
+
+fn diag_handle(sink: Arc<dyn DiagnosticSink>, level: Level) -> DiagnosticsHandle {
+    DiagnosticsHandle::new(SessionConfig::test(level), sink)
+}
+
+#[test]
+fn engage_register_turn_admitted_evidence() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe, executor);
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &identity);
+    let report = h.planner.turn().unwrap();
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
+
+    let records = sink.take();
+    let reasons: Vec<&str> = records.iter().map(|r| r.reason_code).collect();
+    assert_eq!(
+        reasons,
+        vec!["registered", "engaged", "admitted", "turn_completed"]
+    );
+    assert!(records.iter().all(|r| r.module == DiagnosticModule::Fetch));
+    assert_eq!(
+        records[0].entity.operation_id.as_deref(),
+        Some(reg_id.0.as_str())
+    );
+    assert_eq!(fetch_detail(&records[2]).phase, FetchPhase::Admitted);
+    assert_eq!(
+        fetch_detail(&records[2]).effective_class,
+        Some(FetchClass::Foreground)
+    );
+    assert_eq!(records[2].outcome, Some(DiagnosticOutcome::Succeeded));
+    let turn_detail = fetch_detail(records.last().unwrap());
+    assert_eq!(turn_detail.phase, FetchPhase::TurnFinished);
+    assert_eq!(
+        turn_detail.terminalized_count,
+        report.terminalized_wait_expired.len()
+    );
+    assert_eq!(turn_detail.violations_count, report.violations_recorded);
+    assert_eq!(turn_detail.preemptions_count, report.preemptions_issued);
+    assert!(records.windows(2).all(|w| w[0].stamp.seq < w[1].stamp.seq));
+}
+
+#[test]
+fn turn_before_engage_emits_not_engaged_error_evidence() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe, executor);
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    assert_eq!(h.planner.turn(), Err(PlanError::NotEngaged));
+    let records = sink.take();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].reason_code, "not_engaged");
+    assert_eq!(records[0].kind, EvidenceKind::GateRejected);
+    assert_eq!(records[0].outcome, Some(DiagnosticOutcome::Rejected));
+}
+
+#[test]
+fn slot_deferral_then_wait_expiry_terminalizes_with_evidence() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let mut budget = budget_decl();
+    budget.per_class_caps[FetchClass::Foreground.index()] = Some(0);
+    budget.reserved_floors = ReservedFloors {
+        critical: 0,
+        foreground: 0,
+    };
+    budget.max_wait_ms[FetchClass::Foreground.index()] = Some(100);
+    let h = harness_with(
+        budget,
+        default_clock_decl(),
+        Some(executor.clone() as Arc<dyn LoadExecutor>),
+        None,
+        vec![(identity.clone(), probe as Arc<dyn QueryProbe>)],
+        None,
+    );
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    engage_ok(&h);
+    fire_manual(&h, &identity);
+
+    let report1 = h.planner.turn().unwrap();
+    assert!(report1.terminalized_wait_expired.is_empty());
+    h.clock.set_mono(200);
+    let report2 = h.planner.turn().unwrap();
+    assert_eq!(report2.terminalized_wait_expired, vec![reg_id.clone()]);
+
+    let records = sink.take();
+    let deferred = records
+        .iter()
+        .find(|r| r.reason_code == "budget_slot")
+        .expect("slot deferral evidence");
+    assert_eq!(deferred.outcome, Some(DiagnosticOutcome::Deferred));
+    assert_eq!(fetch_detail(deferred).phase, FetchPhase::Deferred);
+    let terminalized = records
+        .iter()
+        .find(|r| r.reason_code == "wait_expired")
+        .expect("wait-expired terminal evidence");
+    assert_eq!(fetch_detail(terminalized).phase, FetchPhase::Terminalized);
+    assert_eq!(terminalized.outcome, Some(DiagnosticOutcome::Failed));
+    assert_eq!(
+        terminalized.entity.operation_id.as_deref(),
+        Some(reg_id.0.as_str())
+    );
+}
+
+#[test]
+fn arm_bound_defers_remaining_candidates_with_evidence() {
+    let id1 = handle_identity("k1");
+    let id2 = handle_identity("k2");
+    let probe1 = ScriptedProbe::new(5, 10);
+    let probe2 = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe1.clone()));
+    let clock = ManualClock::new(0, 10_000);
+    let mut config = planner_config(budget_decl());
+    config.clock = clock.clone();
+    config.clock_decl = default_clock_decl();
+    config.load_executor = Some(executor.clone() as Arc<dyn LoadExecutor>);
+    config.query_probes = vec![
+        (id1.clone(), probe1 as Arc<dyn QueryProbe>),
+        (id2.clone(), probe2 as Arc<dyn QueryProbe>),
+    ];
+    config.engagement.arm_policy.max_arms_per_turn = 1;
+    let plan = Arc::new(InMemoryPlanStore::new());
+    let life = Arc::new(MemLifecycleStore::default());
+    let coord = Arc::new(LifecycleCoordinator::new(life.clone()));
+    coord.runtime_started();
+    let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).unwrap();
+    let sink = Arc::new(CaptureSink::default());
+    planner.set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let reg1 = planner
+        .register(reg_with(
+            id1.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    let reg2 = planner
+        .register(reg_with(
+            id2.clone(),
+            2,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    planner.engage(None).unwrap();
+    assert!(planner.notify_trigger(&id1, &TriggerKind::Manual).unwrap());
+    planner.notify_trigger(&id2, &TriggerKind::Manual).unwrap();
+    planner.turn().unwrap();
+
+    let records = sink.take();
+    let admitted: Vec<_> = records
+        .iter()
+        .filter(|r| r.reason_code == "admitted")
+        .collect();
+    let arm_bound: Vec<_> = records
+        .iter()
+        .filter(|r| r.reason_code == "arm_bound")
+        .collect();
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(
+        admitted[0].entity.operation_id.as_deref(),
+        Some(reg1.0.as_str())
+    );
+    assert_eq!(arm_bound.len(), 1);
+    assert_eq!(
+        arm_bound[0].entity.operation_id.as_deref(),
+        Some(reg2.0.as_str())
+    );
+    assert_eq!(arm_bound[0].outcome, Some(DiagnosticOutcome::Deferred));
+    assert_eq!(fetch_detail(arm_bound[0]).phase, FetchPhase::Deferred);
+}
+
+#[test]
+fn cancel_emits_typed_reason_evidence() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe, executor);
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![],
+        ))
+        .unwrap();
+    engage_ok(&h);
+    let outcome = h
+        .planner
+        .cancel(&reg_id, CancelReason::HostAbandonment)
+        .unwrap();
+    assert_eq!(outcome, CancelOutcome::Tombstoned);
+
+    let last = sink.take().pop().unwrap();
+    assert_eq!(last.reason_code, "host_abandonment");
+    assert_eq!(fetch_detail(&last).phase, FetchPhase::Cancelled);
+    assert_eq!(
+        fetch_detail(&last).cancel_reason,
+        Some(CancelReason::HostAbandonment)
+    );
+    assert_eq!(last.outcome, Some(DiagnosticOutcome::Succeeded));
+}
+
+#[test]
+fn outcomes_identical_with_none_noop_feed_and_panic_sink() {
+    fn run(mode: u8) -> (String, WorkState, Vec<String>) {
+        let identity = handle_identity("k1");
+        let probe = ScriptedProbe::new(5, 10);
+        let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+        let h = simple_harness(identity.clone(), probe, executor);
+        let sink = Arc::new(CaptureSink::default());
+        match mode {
+            1 => h.planner.set_diagnostics(DiagnosticsHandle::noop()),
+            2 => h
+                .planner
+                .set_diagnostics(diag_handle(sink.clone(), Level::Light)),
+            3 => h.planner.set_diagnostics(diag_handle(
+                Arc::new(PanicSink) as Arc<dyn DiagnosticSink>,
+                Level::Light,
+            )),
+            _ => {}
+        }
+        h.planner
+            .register(reg_with(
+                identity.clone(),
+                1,
+                FetchClass::Foreground,
+                vec![manual_spec(None)],
+            ))
+            .unwrap();
+        engage_ok(&h);
+        fire_manual(&h, &identity);
+        let report = h.planner.turn().unwrap();
+        let work = work_state(&h.coord, &deterministic_work_id(&identity, 1));
+        let reasons = sink
+            .take()
+            .iter()
+            .map(|r| r.reason_code.to_string())
+            .collect();
+        (format!("{:?}", report), work, reasons)
+    }
+    let baseline = run(0);
+    assert!(baseline.2.is_empty());
+    for mode in [1, 3] {
+        let got = run(mode);
+        assert_eq!(got.0, baseline.0);
+        assert_eq!(got.1, baseline.1);
+        assert!(got.2.is_empty());
+    }
+    let fed = run(2);
+    assert_eq!(fed.0, baseline.0);
+    assert_eq!(fed.1, baseline.1);
+    assert_eq!(
+        fed.2,
+        vec!["registered", "engaged", "admitted", "turn_completed"]
+    );
+}
+
+// --- Module 9 Phase 12d: fetch planner inspection projections ---
+
+use crate::diagnostics::Consistency;
+
+#[test]
+fn inspect_state_and_registrations_project_operational_fields() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe, executor);
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let reg_id = h
+        .planner
+        .register(reg_with(
+            identity.clone(),
+            1,
+            FetchClass::Foreground,
+            vec![manual_spec(None)],
+        ))
+        .unwrap();
+    engage_ok(&h);
+
+    let state = h.planner.inspect_state();
+    assert_eq!(state.consistency, Consistency::PerModuleAtomic);
+    assert_eq!(state.session_id(), Some("test-session"));
+    assert_eq!(
+        state.at_seq(),
+        Some(2),
+        "registered + engaged stamped before capture"
+    );
+    assert!(state.value.engaged);
+    assert_eq!(state.value.owner_epoch, Some(1));
+    assert!(state.value.virtual_now.is_some());
+    assert!(!state.value.bootstrap_window_open);
+    assert_eq!(state.value.scope_namespace, None);
+
+    let inspected = h.planner.inspect_registrations(10).unwrap();
+    assert_eq!(inspected.consistency, Consistency::WithinTx);
+    assert_eq!(inspected.limit, Some(10));
+    assert!(!inspected.truncated);
+    assert_eq!(inspected.value.total_count, 1);
+    let view = &inspected.value.registrations[0];
+    assert_eq!(view.registration_id, reg_id.0);
+    assert_eq!(view.definition_id, "fetch");
+    assert_eq!(view.declared_class, FetchClass::Foreground);
+    assert_eq!(view.triggers.len(), 1);
+    assert_eq!(view.episode_nonce, 1);
+    assert_eq!(view.seq, 1);
+    assert_eq!(view.episode_plan_count, 0);
+    assert!(!view.episode_terminal);
+    assert_eq!(inspected.value.counters.slots_in_use, [0; 4]);
+
+    // Read-only: inspections emitted nothing and the turn still admits.
+    assert_eq!(sink.take().len(), 2);
+    fire_manual(&h, &identity);
+    h.planner.turn().unwrap();
+    assert_eq!(
+        work_state(&h.coord, &deterministic_work_id(&identity, 1)),
+        WorkState::ResolvedCompleted
+    );
+    let reasons: Vec<&str> = sink.take().iter().map(|r| r.reason_code).collect();
+    assert_eq!(
+        reasons,
+        vec!["registered", "engaged", "admitted", "turn_completed"]
+    );
+}
+
+#[test]
+fn inspect_registrations_bounds_and_truncation() {
+    let mut budget = budget_decl();
+    budget.per_class_caps[FetchClass::Foreground.index()] = Some(0);
+    budget.reserved_floors = ReservedFloors {
+        critical: 0,
+        foreground: 0,
+    };
+    let identities: Vec<_> = ["k1", "k2", "k3"]
+        .iter()
+        .map(|key| handle_identity(key))
+        .collect();
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let probes: Vec<(FetchIdentity, Arc<dyn QueryProbe>)> = identities
+        .iter()
+        .map(|identity| (identity.clone(), probe.clone() as Arc<dyn QueryProbe>))
+        .collect();
+    let h = harness_with(
+        budget,
+        default_clock_decl(),
+        Some(executor.clone() as Arc<dyn LoadExecutor>),
+        None,
+        probes,
+        None,
+    );
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+    for (idx, identity) in identities.iter().enumerate() {
+        let seq = (idx + 1) as u64;
+        h.planner
+            .register(reg_with(
+                identity.clone(),
+                seq,
+                FetchClass::Foreground,
+                vec![manual_spec(None)],
+            ))
+            .unwrap();
+    }
+    engage_ok(&h);
+
+    let limited = h.planner.inspect_registrations(2).unwrap();
+    assert_eq!(limited.limit, Some(2));
+    assert!(limited.truncated);
+    assert_eq!(limited.value.total_count, 3);
+    let seqs: Vec<u64> = limited.value.registrations.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, vec![1, 2]);
+
+    let zero = h.planner.inspect_registrations(0).unwrap();
+    assert!(zero.value.registrations.is_empty());
+    assert!(zero.truncated);
+    assert_eq!(zero.value.total_count, 3);
+    // Inspections emitted nothing beyond register/engage records.
+    assert_eq!(sink.take().len(), 4);
+}
+
+#[test]
+fn inspect_registrations_never_projects_entitlement_binding() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe, executor);
+    let sink = Arc::new(CaptureSink::default());
+    h.planner
+        .set_diagnostics(diag_handle(sink.clone(), Level::Light));
+
+    let mut record = reg_with(identity.clone(), 1, FetchClass::Foreground, vec![]);
+    record.entitlement = EntitlementBinding::Mapped {
+        subset: "SECRET-SUBSET".to_string(),
+        record_namespace: "SECRET-NS".to_string(),
+    };
+    record.stamp_family = Some("fam".to_string());
+    record.executor_id = Some("exec-1".to_string());
+    h.plan
+        .transact(|tx| {
+            tx.put_registration(&record)?;
+            Ok(())
+        })
+        .unwrap();
+    engage_ok(&h);
+
+    let inspected = h.planner.inspect_registrations(10).unwrap();
+    let view = &inspected.value.registrations[0];
+    assert_eq!(view.stamp_family.as_deref(), Some("fam"));
+    assert_eq!(view.executor_id.as_deref(), Some("exec-1"));
+    let debug = format!("{:?}", inspected.value);
+    assert!(
+        !debug.contains("SECRET-SUBSET"),
+        "entitlement subset must never project: {debug}"
+    );
+    assert!(
+        !debug.contains("SECRET-NS"),
+        "entitlement namespace must never project"
+    );
+}
+
+#[test]
+fn inspect_registrations_empty_success_vs_fenced_error() {
+    let identity = handle_identity("k1");
+    let probe = ScriptedProbe::new(5, 10);
+    let executor = FakeExecutor::new("load-1", FakeMode::Activate, Some(probe.clone()));
+    let h = simple_harness(identity.clone(), probe.clone(), executor.clone());
+
+    // Not engaged yet: empty success, not an error.
+    let empty = h.planner.inspect_registrations(10).unwrap();
+    assert_eq!(empty.value.total_count, 0);
+    assert!(empty.value.registrations.is_empty());
+    assert!(!empty.truncated);
+
+    engage_ok(&h);
+    // A second planner over the same stores fences the first.
+    let mut config2 = planner_config(budget_decl());
+    config2.clock = h.clock.clone();
+    config2.clock_decl = default_clock_decl();
+    config2.load_executor = Some(executor.clone() as Arc<dyn LoadExecutor>);
+    config2.query_probes = vec![(identity.clone(), probe as Arc<dyn QueryProbe>)];
+    let planner2 = Planner::new(h.coord.clone(), h.plan.clone(), h.life.clone(), config2).unwrap();
+    planner2.engage(None).unwrap();
+
+    let err = h
+        .planner
+        .inspect_registrations(10)
+        .expect_err("fenced planner inspection must fail typed");
+    assert_eq!(err.module, DiagnosticModule::Fetch);
+    assert_eq!(err.code, "owner_epoch_fenced");
 }

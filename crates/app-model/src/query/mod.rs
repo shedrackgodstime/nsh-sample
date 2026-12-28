@@ -40,6 +40,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::diagnostics::{
+    Consistency, DiagnosticsHandle, EntityRef, EvidenceDetail, EvidenceKind, EvidenceRecord,
+    InspectionResult, Module as DiagnosticModule, Outcome as DiagnosticOutcome, QueryEvidence,
+};
+
 /// User-safe availability. No raw error strings. No retry affordance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Availability {
@@ -49,11 +54,33 @@ pub enum Availability {
     Full,
 }
 
+impl Availability {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(self) -> &'static str {
+        match self {
+            Availability::None => "none",
+            Availability::Empty => "empty",
+            Availability::Partial => "partial",
+            Availability::Full => "full",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Freshness {
     Fresh,
     Stale,
     Unknown,
+}
+
+impl Freshness {
+    pub fn code(self) -> &'static str {
+        match self {
+            Freshness::Fresh => "fresh",
+            Freshness::Stale => "stale",
+            Freshness::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +90,18 @@ pub enum Activity {
     Refreshing,
     Warming,
     SyncingLocal,
+}
+
+impl Activity {
+    pub fn code(self) -> &'static str {
+        match self {
+            Activity::Idle => "idle",
+            Activity::LoadingInitial => "loading_initial",
+            Activity::Refreshing => "refreshing",
+            Activity::Warming => "warming",
+            Activity::SyncingLocal => "syncing_local",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +116,21 @@ pub enum Problem {
     UnknownRecoverable,
 }
 
+impl Problem {
+    pub fn code(self) -> &'static str {
+        match self {
+            Problem::None => "none",
+            Problem::OfflineNoLocalData => "offline_no_local_data",
+            Problem::RefreshDeferred => "refresh_deferred",
+            Problem::LoadDeferred => "load_deferred",
+            Problem::ContentUnavailable => "content_unavailable",
+            Problem::ActionNeedsConnectivity => "action_needs_connectivity",
+            Problem::SyncNeedsAttention => "sync_needs_attention",
+            Problem::UnknownRecoverable => "unknown_recoverable",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovery {
     None,
@@ -85,12 +139,34 @@ pub enum Recovery {
     UserActionSafe,
 }
 
+impl Recovery {
+    pub fn code(self) -> &'static str {
+        match self {
+            Recovery::None => "none",
+            Recovery::AutoWhenOnline => "auto_when_online",
+            Recovery::ConnectivityRequired => "connectivity_required",
+            Recovery::UserActionSafe => "user_action_safe",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataOrigin {
     Unknown,
     Seed,
     LocalCache,
     RemoteApplied,
+}
+
+impl DataOrigin {
+    pub fn code(self) -> &'static str {
+        match self {
+            DataOrigin::Unknown => "unknown",
+            DataOrigin::Seed => "seed",
+            DataOrigin::LocalCache => "local_cache",
+            DataOrigin::RemoteApplied => "remote_applied",
+        }
+    }
 }
 
 /// Complete, internally consistent snapshot of one query.
@@ -109,6 +185,35 @@ pub struct QueryState<T> {
     pub message_key: Option<String>,
 }
 
+/// Redacted per-query inspection projection (Module 9 §7):
+/// snapshot classifications and load counters only — never the
+/// query result data. `has_data` replaces the payload;
+/// `message_key` is core-owned display text, already part of
+/// the public snapshot contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryInspection {
+    pub query_instance: u64,
+    pub label: Option<&'static str>,
+    pub availability: Availability,
+    pub freshness: Freshness,
+    pub activity: Activity,
+    pub problem: Problem,
+    pub recovery: Recovery,
+    pub origin: DataOrigin,
+    pub has_data: bool,
+    pub message_key: Option<String>,
+    pub scope_generation: u64,
+    pub seq: u64,
+    pub current_token: u64,
+}
+
+/// Bounded enumeration value for `QueryManager::inspect_queries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryInspectionList {
+    pub queries: Vec<QueryInspection>,
+    pub total_count: usize,
+}
+
 impl<T> QueryState<T> {
     pub fn initial() -> Self {
         Self {
@@ -125,10 +230,12 @@ impl<T> QueryState<T> {
     }
 
     pub fn has_usable_data(&self) -> bool {
-        matches!(self.availability, Availability::Full | Availability::Partial) && self.data.is_some()
+        matches!(
+            self.availability,
+            Availability::Full | Availability::Partial
+        ) && self.data.is_some()
     }
 }
-
 
 /// A named, reusable data read. The same definition runs one-off via
 /// `QueryManager::execute` and maintained via `QueryManager::observe`.
@@ -136,6 +243,13 @@ pub trait Query<S, K>: Send + Sync {
     type Output: Clone + PartialEq + Send + Sync + 'static;
 
     fn dependencies(&self) -> Vec<K>;
+
+    /// Static definition label for diagnostics evidence (Module 9).
+    /// A fixed label per definition — never parameters, keys, or
+    /// other per-instance values. Default: unlabeled.
+    fn identity(&self) -> Option<&'static str> {
+        None
+    }
 
     fn empty_message(&self) -> Option<String> {
         None
@@ -348,6 +462,13 @@ struct ObsInner<T> {
     /// `activate_pending*`; cleared by scoped resets. The
     /// `swap_and_notify` paths never write it.
     last_activation: Option<ActivationRecord>,
+    /// Module 9 diagnostic handle slot. Set via `set_diagnostics`
+    /// (directly, or propagated by the owning `QueryManager`);
+    /// emission clones it out and records only after locks are
+    /// released and dispatch accepted the publication.
+    diagnostics: Option<DiagnosticsHandle>,
+    /// Static definition label captured at `observe()` time.
+    diagnostic_label: Option<&'static str>,
     #[cfg(feature = "tokio-watch")]
     watch: tokio::sync::watch::Sender<QueryState<T>>,
 }
@@ -600,6 +721,8 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 listeners: Vec::new(),
                 scope_generation: 0,
                 last_activation: None,
+                diagnostics: None,
+                diagnostic_label: None,
                 #[cfg(feature = "tokio-watch")]
                 watch: tokio::sync::watch::Sender::new(QueryState::initial()),
             })),
@@ -613,6 +736,115 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
 
     pub fn snapshot(&self) -> QueryState<T> {
         lock(&self.inner).state.clone()
+    }
+
+    /// Attach the Module 9 diagnostic handle. Emission happens
+    /// only for accepted publications and only after relevant
+    /// locks are released. Do not attach a sink that publishes
+    /// back into this same observable (that would cycle).
+    pub fn set_diagnostics(&self, handle: DiagnosticsHandle) {
+        lock(&self.inner).diagnostics = Some(handle);
+    }
+
+    pub(crate) fn set_diagnostic_label(&self, label: Option<&'static str>) {
+        lock(&self.inner).diagnostic_label = label;
+    }
+
+    /// Redacted inspection of this one query (Module 9 §7):
+    /// one atomic inner-lock read via `finisher_sample`
+    /// (`PerModuleAtomic`), watermark from this query’s own
+    /// diagnostic slot captured before the read. Unresolved
+    /// (never loaded) reads as `availability: None` — distinct
+    /// from authoritative `Empty`. Pull-only; emits nothing.
+    pub fn inspect(&self) -> InspectionResult<QueryInspection> {
+        let (handle, label) = {
+            let inner = lock(&self.inner);
+            (inner.diagnostics.clone(), inner.diagnostic_label)
+        };
+        let watermark = handle.map(|h| h.watermark());
+        let sample = self.finisher_sample();
+        InspectionResult::new(
+            QueryInspection {
+                query_instance: self.id,
+                label,
+                availability: sample.state.availability,
+                freshness: sample.state.freshness,
+                activity: sample.state.activity,
+                problem: sample.state.problem,
+                recovery: sample.state.recovery,
+                origin: sample.state.origin,
+                has_data: sample.state.data.is_some(),
+                message_key: sample.state.message_key.clone(),
+                scope_generation: sample.scope_generation,
+                seq: sample.seq,
+                current_token: sample.current_token,
+            },
+            Consistency::PerModuleAtomic,
+            watermark,
+        )
+    }
+
+    fn evidence_from(state: &QueryState<T>) -> QueryEvidence {
+        QueryEvidence {
+            availability: state.availability,
+            freshness: state.freshness,
+            activity: state.activity,
+            problem: state.problem,
+            recovery: state.recovery,
+            origin: state.origin,
+        }
+    }
+
+    fn publish_reason(state: &QueryState<T>) -> &'static str {
+        match state.problem {
+            Problem::None => match state.availability {
+                Availability::Empty => "empty",
+                _ => "ready",
+            },
+            problem => problem.code(),
+        }
+    }
+
+    fn publish_outcome(state: &QueryState<T>) -> DiagnosticOutcome {
+        match state.problem {
+            Problem::None => DiagnosticOutcome::Succeeded,
+            Problem::RefreshDeferred | Problem::LoadDeferred | Problem::OfflineNoLocalData => {
+                DiagnosticOutcome::Deferred
+            }
+            _ => DiagnosticOutcome::Failed,
+        }
+    }
+
+    fn emit_evidence(
+        &self,
+        kind: EvidenceKind,
+        reason_code: &'static str,
+        outcome: Option<DiagnosticOutcome>,
+        evidence: QueryEvidence,
+    ) {
+        let (handle, label) = {
+            let inner = lock(&self.inner);
+            (inner.diagnostics.clone(), inner.diagnostic_label)
+        };
+        let Some(handle) = handle else { return };
+        if !handle.enabled_for(crate::diagnostics::Level::Light) {
+            return;
+        }
+        let mut record = EvidenceRecord::new(
+            DiagnosticModule::Query,
+            kind,
+            reason_code,
+            EvidenceDetail::Query(evidence),
+        )
+        .with_entity(EntityRef {
+            query_label: label,
+            query_instance: Some(self.id),
+            ..Default::default()
+        });
+        if let Some(outcome) = outcome {
+            record = record.with_outcome(outcome);
+        }
+        handle.record(record);
     }
 
     /// Scope-invalidation reset (composition contract §6.5): return
@@ -635,7 +867,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     pub(crate) fn reset_to_initial_scoped(&self, stamp_generation: u64) {
         if let Some(notification) = self.reset_to_initial_deferred(stamp_generation) {
             self.mirror_watch(&notification.1);
-            self.dispatch(notification);
+            // Scoped resets emit no query evidence in this slice;
+            // suppression/reset evidence belongs to composition.
+            let _ = self.dispatch(notification);
         }
     }
 
@@ -861,7 +1095,12 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
     pub fn publish(&self, result: Result<Option<T>, String>, message: Option<String>) {
         self.compute_next(result, message);
         if let Some(notification) = self.activate_pending() {
-            self.dispatch(notification);
+            let evidence = Self::evidence_from(&notification.1);
+            let reason = Self::publish_reason(&notification.1);
+            let outcome = Self::publish_outcome(&notification.1);
+            if self.dispatch(notification) {
+                self.emit_evidence(EvidenceKind::Transition, reason, Some(outcome), evidence);
+            }
         }
     }
 
@@ -962,14 +1201,19 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
         lock(&self.inner).watch.subscribe()
     }
 
-    pub(crate) fn dispatch(&self, notification: Notification<T>) {
+    /// Dispatch one notification to listeners. Returns whether
+    /// the publication was accepted: stale/suppressed sequences
+    /// (`seq <= dispatched_seq || seq != latest_seq`) return
+    /// `false` and reach no listener. Diagnostic emission gates
+    /// on this so suppressed transitions never become evidence.
+    pub(crate) fn dispatch(&self, notification: Notification<T>) -> bool {
         let (seq, state, listeners) = notification;
         let _serialized = lock(&self.delivery);
         let _section = DeliverySection::enter(self.id);
         {
             let mut inner = lock(&self.inner);
             if seq <= inner.dispatched_seq || seq != inner.latest_seq {
-                return;
+                return false;
             }
             inner.dispatched_seq = seq;
         }
@@ -997,11 +1241,14 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
                 listener(&state as &dyn Any);
             }));
         }
+        true
     }
 
-    fn swap_and_notify(&self, next: QueryState<T>) {
+    fn swap_and_notify(&self, next: QueryState<T>) -> bool {
         if let Some(notification) = self.swap_in(next) {
-            self.dispatch(notification);
+            self.dispatch(notification)
+        } else {
+            false
         }
     }
 
@@ -1054,7 +1301,11 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
             };
             (token, next)
         };
-        self.swap_and_notify(next);
+        let evidence = Self::evidence_from(&next);
+        let reason = next.activity.code();
+        if self.swap_and_notify(next) {
+            self.emit_evidence(EvidenceKind::Transition, reason, None, evidence);
+        }
         token
     }
 
@@ -1108,8 +1359,16 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> ObservableQuery<T> {
             swap_locked(&mut inner, next, None)
         };
         if let Some(notification) = notification {
+            let evidence = Self::evidence_from(&notification.1);
             self.mirror_watch(&notification.1);
-            self.dispatch(notification);
+            if self.dispatch(notification) {
+                self.emit_evidence(
+                    EvidenceKind::Outcome,
+                    problem.code(),
+                    Some(DiagnosticOutcome::Deferred),
+                    evidence,
+                );
+            }
         }
     }
 }
@@ -1131,6 +1390,8 @@ type Notify = Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>;
 struct Registered<K> {
     id: u64,
     keys: Vec<K>,
+    set_diagnostic_handle: Arc<dyn Fn(DiagnosticsHandle) + Send + Sync>,
+    snapshot_any: Arc<dyn Fn() -> QueryInspection + Send + Sync>,
     prepare: Prepare,
     activate: Activate,
     activate_scoped: Arc<dyn Fn(u64, u64) -> Option<Box<dyn Any + Send>> + Send + Sync>,
@@ -1182,6 +1443,7 @@ struct ManagerInner<S, K> {
     source: Arc<S>,
     queries: Mutex<Vec<Registered<K>>>,
     run_lock: Mutex<()>,
+    diagnostics: Mutex<Option<DiagnosticsHandle>>,
     _bus_sub: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
@@ -1209,6 +1471,7 @@ where
             source,
             queries: Mutex::new(Vec::new()),
             run_lock: Mutex::new(()),
+            diagnostics: Mutex::new(None),
             _bus_sub: Mutex::new(None),
         });
         let weak: Weak<ManagerInner<S, K>> = Arc::downgrade(&inner);
@@ -1221,6 +1484,61 @@ where
         });
         *lock(&inner._bus_sub) = Some(Box::new(sub) as Box<dyn Any + Send>);
         Self { inner }
+    }
+
+    /// Attach the shared Module 9 diagnostic handle: stored here
+    /// for future `observe()` calls and propagated immediately
+    /// to every already-registered query (all clones share this
+    /// manager's inner state, including behind an `Arc`).
+    pub fn set_diagnostics(&self, handle: DiagnosticsHandle) {
+        *lock(&self.inner.diagnostics) = Some(handle.clone());
+        let setters: Vec<Arc<dyn Fn(DiagnosticsHandle) + Send + Sync>> = {
+            let queries = lock(&self.inner.queries);
+            queries
+                .iter()
+                .map(|r| r.set_diagnostic_handle.clone())
+                .collect()
+        };
+        for setter in setters {
+            setter(handle.clone());
+        }
+    }
+
+    fn diagnostic_handle(&self) -> Option<DiagnosticsHandle> {
+        lock(&self.inner.diagnostics).clone()
+    }
+
+    /// Bounded enumeration of registered query inspections
+    /// (Module 9 §7): registration order, each query read
+    /// atomically in sequence — the bundle as a whole is
+    /// `BundleSequential` (torn reads possible), never claimed
+    /// atomic. Watermark captured before the enumeration.
+    /// Unregistered queries are simply absent; unresolved
+    /// registered queries report `availability: None`.
+    /// Pull-only; emits nothing.
+    pub fn inspect_queries(&self, limit: usize) -> InspectionResult<QueryInspectionList> {
+        let watermark = self.diagnostic_handle().map(|h| h.watermark());
+        let snapshots: Vec<Arc<dyn Fn() -> QueryInspection + Send + Sync>> = {
+            let queries = lock(&self.inner.queries);
+            queries.iter().map(|r| r.snapshot_any.clone()).collect()
+        };
+        let total_count = snapshots.len();
+        let truncated = total_count > limit;
+        let inspected: Vec<QueryInspection> = snapshots
+            .iter()
+            .take(limit)
+            .map(|snapshot| snapshot())
+            .collect();
+        InspectionResult::bounded(
+            QueryInspectionList {
+                queries: inspected,
+                total_count,
+            },
+            Consistency::BundleSequential,
+            watermark,
+            limit,
+            truncated,
+        )
     }
 
     fn matching(&self, keys: Option<&[K]>) -> Vec<(Prepare, Activate, Notify)> {
@@ -1380,7 +1698,9 @@ where
                 let notification = *boxed
                     .downcast::<Notification<Q::Output>>()
                     .expect("manager notification type mismatch");
-                handle.dispatch(notification);
+                // Scoped-reset dispatch: no query evidence here
+                // (see reset_to_initial_scoped).
+                let _ = handle.dispatch(notification);
             })
         };
         let snapshot_scoped = {
@@ -1401,13 +1721,55 @@ where
                 let notification = *boxed
                     .downcast::<Notification<Q::Output>>()
                     .expect("manager notification type mismatch");
-                handle.dispatch(notification);
+                // Runs outside run_lock at every call site. Emit
+                // only when dispatch accepted the publication, so
+                // stale/suppressed activations leave no evidence.
+                let evidence = ObservableQuery::<Q::Output>::evidence_from(&notification.1);
+                let reason = ObservableQuery::<Q::Output>::publish_reason(&notification.1);
+                let outcome = ObservableQuery::<Q::Output>::publish_outcome(&notification.1);
+                if handle.dispatch(notification) {
+                    handle.emit_evidence(EvidenceKind::Transition, reason, Some(outcome), evidence);
+                }
             })
+        };
+
+        let set_diagnostic_handle = {
+            let handle = handle.clone();
+            let label = definition.identity();
+            Arc::new(move |diagnostics: DiagnosticsHandle| {
+                handle.set_diagnostics(diagnostics);
+                handle.set_diagnostic_label(label);
+            }) as Arc<dyn Fn(DiagnosticsHandle) + Send + Sync>
+        };
+
+        let snapshot_any = {
+            let handle = handle.clone();
+            let label = definition.identity();
+            Arc::new(move || {
+                let sample = handle.finisher_sample();
+                QueryInspection {
+                    query_instance: handle.id(),
+                    label,
+                    availability: sample.state.availability,
+                    freshness: sample.state.freshness,
+                    activity: sample.state.activity,
+                    problem: sample.state.problem,
+                    recovery: sample.state.recovery,
+                    origin: sample.state.origin,
+                    has_data: sample.state.data.is_some(),
+                    message_key: sample.state.message_key.clone(),
+                    scope_generation: sample.scope_generation,
+                    seq: sample.seq,
+                    current_token: sample.current_token,
+                }
+            }) as Arc<dyn Fn() -> QueryInspection + Send + Sync>
         };
 
         lock(&self.inner.queries).push(Registered {
             id: handle.id(),
             keys: definition.dependencies(),
+            set_diagnostic_handle,
+            snapshot_any,
             prepare,
             activate,
             activate_scoped,
@@ -1418,6 +1780,10 @@ where
             snapshot_scoped,
             notify,
         });
+        if let Some(current) = self.diagnostic_handle() {
+            handle.set_diagnostics(current);
+            handle.set_diagnostic_label(definition.identity());
+        }
         handle
     }
 
@@ -1526,8 +1892,7 @@ where
                 prepare();
             }
             for (_, _, activate_scoped, _, _, _, _, _, notify) in &regs {
-                if let Some(notification) = activate_scoped(expected_generation, stamp_generation)
-                {
+                if let Some(notification) = activate_scoped(expected_generation, stamp_generation) {
                     pending.push((notify.clone(), notification));
                 }
             }
@@ -1581,7 +1946,6 @@ where
         outcomes
     }
 
-
     /// Scoped reload of one query (composition §6.5): like
     /// `load_initial_scoped` for a single registered query.
     pub fn load_scoped<T>(&self, query: &ObservableQuery<T>, generation: u64)
@@ -1590,16 +1954,13 @@ where
     {
         let reg = {
             let queries = lock(&self.inner.queries);
-            queries
-                .iter()
-                .find(|r| r.id == query.id())
-                .map(|r| {
-                    (
-                        r.prepare.clone(),
-                        r.activate_scoped.clone(),
-                        r.notify.clone(),
-                    )
-                })
+            queries.iter().find(|r| r.id == query.id()).map(|r| {
+                (
+                    r.prepare.clone(),
+                    r.activate_scoped.clone(),
+                    r.notify.clone(),
+                )
+            })
         };
         if let Some((prepare, activate_scoped, notify)) = reg {
             let mut pending = Vec::new();
@@ -1629,7 +1990,6 @@ where
             Err(p) => Err(format!("query panicked: {}", panic_message(&p))),
         }
     }
-
 }
 
 #[cfg(test)]

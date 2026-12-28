@@ -877,7 +877,7 @@ where
         });
         assert!(r.is_err());
         assert!(
-            c.work("ghost").unwrap().is_none(),
+            c.inspect_work("ghost").unwrap().value.is_none(),
             "closure error rolled back insert"
         );
     }
@@ -946,7 +946,7 @@ where
             Err(LifecycleError::OutcomeAlreadyRecorded)
         );
         assert_eq!(
-            c.attempt("att-1").unwrap().unwrap().outcome,
+            c.inspect_attempt("att-1").unwrap().value.unwrap().outcome,
             Some(AttemptOutcome::Succeeded)
         );
     }

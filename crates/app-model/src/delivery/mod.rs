@@ -10,6 +10,11 @@
 //! scheduling/wakeups, retry policy values, and receiver deduplication.
 
 use crate::command::ScopeAuthority;
+use crate::diagnostics::{
+    ClaimEntity, Consistency, DeliveryEvidence, DeliveryPhase, DiagnosticsHandle, EntityRef,
+    EvidenceDetail, EvidenceKind, EvidenceRecord, InspectionError, InspectionResult, Level,
+    Module as DiagnosticModule, Outcome as DiagnosticOutcome, ScopeEntity,
+};
 
 /// Structured scope captured immutably at enqueue. Never parsed from an
 /// operation-id string.
@@ -55,9 +60,31 @@ pub enum ExternalCertainty {
     CertainNotApplied,
 }
 
+impl ExternalCertainty {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(self) -> &'static str {
+        match self {
+            ExternalCertainty::NotStarted => "not_started",
+            ExternalCertainty::Uncertain => "uncertain",
+            ExternalCertainty::CertainApplied => "certain_applied",
+            ExternalCertainty::CertainNotApplied => "certain_not_applied",
+        }
+    }
+}
+
 /// Per-operation policy for reclaiming an expired *started* claim
 /// (contract rev. 5 / review 2F §5): persisted on the intent at
 /// enqueue, never a claim-time caller assertion.
+impl StartedReclaimPolicy {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(&self) -> &'static str {
+        match self {
+            StartedReclaimPolicy::RetainUncertain => "retain_uncertain",
+            StartedReclaimPolicy::IdempotentDeclared { .. } => "idempotent_declared",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum StartedReclaimPolicy {
     /// Default: started claims are retained as uncertain; no
@@ -108,6 +135,16 @@ pub enum TerminalKind {
     DefinitivelyNotApplied,
 }
 
+impl TerminalKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            TerminalKind::BudgetExhausted => "budget_exhausted",
+            TerminalKind::TransportTerminal => "transport_terminal",
+            TerminalKind::DefinitivelyNotApplied => "definitively_not_applied",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalInfo {
     pub code: &'static str,
@@ -142,6 +179,82 @@ pub struct StoredRecord {
     /// audit-5 review). Persisted so inspect/recovery can name
     /// the last claimant after the claim ends.
     pub last_claim_worker: Option<String>,
+}
+
+/// Claim metadata exposed by redacted inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryClaimInspection {
+    pub claim_token: String,
+    pub worker_id: String,
+    pub expires_at_ms: i64,
+    pub started: bool,
+}
+
+/// Terminal metadata exposed by redacted inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryTerminalInspection {
+    pub code: &'static str,
+    pub exhausted: bool,
+    pub kind: TerminalKind,
+}
+
+/// Redacted inspection projection of a `StoredRecord`
+/// (Module 9 §7.2.2): operational metadata only. Never carries
+/// `intent.payload`, `last_reconcile_evidence_ref`, or
+/// `intent.ordering_lane`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryInspection {
+    pub operation_id: String,
+    pub scope: RecordScope,
+    pub command: String,
+    pub created_at_ms: i64,
+    pub sequence: u64,
+    pub attempt_count: u64,
+    pub next_attempt_at_ms: i64,
+    pub completed: bool,
+    pub certainty: ExternalCertainty,
+    pub uncertain_since_ms: Option<i64>,
+    pub claim: Option<DeliveryClaimInspection>,
+    pub terminal: Option<DeliveryTerminalInspection>,
+    pub user_actionable_code: Option<&'static str>,
+    pub last_outcome_code: Option<&'static str>,
+    pub last_claim_worker: Option<String>,
+    pub reclaim_policy_code: &'static str,
+}
+
+impl DeliveryInspection {
+    pub(crate) fn project(record: StoredRecord) -> Self {
+        DeliveryInspection {
+            operation_id: record.intent.operation_id.clone(),
+            scope: record.intent.scope.clone(),
+            command: record.intent.command.clone(),
+            created_at_ms: record.intent.created_at_ms,
+            sequence: record.sequence,
+            attempt_count: record.attempt_count,
+            next_attempt_at_ms: record.next_attempt_at_ms,
+            completed: record.completed,
+            certainty: record.certainty,
+            uncertain_since_ms: record.uncertain_since_ms,
+            claim: record.claim.as_ref().map(|claim| DeliveryClaimInspection {
+                claim_token: claim.claim_token.clone(),
+                worker_id: claim.worker_id.clone(),
+                expires_at_ms: claim.expires_at_ms,
+                started: claim.started,
+            }),
+            terminal: record
+                .terminal
+                .as_ref()
+                .map(|terminal| DeliveryTerminalInspection {
+                    code: terminal.code,
+                    exhausted: terminal.exhausted,
+                    kind: terminal.kind,
+                }),
+            user_actionable_code: record.user_actionable_code,
+            last_outcome_code: record.last_outcome_code,
+            last_claim_worker: record.last_claim_worker.clone(),
+            reclaim_policy_code: record.intent.started_reclaim.code(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,6 +503,18 @@ pub enum DeliveryError {
     ScopeStale,
 }
 
+impl DeliveryError {
+    pub fn code(self) -> &'static str {
+        match self {
+            DeliveryError::InvalidEvidence => "invalid_evidence",
+            DeliveryError::Store => "store",
+            DeliveryError::DuplicateOperation => "duplicate_operation",
+            DeliveryError::InvalidScope => "invalid_scope",
+            DeliveryError::ScopeStale => "scope_stale",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryPolicy {
     pub max_attempts: u64,
@@ -449,6 +574,7 @@ pub struct DeliveryCoordinator<'a, S: DeliveryStore> {
     /// yet, no certainty at risk); the gate applies once the
     /// record is Uncertain (audit-5 §2.m1).
     reclaim_declarations: std::sync::Arc<std::collections::HashSet<(String, u32)>>,
+    diagnostic_handle: Option<DiagnosticsHandle>,
 }
 
 impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
@@ -459,6 +585,115 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
             policy,
             scope_authority: &crate::command::AllowAllScopeAuthority,
             owner_epoch: None,
+            diagnostic_handle: None,
+        }
+    }
+
+    /// Attach the Module 9 diagnostic handle (additive builder,
+    /// following `with_scope_authority`). Emission is post-
+    /// transaction at every instrumented boundary; sink failures
+    /// are isolated by the handle.
+    pub fn with_diagnostic_handle(mut self, handle: DiagnosticsHandle) -> Self {
+        self.diagnostic_handle = Some(handle);
+        self
+    }
+
+    fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic_handle
+            .as_ref()
+            .is_some_and(|handle| handle.enabled_for(Level::Light))
+    }
+
+    fn emit_delivery(
+        &self,
+        kind: EvidenceKind,
+        reason_code: &'static str,
+        outcome: Option<DiagnosticOutcome>,
+        phase: DeliveryPhase,
+        scope: RecordScope,
+        certainty: Option<ExternalCertainty>,
+        terminal_kind: Option<TerminalKind>,
+        entity: EntityRef,
+    ) {
+        if let Some(handle) = &self.diagnostic_handle {
+            let mut record = EvidenceRecord::new(
+                DiagnosticModule::Delivery,
+                kind,
+                reason_code,
+                EvidenceDetail::Delivery(DeliveryEvidence {
+                    phase,
+                    scope,
+                    certainty,
+                    terminal_kind,
+                }),
+            )
+            .with_entity(entity);
+            if let Some(outcome) = outcome {
+                record = record.with_outcome(outcome);
+            }
+            handle.record(record);
+        }
+    }
+
+    fn scope_entity(scope: &RecordScope) -> Option<ScopeEntity> {
+        match scope {
+            RecordScope::Namespace {
+                namespace,
+                generation,
+            } => Some(ScopeEntity {
+                namespace: namespace.clone(),
+                generation: *generation,
+            }),
+            RecordScope::Background { .. } => None,
+        }
+    }
+
+    fn emit_error(
+        &self,
+        phase: DeliveryPhase,
+        operation_id: Option<&str>,
+        scope: &RecordScope,
+        error: DeliveryError,
+    ) {
+        if !self.diagnostic_enabled() {
+            return;
+        }
+        let (kind, outcome) = match error {
+            DeliveryError::Store => (EvidenceKind::Outcome, DiagnosticOutcome::Failed),
+            _ => (EvidenceKind::GateRejected, DiagnosticOutcome::Rejected),
+        };
+        self.emit_delivery(
+            kind,
+            error.code(),
+            Some(outcome),
+            phase,
+            scope.clone(),
+            None,
+            None,
+            EntityRef {
+                operation_id: operation_id.map(|op| op.to_string()),
+                scope: Self::scope_entity(scope),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn claim_entity(
+        operation_id: &str,
+        scope: &RecordScope,
+        claim_token: &str,
+        attempt_number: u64,
+        worker_id: Option<String>,
+    ) -> EntityRef {
+        EntityRef {
+            operation_id: Some(operation_id.to_string()),
+            claim: Some(ClaimEntity {
+                token: claim_token.to_string(),
+                generation: attempt_number,
+            }),
+            scope: Self::scope_entity(scope),
+            worker_id,
+            ..Default::default()
         }
     }
 
@@ -515,7 +750,26 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
     /// be current: a record committed just before a switch is retained
     /// paused rather than lost.
     pub fn enqueue(&self, intent: DeliveryIntent) -> Result<(), DeliveryError> {
+        let enabled = self.diagnostic_enabled();
+        let evidence_op = if enabled {
+            Some(intent.operation_id.clone())
+        } else {
+            None
+        };
+        let evidence_scope = if enabled {
+            Some(intent.scope.clone())
+        } else {
+            None
+        };
         if intent.operation_id.trim().is_empty() || !intent.scope.is_valid() {
+            if let Some(scope) = &evidence_scope {
+                self.emit_error(
+                    DeliveryPhase::Enqueued,
+                    evidence_op.as_deref(),
+                    scope,
+                    DeliveryError::InvalidScope,
+                );
+            }
             return Err(DeliveryError::InvalidScope);
         }
         if matches!(
@@ -525,6 +779,14 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         {
             // Unregistered declaration: caller assertion alone can
             // never elevate a record to reclaimable (review 2F §3).
+            if let Some(scope) = &evidence_scope {
+                self.emit_error(
+                    DeliveryPhase::Enqueued,
+                    evidence_op.as_deref(),
+                    scope,
+                    DeliveryError::InvalidEvidence,
+                );
+            }
             return Err(DeliveryError::InvalidEvidence);
         }
         enum EnqueueTx {
@@ -556,14 +818,75 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
             })?;
             Ok(EnqueueTx::Inserted)
         });
-        match mapped {
+        let result = match mapped {
             Ok(EnqueueTx::Inserted) => Ok(()),
             Ok(EnqueueTx::Duplicate) => Err(DeliveryError::DuplicateOperation),
             Err(()) => Err(DeliveryError::Store),
+        };
+        if enabled {
+            if let (Some(op), Some(scope)) = (&evidence_op, &evidence_scope) {
+                match &result {
+                    Ok(()) => self.emit_delivery(
+                        EvidenceKind::Transition,
+                        "enqueued",
+                        Some(DiagnosticOutcome::Succeeded),
+                        DeliveryPhase::Enqueued,
+                        scope.clone(),
+                        Some(ExternalCertainty::NotStarted),
+                        None,
+                        EntityRef {
+                            operation_id: Some(op.clone()),
+                            scope: Self::scope_entity(scope),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(error) => self.emit_error(DeliveryPhase::Enqueued, Some(op), scope, *error),
+                }
+            }
+        }
+        result
+    }
+
+    /// Redacted inspection (Module 9 §7, Phase 12b Option 3):
+    /// returns the operational projection only — never the
+    /// stored payload. One store transaction read (`WithinTx`),
+    /// watermark captured before the read, pull-only, emits no
+    /// evidence. Missing record is a successful `Ok(None)`;
+    /// store failure is a typed `InspectionError`, never an
+    /// empty/default success. Single-record by identity, so the
+    /// result is inherently bounded (`limit: None`).
+    pub fn inspect(
+        &self,
+        operation_id: &str,
+        scope: &RecordScope,
+    ) -> Result<InspectionResult<Option<DeliveryInspection>>, InspectionError> {
+        let watermark = self
+            .diagnostic_handle
+            .as_ref()
+            .map(|handle| handle.watermark());
+        match self.inspect_full(operation_id, scope) {
+            Ok(Some(record)) => Ok(InspectionResult::new(
+                Some(DeliveryInspection::project(record)),
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Ok(None) => Ok(InspectionResult::new(
+                None,
+                Consistency::WithinTx,
+                watermark,
+            )),
+            Err(error) => Err(InspectionError::new(
+                DiagnosticModule::Delivery,
+                error.code(),
+            )),
         }
     }
 
-    pub fn inspect(
+    /// Trusted full-record read for Delivery/Lifecycle internal
+    /// paths only (claim fencing, reclaim policy, delegation
+    /// state). Not a diagnostic surface: exposes payloads and
+    /// must never feed presentation.
+    pub(crate) fn inspect_full(
         &self,
         operation_id: &str,
         scope: &RecordScope,
@@ -588,7 +911,14 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         now_ms: i64,
         lease_expires_at_ms: i64,
     ) -> Result<Option<Claim>, DeliveryError> {
+        let enabled = self.diagnostic_enabled();
         if matches!(scope, RecordScope::Namespace { .. }) && !self.scope_is_current(scope) {
+            self.emit_error(
+                DeliveryPhase::Claimed,
+                None,
+                scope,
+                DeliveryError::ScopeStale,
+            );
             return Err(DeliveryError::ScopeStale);
         }
 
@@ -609,102 +939,127 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                         Ok(GuardOutcome::Stale) => return Ok(ClaimTx::StaleScope),
                         Err(()) => return Err(()),
                     }
-            let before = tx.records();
-            let mut records = before.clone();
+                    let before = tx.records();
+                    let mut records = before.clone();
 
-            loop {
-                let mut changed = false;
-                // Terminalize expired exhausted claims.
-                for record in records.iter_mut() {
-                    if record.completed
-                        || record.terminal.is_some()
-                        || record.user_actionable_code.is_some()
-                    {
-                        continue;
+                    loop {
+                        let mut changed = false;
+                        // Terminalize expired exhausted claims.
+                        for record in records.iter_mut() {
+                            if record.completed
+                                || record.terminal.is_some()
+                                || record.user_actionable_code.is_some()
+                            {
+                                continue;
+                            }
+                            let claim_expired = record
+                                .claim
+                                .as_ref()
+                                .is_some_and(|c| c.expires_at_ms <= now_ms);
+                            if claim_expired && record.attempt_count >= self.policy.max_attempts {
+                                record.claim = None;
+                                record.terminal = Some(TerminalInfo {
+                                    code: record
+                                        .last_outcome_code
+                                        .unwrap_or("attempt_budget_exhausted"),
+                                    exhausted: true,
+                                    kind: TerminalKind::BudgetExhausted,
+                                });
+                                changed = true;
+                            }
+                        }
+
+                        let mut candidate_indices: Vec<usize> = records
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| &r.intent.scope == scope)
+                            .filter(|(_, r)| !r.completed && r.terminal.is_none())
+                            .filter(|(_, r)| r.user_actionable_code.is_none())
+                            .filter(|(_, r)| r.next_attempt_at_ms <= now_ms)
+                            .filter(|(_, r)| {
+                                r.claim.as_ref().is_none_or(|c| c.expires_at_ms <= now_ms)
+                            })
+                            .filter(|(_, r)| !lane_blocked(r, &records))
+                            .filter(|(_, r)| {
+                                !(r.certainty == ExternalCertainty::Uncertain
+                                    && !self.valid_idempotency_declaration(&r.intent))
+                            })
+                            .map(|(idx, _)| idx)
+                            .collect();
+                        candidate_indices.sort_by_key(|&idx| records[idx].sequence);
+
+                        if let Some(idx) = candidate_indices.into_iter().next() {
+                            if records[idx].attempt_count >= self.policy.max_attempts {
+                                // Unclaimed exhausted record (e.g. max_attempts == 0,
+                                // or a crash after claim-count with no live claim).
+                                records[idx].claim = None;
+                                records[idx].terminal = Some(TerminalInfo {
+                                    code: "attempt_budget_exhausted",
+                                    exhausted: true,
+                                    kind: TerminalKind::BudgetExhausted,
+                                });
+                                sync_records(tx, &before, &records)?;
+                                continue;
+                            }
+                            records[idx].attempt_count += 1;
+                            let claim_token = format!(
+                                "{}#{}",
+                                records[idx].intent.operation_id, records[idx].attempt_count
+                            );
+                            records[idx].claim = Some(ClaimInfo {
+                                claim_token: claim_token.clone(),
+                                worker_id: worker_id.to_string(),
+                                expires_at_ms: lease_expires_at_ms,
+                                started: false,
+                            });
+                            records[idx].last_claim_worker = Some(worker_id.to_string());
+                            let claim = Claim {
+                                operation_id: records[idx].intent.operation_id.clone(),
+                                scope: records[idx].intent.scope.clone(),
+                                claim_token,
+                                attempt_number: records[idx].attempt_count,
+                                expires_at_ms: lease_expires_at_ms,
+                            };
+                            sync_records(tx, &before, &records)?;
+                            return Ok(ClaimTx::Claimed(Some(claim)));
+                        }
+
+                        if changed {
+                            sync_records(tx, &before, &records)?;
+                        }
+                        return Ok(ClaimTx::Claimed(None));
                     }
-                    let claim_expired = record
-                        .claim
-                        .as_ref()
-                        .is_some_and(|c| c.expires_at_ms <= now_ms);
-                    if claim_expired && record.attempt_count >= self.policy.max_attempts {
-                        record.claim = None;
-                        record.terminal = Some(TerminalInfo {
-                            code: record
-                                .last_outcome_code
-                                .unwrap_or("attempt_budget_exhausted"),
-                            exhausted: true,
-                            kind: TerminalKind::BudgetExhausted,
-                        });
-                        changed = true;
-                    }
-                }
-
-                let mut candidate_indices: Vec<usize> = records
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| &r.intent.scope == scope)
-                    .filter(|(_, r)| !r.completed && r.terminal.is_none())
-                    .filter(|(_, r)| r.user_actionable_code.is_none())
-                    .filter(|(_, r)| r.next_attempt_at_ms <= now_ms)
-                    .filter(|(_, r)| r.claim.as_ref().is_none_or(|c| c.expires_at_ms <= now_ms))
-                    .filter(|(_, r)| !lane_blocked(r, &records))
-                    .filter(|(_, r)| {
-                        !(r.certainty == ExternalCertainty::Uncertain
-                            && !self.valid_idempotency_declaration(&r.intent))
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
-                candidate_indices.sort_by_key(|&idx| records[idx].sequence);
-
-                if let Some(idx) = candidate_indices.into_iter().next() {
-                    if records[idx].attempt_count >= self.policy.max_attempts {
-                        // Unclaimed exhausted record (e.g. max_attempts == 0,
-                        // or a crash after claim-count with no live claim).
-                        records[idx].claim = None;
-                        records[idx].terminal = Some(TerminalInfo {
-                            code: "attempt_budget_exhausted",
-                            exhausted: true,
-                            kind: TerminalKind::BudgetExhausted,
-                        });
-                        sync_records(tx, &before, &records)?;
-                        continue;
-                    }
-                    records[idx].attempt_count += 1;
-                    let claim_token = format!(
-                        "{}#{}",
-                        records[idx].intent.operation_id, records[idx].attempt_count
-                    );
-                    records[idx].claim = Some(ClaimInfo {
-                        claim_token: claim_token.clone(),
-                        worker_id: worker_id.to_string(),
-                        expires_at_ms: lease_expires_at_ms,
-                        started: false,
-                    });
-                    records[idx].last_claim_worker = Some(worker_id.to_string());
-                    let claim = Claim {
-                        operation_id: records[idx].intent.operation_id.clone(),
-                        scope: records[idx].intent.scope.clone(),
-                        claim_token,
-                        attempt_number: records[idx].attempt_count,
-                        expires_at_ms: lease_expires_at_ms,
-                    };
-                    sync_records(tx, &before, &records)?;
-                    return Ok(ClaimTx::Claimed(Some(claim)));
-                }
-
-                if changed {
-                    sync_records(tx, &before, &records)?;
-                }
-                return Ok(ClaimTx::Claimed(None));
-            }
-            })
-            .map_err(|_| DeliveryError::Store)
+                })
+                .map_err(|_| DeliveryError::Store)
         })();
-        match result {
+        let output = match result {
             Ok(ClaimTx::Claimed(c)) => Ok(c),
             Ok(ClaimTx::StaleScope) => Err(DeliveryError::ScopeStale),
             Err(e) => Err(e),
+        };
+        if enabled {
+            match &output {
+                Ok(Some(claim)) => self.emit_delivery(
+                    EvidenceKind::Transition,
+                    "claimed",
+                    None,
+                    DeliveryPhase::Claimed,
+                    claim.scope.clone(),
+                    None,
+                    None,
+                    Self::claim_entity(
+                        &claim.operation_id,
+                        &claim.scope,
+                        &claim.claim_token,
+                        claim.attempt_number,
+                        Some(worker_id.to_string()),
+                    ),
+                ),
+                Err(error) => self.emit_error(DeliveryPhase::Claimed, None, scope, *error),
+                Ok(None) => {}
+            }
         }
+        output
     }
 
     /// Identity-bound claim (review 2C/2F): claim a *specified*
@@ -724,9 +1079,27 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         now_ms: i64,
         lease_expires_at_ms: i64,
     ) -> Result<Option<Claim>, DeliveryError> {
+        let enabled = self.diagnostic_enabled();
         if matches!(scope, RecordScope::Namespace { .. }) && !self.scope_is_current(scope) {
+            self.emit_error(
+                DeliveryPhase::Claimed,
+                Some(operation_id),
+                scope,
+                DeliveryError::ScopeStale,
+            );
             return Err(DeliveryError::ScopeStale);
         }
+        // Idempotent same-worker re-claims return the existing
+        // claim without a transition: remember its token so the
+        // post-claim emission below fires only on a new claim.
+        let pre_claim_token = if enabled {
+            self.inspect_full(operation_id, scope)
+                .ok()
+                .flatten()
+                .and_then(|r| r.claim.map(|c| c.claim_token))
+        } else {
+            None
+        };
         enum ClaimTx {
             Claimed(Option<Claim>),
             StaleScope,
@@ -741,10 +1114,9 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                     }
                     let before = tx.records();
                     let mut records = before.clone();
-                    let Some(idx) = records
-                        .iter()
-                        .position(|r| r.intent.operation_id == operation_id && &r.intent.scope == scope)
-                    else {
+                    let Some(idx) = records.iter().position(|r| {
+                        r.intent.operation_id == operation_id && &r.intent.scope == scope
+                    }) else {
                         return Ok(ClaimTx::Claimed(None));
                     };
                     // Same-worker live claim: idempotent return —
@@ -756,9 +1128,7 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                         if current.expires_at_ms > now_ms {
                             if current.worker_id == worker_id
                                 && records[idx].certainty == ExternalCertainty::Uncertain
-                                && !self.valid_idempotency_declaration(
-                                    &records[idx].intent.clone(),
-                                )
+                                && !self.valid_idempotency_declaration(&records[idx].intent.clone())
                             {
                                 return Ok(ClaimTx::Claimed(None));
                             }
@@ -829,11 +1199,40 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 })
                 .map_err(|_| DeliveryError::Store)
         })();
-        match result {
+        let output = match result {
             Ok(ClaimTx::Claimed(c)) => Ok(c),
             Ok(ClaimTx::StaleScope) => Err(DeliveryError::ScopeStale),
             Err(e) => Err(e),
+        };
+        if enabled {
+            match &output {
+                Ok(Some(claim))
+                    if pre_claim_token.as_deref() != Some(claim.claim_token.as_str()) =>
+                {
+                    self.emit_delivery(
+                        EvidenceKind::Transition,
+                        "claimed",
+                        None,
+                        DeliveryPhase::Claimed,
+                        claim.scope.clone(),
+                        None,
+                        None,
+                        Self::claim_entity(
+                            &claim.operation_id,
+                            &claim.scope,
+                            &claim.claim_token,
+                            claim.attempt_number,
+                            Some(worker_id.to_string()),
+                        ),
+                    )
+                }
+                Err(error) => {
+                    self.emit_error(DeliveryPhase::Claimed, Some(operation_id), scope, *error)
+                }
+                _ => {}
+            }
         }
+        output
     }
 
     /// Recover a live claim for this worker (review 2F §2):
@@ -847,7 +1246,7 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         worker_id: &str,
         now_ms: i64,
     ) -> Result<Option<RecoveredClaim>, DeliveryError> {
-        let record = self.inspect(operation_id, scope)?;
+        let record = self.inspect_full(operation_id, scope)?;
         Ok(match record {
             Some(rec) => match &rec.claim {
                 Some(c) if c.worker_id == worker_id && c.expires_at_ms > now_ms => {
@@ -878,7 +1277,9 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         claim: &Claim,
         _now_ms: i64,
     ) -> Result<ReleaseOutcome, DeliveryError> {
-        self.store
+        let enabled = self.diagnostic_enabled();
+        let result = self
+            .store
             .transact(|tx| {
                 let before = tx.records();
                 let mut records = before.clone();
@@ -886,7 +1287,10 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 else {
                     return Ok(ReleaseOutcome::ClaimLost);
                 };
-                if record.completed || record.terminal.is_some() || record.user_actionable_code.is_some() {
+                if record.completed
+                    || record.terminal.is_some()
+                    || record.user_actionable_code.is_some()
+                {
                     return Ok(ReleaseOutcome::ClaimLost);
                 }
                 let Some(current) = &record.claim else {
@@ -907,7 +1311,38 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 sync_records(tx, &before, &records)?;
                 Ok(outcome)
             })
-            .map_err(|_| DeliveryError::Store)
+            .map_err(|_| DeliveryError::Store);
+        if enabled {
+            let (reason_code, outcome, certainty) = match &result {
+                Ok(ReleaseOutcome::ReleasedRefunded) => {
+                    ("released_refunded", DiagnosticOutcome::Succeeded, None)
+                }
+                Ok(ReleaseOutcome::ReleasedUncertain) => (
+                    "released_uncertain",
+                    DiagnosticOutcome::Deferred,
+                    Some(ExternalCertainty::Uncertain),
+                ),
+                Ok(ReleaseOutcome::ClaimLost) => ("claim_lost", DiagnosticOutcome::Rejected, None),
+                Err(error) => (error.code(), DiagnosticOutcome::Failed, None),
+            };
+            self.emit_delivery(
+                EvidenceKind::Outcome,
+                reason_code,
+                Some(outcome),
+                DeliveryPhase::Released,
+                claim.scope.clone(),
+                certainty,
+                None,
+                Self::claim_entity(
+                    &claim.operation_id,
+                    &claim.scope,
+                    &claim.claim_token,
+                    claim.attempt_number,
+                    None,
+                ),
+            );
+        }
+        result
     }
 
     /// Reconcile an uncertain started execution from bound external
@@ -917,20 +1352,32 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
     /// `StillUncertain` never mutates. Stale generation or
     /// pre-uncertainty observations are rejected; replay of the
     /// same `evidence_ref` is idempotent.
-    pub fn reconcile_started(&self, evidence: &StartedEvidence) -> Result<ReconcileOutcome, DeliveryError> {
+    pub fn reconcile_started(
+        &self,
+        evidence: &StartedEvidence,
+    ) -> Result<ReconcileOutcome, DeliveryError> {
+        let enabled = self.diagnostic_enabled();
         if evidence.outcome == ExternalOutcome::NotApplied
             && !matches!(evidence.source, EvidenceSource::DownstreamStatus { .. })
         {
+            self.emit_error(
+                DeliveryPhase::Reconciled,
+                Some(&evidence.operation_id),
+                &evidence.scope,
+                DeliveryError::InvalidEvidence,
+            );
             return Err(DeliveryError::InvalidEvidence);
         }
-        self.store
+        let result = self
+            .store
             .transact(|tx| {
                 let before = tx.records();
                 let mut records = before.clone();
                 let op_matches = records
                     .iter()
                     .any(|r| r.intent.operation_id == evidence.operation_id);
-                let Some(record) = find_record_mut(&mut records, &evidence.operation_id, &evidence.scope)
+                let Some(record) =
+                    find_record_mut(&mut records, &evidence.operation_id, &evidence.scope)
                 else {
                     return Ok(if op_matches {
                         ReconcileOutcome::ScopeMismatch
@@ -938,7 +1385,9 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                         ReconcileOutcome::UnknownOperation
                     });
                 };
-                if record.last_reconcile_evidence_ref.as_deref() == Some(evidence.evidence_ref.as_str()) {
+                if record.last_reconcile_evidence_ref.as_deref()
+                    == Some(evidence.evidence_ref.as_str())
+                {
                     return Ok(ReconcileOutcome::AlreadyReconciled);
                 }
                 if record.certainty == ExternalCertainty::CertainNotApplied
@@ -1016,7 +1465,72 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                     }
                 }
             })
-            .map_err(|_| DeliveryError::Store)
+            .map_err(|_| DeliveryError::Store);
+        if enabled {
+            let worker_id = match &evidence.source {
+                EvidenceSource::ExecutorReport { worker_id } => Some(worker_id.clone()),
+                _ => None,
+            };
+            let (reason_code, outcome, certainty) = match &result {
+                Ok(ReconcileOutcome::ReconciledCompleted) => (
+                    "reconciled_completed",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::CertainApplied),
+                ),
+                Ok(ReconcileOutcome::ReconciledNotApplied) => (
+                    "reconciled_not_applied",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::CertainNotApplied),
+                ),
+                Ok(ReconcileOutcome::StillUncertain) => (
+                    "still_uncertain",
+                    DiagnosticOutcome::Deferred,
+                    Some(ExternalCertainty::Uncertain),
+                ),
+                Ok(ReconcileOutcome::AlreadyReconciled) => {
+                    ("already_reconciled", DiagnosticOutcome::Succeeded, None)
+                }
+                Ok(ReconcileOutcome::SourceMismatch) => {
+                    ("source_mismatch", DiagnosticOutcome::Rejected, None)
+                }
+                Ok(ReconcileOutcome::ContradictoryEvidence) => (
+                    "contradictory_evidence",
+                    DiagnosticOutcome::Rejected,
+                    Some(ExternalCertainty::CertainNotApplied),
+                ),
+                Ok(ReconcileOutcome::StaleEvidence) => (
+                    "stale_evidence",
+                    DiagnosticOutcome::StaleIgnored,
+                    Some(ExternalCertainty::Uncertain),
+                ),
+                Ok(ReconcileOutcome::NotUncertain) => {
+                    ("not_uncertain", DiagnosticOutcome::Rejected, None)
+                }
+                Ok(ReconcileOutcome::ScopeMismatch) => {
+                    ("scope_mismatch", DiagnosticOutcome::Rejected, None)
+                }
+                Ok(ReconcileOutcome::UnknownOperation) => {
+                    ("unknown_operation", DiagnosticOutcome::Rejected, None)
+                }
+                Err(error) => (error.code(), DiagnosticOutcome::Failed, None),
+            };
+            self.emit_delivery(
+                EvidenceKind::Outcome,
+                reason_code,
+                Some(outcome),
+                DeliveryPhase::Reconciled,
+                evidence.scope.clone(),
+                certainty,
+                None,
+                EntityRef {
+                    operation_id: Some(evidence.operation_id.clone()),
+                    scope: Self::scope_entity(&evidence.scope),
+                    worker_id,
+                    ..Default::default()
+                },
+            );
+        }
+        result
     }
 
     /// Run one claimed attempt. The transport callback is invoked
@@ -1072,6 +1586,112 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
     where
         F: FnOnce(&DeliveryIntent) -> TransportOutcome,
     {
+        let result = self.attempt_inner_impl(claim, now_ms, transport, check_scope_now);
+        if self.diagnostic_enabled() {
+            let (reason_code, outcome, certainty, terminal_kind) = match &result {
+                Ok(AttemptOutcome::Completed) => (
+                    "completed",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::CertainApplied),
+                    None,
+                ),
+                Ok(AttemptOutcome::AlreadyCompleted) => (
+                    "already_completed",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::CertainApplied),
+                    None,
+                ),
+                Ok(AttemptOutcome::ProgressRecorded) => (
+                    "progress",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::Uncertain),
+                    None,
+                ),
+                Ok(AttemptOutcome::RetryScheduled) => (
+                    "retry_scheduled",
+                    DiagnosticOutcome::Deferred,
+                    Some(ExternalCertainty::Uncertain),
+                    None,
+                ),
+                Ok(AttemptOutcome::Terminal) => {
+                    match self.inspect_full(&claim.operation_id, &claim.scope) {
+                        Ok(Some(record)) => match record.terminal {
+                            Some(info) => (
+                                info.code,
+                                DiagnosticOutcome::Failed,
+                                Some(record.certainty),
+                                Some(info.kind),
+                            ),
+                            None => (
+                                "terminal",
+                                DiagnosticOutcome::Failed,
+                                Some(record.certainty),
+                                None,
+                            ),
+                        },
+                        _ => ("terminal", DiagnosticOutcome::Failed, None, None),
+                    }
+                }
+                Ok(AttemptOutcome::UserActionablePaused) => (
+                    "user_actionable",
+                    DiagnosticOutcome::Deferred,
+                    Some(ExternalCertainty::Uncertain),
+                    None,
+                ),
+                Ok(AttemptOutcome::StartedUncertain) => (
+                    "started_uncertain",
+                    DiagnosticOutcome::Rejected,
+                    Some(ExternalCertainty::Uncertain),
+                    None,
+                ),
+                Ok(AttemptOutcome::StaleAttemptIgnored) => (
+                    "stale_attempt_ignored",
+                    DiagnosticOutcome::StaleIgnored,
+                    None,
+                    None,
+                ),
+                Ok(AttemptOutcome::ClaimLost) => {
+                    ("claim_lost", DiagnosticOutcome::Rejected, None, None)
+                }
+                Ok(AttemptOutcome::ScopeStale) => {
+                    ("scope_stale", DiagnosticOutcome::Rejected, None, None)
+                }
+                Ok(AttemptOutcome::UnknownOperation) => {
+                    ("unknown_operation", DiagnosticOutcome::Rejected, None, None)
+                }
+                Err(error) => (error.code(), DiagnosticOutcome::Failed, None, None),
+            };
+            self.emit_delivery(
+                EvidenceKind::Outcome,
+                reason_code,
+                Some(outcome),
+                DeliveryPhase::Finished,
+                claim.scope.clone(),
+                certainty,
+                terminal_kind,
+                Self::claim_entity(
+                    &claim.operation_id,
+                    &claim.scope,
+                    &claim.claim_token,
+                    claim.attempt_number,
+                    None,
+                ),
+            );
+        }
+        result
+    }
+
+    fn attempt_inner_impl<F>(
+        &self,
+        claim: &Claim,
+        now_ms: i64,
+        transport: F,
+        check_scope_now: bool,
+    ) -> Result<AttemptOutcome, DeliveryError>
+    where
+        F: FnOnce(&DeliveryIntent) -> TransportOutcome,
+    {
+        let enabled = self.diagnostic_enabled();
         if check_scope_now
             && matches!(claim.scope, RecordScope::Namespace { .. })
             && !self.scope_is_current(&claim.scope)
@@ -1081,7 +1701,7 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
 
         // Pre-send fencing check (claim token + lease only — scope
         // currency is the caller's guard, per §5.6.2).
-        let precheck = self.inspect(&claim.operation_id, &claim.scope)?;
+        let precheck = self.inspect_full(&claim.operation_id, &claim.scope)?;
         let Some(record) = precheck else {
             return Ok(AttemptOutcome::UnknownOperation);
         };
@@ -1093,6 +1713,11 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 if current.claim_token == claim.claim_token && current.expires_at_ms > now_ms => {}
             _ => return Ok(AttemptOutcome::ClaimLost),
         }
+        let started_worker = if enabled {
+            record.claim.as_ref().map(|c| c.worker_id.clone())
+        } else {
+            None
+        };
 
         // Persisted started marker (review 2F §5): a separate tx
         // between fence precheck and transport. Already-started
@@ -1126,7 +1751,28 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
             Ok(MarkOutcome::StartedNow)
         });
         match mark {
-            Ok(MarkOutcome::StartedNow) => {}
+            Ok(MarkOutcome::StartedNow) => {
+                // Mark transaction committed: transport has not run
+                // yet and no locks are held by this coordinator.
+                if enabled {
+                    self.emit_delivery(
+                        EvidenceKind::Transition,
+                        "started",
+                        None,
+                        DeliveryPhase::Started,
+                        claim.scope.clone(),
+                        Some(ExternalCertainty::Uncertain),
+                        None,
+                        Self::claim_entity(
+                            &claim.operation_id,
+                            &claim.scope,
+                            &claim.claim_token,
+                            claim.attempt_number,
+                            started_worker,
+                        ),
+                    );
+                }
+            }
             Ok(MarkOutcome::AlreadyStarted) => return Ok(AttemptOutcome::StartedUncertain),
             Ok(MarkOutcome::ClaimLost) => return Ok(AttemptOutcome::ClaimLost),
             Err(()) => return Err(DeliveryError::Store),
@@ -1272,7 +1918,9 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         scope: &RecordScope,
         evidence: CompletionEvidence,
     ) -> Result<CompletionOutcome, DeliveryError> {
-        self.store
+        let enabled = self.diagnostic_enabled();
+        let result = self
+            .store
             .transact(|tx| {
                 let before = tx.records();
                 let mut records = before.clone();
@@ -1316,7 +1964,48 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 sync_records(tx, &before, &records)?;
                 Ok(CompletionOutcome::Recorded)
             })
-            .map_err(|_| DeliveryError::Store)
+            .map_err(|_| DeliveryError::Store);
+        if enabled {
+            let (reason_code, outcome, certainty) = match &result {
+                Ok(CompletionOutcome::Recorded) => (
+                    "recorded",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::CertainApplied),
+                ),
+                Ok(CompletionOutcome::AlreadyCompleted) => (
+                    "already_completed",
+                    DiagnosticOutcome::Succeeded,
+                    Some(ExternalCertainty::CertainApplied),
+                ),
+                Ok(CompletionOutcome::ContradictoryCertainty) => (
+                    "contradictory_certainty",
+                    DiagnosticOutcome::Rejected,
+                    Some(ExternalCertainty::CertainNotApplied),
+                ),
+                Ok(CompletionOutcome::UnknownOperation) => {
+                    ("unknown_operation", DiagnosticOutcome::Rejected, None)
+                }
+                Ok(CompletionOutcome::ScopeMismatch) => {
+                    ("scope_mismatch", DiagnosticOutcome::Rejected, None)
+                }
+                Err(error) => (error.code(), DiagnosticOutcome::Failed, None),
+            };
+            self.emit_delivery(
+                EvidenceKind::Outcome,
+                reason_code,
+                Some(outcome),
+                DeliveryPhase::Finished,
+                scope.clone(),
+                certainty,
+                None,
+                EntityRef {
+                    operation_id: Some(operation_id.to_string()),
+                    scope: Self::scope_entity(scope),
+                    ..Default::default()
+                },
+            );
+        }
+        result
     }
 
     /// Resume a user-actionable-paused record after the host remedy.
@@ -1326,7 +2015,9 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         scope: &RecordScope,
         next_attempt_at_ms: i64,
     ) -> Result<bool, DeliveryError> {
-        self.store
+        let enabled = self.diagnostic_enabled();
+        let result = self
+            .store
             .transact(|tx| {
                 let before = tx.records();
                 let mut records = before.clone();
@@ -1341,7 +2032,30 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 sync_records(tx, &before, &records)?;
                 Ok(true)
             })
-            .map_err(|_| DeliveryError::Store)
+            .map_err(|_| DeliveryError::Store);
+        if enabled {
+            match &result {
+                Ok(true) => self.emit_delivery(
+                    EvidenceKind::Transition,
+                    "resumed",
+                    Some(DiagnosticOutcome::Succeeded),
+                    DeliveryPhase::Resumed,
+                    scope.clone(),
+                    None,
+                    None,
+                    EntityRef {
+                        operation_id: Some(operation_id.to_string()),
+                        scope: Self::scope_entity(scope),
+                        ..Default::default()
+                    },
+                ),
+                Err(error) => {
+                    self.emit_error(DeliveryPhase::Resumed, Some(operation_id), scope, *error)
+                }
+                Ok(false) => {}
+            }
+        }
+        result
     }
 
     /// Remove a completed record at the host's retention horizon.
@@ -1351,7 +2065,9 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
         operation_id: &str,
         scope: &RecordScope,
     ) -> Result<bool, DeliveryError> {
-        self.store
+        let enabled = self.diagnostic_enabled();
+        let result = self
+            .store
             .transact(|tx| {
                 let exists_completed = tx.records().iter().any(|r| {
                     r.intent.operation_id == operation_id && &r.intent.scope == scope && r.completed
@@ -1362,7 +2078,30 @@ impl<'a, S: DeliveryStore> DeliveryCoordinator<'a, S> {
                 tx.remove(operation_id, scope)?;
                 Ok(true)
             })
-            .map_err(|_| DeliveryError::Store)
+            .map_err(|_| DeliveryError::Store);
+        if enabled {
+            match &result {
+                Ok(true) => self.emit_delivery(
+                    EvidenceKind::Transition,
+                    "purged",
+                    Some(DiagnosticOutcome::Succeeded),
+                    DeliveryPhase::Purged,
+                    scope.clone(),
+                    None,
+                    None,
+                    EntityRef {
+                        operation_id: Some(operation_id.to_string()),
+                        scope: Self::scope_entity(scope),
+                        ..Default::default()
+                    },
+                ),
+                Err(error) => {
+                    self.emit_error(DeliveryPhase::Purged, Some(operation_id), scope, *error)
+                }
+                Ok(false) => {}
+            }
+        }
+        result
     }
 }
 

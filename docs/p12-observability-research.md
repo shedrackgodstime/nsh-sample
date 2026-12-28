@@ -1,6 +1,7 @@
 # P-12 Research: Blind Testing / Low Development Observability
 
 Status: research note (no solution chosen). Scope: reusable Rust apps built on `app-model` (not app-specific).
+M9 consolidation (embedded-library investigation, provisional): [`module9-diagnostics-contract.md`](module9-diagnostics-contract.md).
 
 Problem (from `docs/PROBLEMS.md` P-12): behavior changes are hard to understand/reproduce/localize without guess-run-rebuild loops. Needed properties: observable execution, inspectable state, deterministic reproduction, failure localization, fast feedback, runtime "why" introspection.
 

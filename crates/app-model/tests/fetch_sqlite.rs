@@ -281,6 +281,7 @@ fn planner_registration_survives_sqlite_reopen() {
             },
             blob_store: None,
             host_finisher: None,
+            fetch_policy: None,
         };
         let planner = Planner::new(coord.clone(), plan.clone(), life.clone(), config).expect("planner");
         planner.register(registration(&id)).unwrap();
@@ -444,6 +445,7 @@ fn sqlite_planner_config(
         },
         blob_store: blob,
         host_finisher: None,
+        fetch_policy: None,
     }
 }
 
@@ -498,7 +500,7 @@ fn planner_end_to_end_over_sqlite_real_query() {
         assert!(planner.notify_trigger(&id, &TriggerKind::Manual).unwrap());
         planner.turn().unwrap();
         assert_eq!(
-            coord.work(&work_id).unwrap().expect("work").state,
+            coord.inspect_work(&work_id).unwrap().value.expect("work").state,
             WorkState::ResolvedCompleted,
             "real query load over SQLite plan store satisfies the finisher"
         );

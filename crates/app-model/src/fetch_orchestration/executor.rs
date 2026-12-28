@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::delivery::StartedReclaimPolicy;
-use crate::lifecycle::{DelegationState, DelegatedExecutor, LifecycleError, WorkRecord};
+use crate::lifecycle::{DelegatedExecutor, DelegationState, LifecycleError, WorkRecord};
 
 use super::plan_store::{PlanError, PlanStore, PlanTx};
 use super::types::{EpisodeKey, SessionRecord, SessionState};
@@ -116,10 +116,7 @@ impl<S: PlanStore + Send + Sync> DelegatedExecutor for SessionDelegatedAdapter<S
             .map(|s| format!("{}:{}", s.session_id, s.session_generation))
     }
 
-    fn intent_policy(
-        &self,
-        work: &WorkRecord,
-    ) -> Result<StartedReclaimPolicy, LifecycleError> {
+    fn intent_policy(&self, work: &WorkRecord) -> Result<StartedReclaimPolicy, LifecycleError> {
         // Read from the durable RegistrationRecord.definition via
         // the works ledger, never from the caller (§7.3/C14).
         let episode: Option<EpisodeKey> = self
@@ -135,23 +132,20 @@ impl<S: PlanStore + Send + Sync> DelegatedExecutor for SessionDelegatedAdapter<S
         let Some(episode) = episode else {
             return Ok(StartedReclaimPolicy::RetainUncertain);
         };
-        let reg = self
-            .plan_store
-            .transact(|tx| {
-                Ok(tx
-                    .registrations()
-                    .into_iter()
-                    .find(|r| r.identity == episode.identity && r.episode_nonce == episode.nonce))
-            })
-            .map_err(|_| LifecycleError::Store)?
-            .ok_or(LifecycleError::UnknownDefinition)?;
+        let reg =
+            self.plan_store
+                .transact(|tx| {
+                    Ok(tx.registrations().into_iter().find(|r| {
+                        r.identity == episode.identity && r.episode_nonce == episode.nonce
+                    }))
+                })
+                .map_err(|_| LifecycleError::Store)?
+                .ok_or(LifecycleError::UnknownDefinition)?;
         Ok(match &reg.definition.started_reclaim {
-            Some((authority_id, declaration_version)) => {
-                StartedReclaimPolicy::IdempotentDeclared {
-                    authority_id: authority_id.clone(),
-                    declaration_version: *declaration_version,
-                }
-            }
+            Some((authority_id, declaration_version)) => StartedReclaimPolicy::IdempotentDeclared {
+                authority_id: authority_id.clone(),
+                declaration_version: *declaration_version,
+            },
             None => StartedReclaimPolicy::RetainUncertain,
         })
     }

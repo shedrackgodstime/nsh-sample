@@ -93,11 +93,7 @@ pub trait ComposedTx {
     /// head's owner epoch to `owner_epoch` when non-zero (the
     /// switching instance thereby claims ownership). Returns the
     /// new generation. `namespace: None` marks the head unscoped.
-    fn advance_scope(
-        &mut self,
-        namespace: Option<String>,
-        owner_epoch: u64,
-    ) -> Result<u64, ()>;
+    fn advance_scope(&mut self, namespace: Option<String>, owner_epoch: u64) -> Result<u64, ()>;
 
     /// Receipt lookup by scoped operation id.
     fn receipt(&self, operation_id: &str) -> Option<Receipt>;
@@ -115,11 +111,7 @@ pub trait ComposedTx {
 
     /// Replace/insert/delete delivery records (Delivery sync step).
     fn delivery_replace(&mut self, record: StoredRecord) -> Result<(), ()>;
-    fn delivery_remove(
-        &mut self,
-        operation_id: &str,
-        scope: &RecordScope,
-    ) -> Result<(), ()>;
+    fn delivery_remove(&mut self, operation_id: &str, scope: &RecordScope) -> Result<(), ()>;
 
     /// Domain row read/write through the transaction (host tables).
     fn domain_get(&self, key: &str) -> Option<String>;

@@ -16,6 +16,11 @@ use crate::delivery::{
     AttemptOutcome, Claim, DeliveryCoordinator, DeliveryIntent, DeliveryPolicy, DeliveryStore,
     RecordScope, StoredRecord, TransportOutcome,
 };
+use crate::diagnostics::{
+    CompositionEvidence, CompositionPhase, Consistency, DiagnosticsHandle, EntityRef,
+    EvidenceDetail, EvidenceKind, EvidenceRecord, InspectionError, InspectionResult, Level,
+    Module as DiagnosticModule, Outcome as DiagnosticOutcome, ScopeEntity,
+};
 use crate::query::{ChangeBus, QueryManager};
 use crate::readiness::{DataAvailability, ReadinessCoordinator, ScopeToken};
 
@@ -48,10 +53,7 @@ impl Gate {
                     return GateGuard { gate: self };
                 }
                 Some(_) => {
-                    g = self
-                        .released
-                        .wait(g)
-                        .unwrap_or_else(|e| e.into_inner());
+                    g = self.released.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
                 None => {
                     *g = (Some(me), 1);
@@ -164,7 +166,7 @@ impl ScopeHandle {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionError {
     /// A scope transition is already in progress (nested call from a
     /// listener during dispatch, or a concurrent transition). The
@@ -174,6 +176,17 @@ pub enum TransitionError {
     EmptyNamespace,
     /// Store failure during the transition transaction.
     Store,
+}
+
+impl TransitionError {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(self) -> &'static str {
+        match self {
+            TransitionError::TransitionInProgress => "transition_in_progress",
+            TransitionError::EmptyNamespace => "empty_namespace",
+            TransitionError::Store => "store",
+        }
+    }
 }
 
 /// One coherent remote bootstrap snapshot (§6.2).
@@ -193,6 +206,19 @@ pub enum BootstrapOutcome {
     DroppedStale,
     DroppedMismatch,
     Failed,
+}
+
+impl BootstrapOutcome {
+    pub fn code(self) -> &'static str {
+        match self {
+            BootstrapOutcome::Ready => "ready",
+            BootstrapOutcome::Degraded => "degraded",
+            BootstrapOutcome::Blocked => "blocked",
+            BootstrapOutcome::DroppedStale => "dropped_stale",
+            BootstrapOutcome::DroppedMismatch => "dropped_mismatch",
+            BootstrapOutcome::Failed => "failed",
+        }
+    }
 }
 
 /// Opaque token proving `begin_bootstrap` ran. Prevents skipping the
@@ -227,6 +253,7 @@ where
     stamped_generation: Mutex<u64>,
     /// True for the whole duration of a transition incl. dispatch.
     transitioning: Mutex<bool>,
+    diagnostics: Mutex<Option<DiagnosticsHandle>>,
 }
 
 impl<S, Q, K> Composition<S, Q, K>
@@ -252,8 +279,9 @@ where
         // M3): construction never silently degrades to unfenced
         // epoch 0. A store that cannot transact here cannot host a
         // spine — fail at construction, not at first command.
-        let owner_epoch = CompositionStore::transact(&*store, |tx| tx.claim_owner_epoch())
-            .expect("composition owner-epoch claim failed: store must durably implement claim_owner_epoch");
+        let owner_epoch = CompositionStore::transact(&*store, |tx| tx.claim_owner_epoch()).expect(
+            "composition owner-epoch claim failed: store must durably implement claim_owner_epoch",
+        );
         let mut readiness = ReadinessCoordinator::new();
         if let Ok(head) = store.scope_head() {
             if let (Some(ns), generation) = (&head.namespace, head.generation) {
@@ -272,6 +300,62 @@ where
             owner_epoch,
             stamped_generation: Mutex::new(0),
             transitioning: Mutex::new(false),
+            diagnostics: Mutex::new(None),
+        }
+    }
+
+    /// Attach the shared Module 9 diagnostic handle and propagate
+    /// it to the query manager (one session for every producer;
+    /// per-call delivery coordinators receive it from here too).
+    /// Construction itself emits nothing: the handle can only be
+    /// attached after construction.
+    pub fn set_diagnostics(&self, handle: DiagnosticsHandle) {
+        *lock(&self.diagnostics) = Some(handle.clone());
+        self.queries.set_diagnostics(handle);
+    }
+
+    fn diagnostic_handle(&self) -> Option<DiagnosticsHandle> {
+        lock(&self.diagnostics).clone()
+    }
+
+    fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic_handle()
+            .is_some_and(|handle| handle.enabled_for(Level::Light))
+    }
+
+    fn emit_composition(
+        &self,
+        kind: EvidenceKind,
+        reason_code: &'static str,
+        outcome: Option<DiagnosticOutcome>,
+        evidence: CompositionEvidence,
+        entity: EntityRef,
+    ) {
+        if let Some(handle) = self.diagnostic_handle() {
+            if !handle.enabled_for(Level::Light) {
+                return;
+            }
+            let mut record = EvidenceRecord::new(
+                DiagnosticModule::Composition,
+                kind,
+                reason_code,
+                EvidenceDetail::Composition(evidence),
+            )
+            .with_entity(entity);
+            if let Some(outcome) = outcome {
+                record = record.with_outcome(outcome);
+            }
+            handle.record(record);
+        }
+    }
+
+    fn handle_entity(handle: &ScopeHandle) -> EntityRef {
+        EntityRef {
+            scope: Some(ScopeEntity {
+                namespace: handle.namespace.clone(),
+                generation: handle.durable_generation,
+            }),
+            ..Default::default()
         }
     }
 
@@ -321,6 +405,35 @@ where
 
     pub fn readiness_snapshot(&self) -> crate::readiness::ReadinessSnapshot {
         lock(&self.readiness).snapshot().clone()
+    }
+
+    /// Labelled readiness inspection (Module 9 §7): watermark is
+    /// captured from the shared handle **before** the readiness
+    /// locked read, so `at_seq` bounds what the value may
+    /// reflect. Unwired compositions report `None`, never an
+    /// invented sequence.
+    pub fn inspect_readiness(&self) -> InspectionResult<crate::readiness::ReadinessSnapshot> {
+        let watermark = self.diagnostic_handle().map(|h| h.watermark());
+        let value = lock(&self.readiness).snapshot().clone();
+        InspectionResult::new(value, Consistency::PerModuleAtomic, watermark)
+    }
+
+    /// Labelled durable-head inspection: the port’s
+    /// `scope_head` is a direct single-row read outside a
+    /// transaction, so the honest class is `PerModuleAtomic`
+    /// (one coherent head row as read by the adapter), never
+    /// `WithinTx`. Store failure is a typed `InspectionError`,
+    /// never an empty/default head.
+    pub fn inspect_head(&self) -> Result<InspectionResult<ScopeHead>, InspectionError> {
+        let watermark = self.diagnostic_handle().map(|h| h.watermark());
+        match self.store.scope_head() {
+            Ok(head) => Ok(InspectionResult::new(
+                head,
+                Consistency::PerModuleAtomic,
+                watermark,
+            )),
+            Err(()) => Err(InspectionError::new(DiagnosticModule::Composition, "store")),
+        }
     }
 
     pub fn durable_head(&self) -> Result<ScopeHead, ()> {
@@ -387,6 +500,23 @@ where
             }
         };
         self.apply_scoped_reset(&mut transition, generation);
+        if self.diagnostic_enabled() {
+            let mut evidence = CompositionEvidence::new(CompositionPhase::ScopeAdopted);
+            evidence.generation = Some(generation);
+            self.emit_composition(
+                EvidenceKind::Transition,
+                "scope_adopted",
+                Some(DiagnosticOutcome::Succeeded),
+                evidence,
+                EntityRef {
+                    scope: Some(ScopeEntity {
+                        namespace: ns.clone(),
+                        generation,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
         Some(ScopeHandle {
             namespace: ns,
             durable_generation: generation,
@@ -412,12 +542,34 @@ where
     /// instance in the same transaction. Delivery records of an
     /// adopted scope therefore stay claimable.
     pub fn begin_scope(&self, namespace: &str) -> Result<ScopeHandle, TransitionError> {
+        let enabled = self.diagnostic_enabled();
         if namespace.trim().is_empty() {
+            if enabled {
+                self.emit_composition(
+                    EvidenceKind::GateRejected,
+                    TransitionError::EmptyNamespace.code(),
+                    Some(DiagnosticOutcome::Rejected),
+                    CompositionEvidence::new(CompositionPhase::ScopeBegun),
+                    EntityRef::default(),
+                );
+            }
             return Err(TransitionError::EmptyNamespace);
         }
-        let mut transition = self
-            .try_begin_transition()
-            .ok_or(TransitionError::TransitionInProgress)?;
+        let mut transition = match self.try_begin_transition() {
+            Some(transition) => transition,
+            None => {
+                if enabled {
+                    self.emit_composition(
+                        EvidenceKind::GateRejected,
+                        TransitionError::TransitionInProgress.code(),
+                        Some(DiagnosticOutcome::Rejected),
+                        CompositionEvidence::new(CompositionPhase::ScopeBegun),
+                        EntityRef::default(),
+                    );
+                }
+                return Err(TransitionError::TransitionInProgress);
+            }
+        };
         // Adoption fast path: head already this namespace, this
         // instance owns the epoch, readiness seeded (restart flow).
         if let Ok(head) = self.store.scope_head() {
@@ -432,8 +584,27 @@ where
                         .unwrap_or(false)
                 };
                 if seeded {
+                    let mut adopted_applied = false;
                     if *lock(&self.stamped_generation) != head.generation {
                         self.apply_scoped_reset(&mut transition, head.generation);
+                        adopted_applied = true;
+                    }
+                    if adopted_applied && enabled {
+                        let mut evidence = CompositionEvidence::new(CompositionPhase::ScopeAdopted);
+                        evidence.generation = Some(head.generation);
+                        self.emit_composition(
+                            EvidenceKind::Transition,
+                            "scope_adopted",
+                            Some(DiagnosticOutcome::Succeeded),
+                            evidence,
+                            EntityRef {
+                                scope: Some(ScopeEntity {
+                                    namespace: namespace.to_string(),
+                                    generation: head.generation,
+                                }),
+                                ..Default::default()
+                            },
+                        );
                     }
                     let token = lock(&self.readiness)
                         .current_scope()
@@ -448,14 +619,57 @@ where
                 }
             }
         }
-        let generation = CompositionStore::transact(&*self.store, |tx| {
+        let generation = match CompositionStore::transact(&*self.store, |tx| {
             tx.advance_scope(Some(namespace.to_string()), self.owner_epoch)
-        })
-        .map_err(|_| TransitionError::Store)?;
+        }) {
+            Ok(generation) => generation,
+            Err(()) => {
+                if enabled {
+                    self.emit_composition(
+                        EvidenceKind::Outcome,
+                        TransitionError::Store.code(),
+                        Some(DiagnosticOutcome::Failed),
+                        CompositionEvidence::new(CompositionPhase::ScopeBegun),
+                        EntityRef::default(),
+                    );
+                }
+                return Err(TransitionError::Store);
+            }
+        };
         let readiness_token =
-            lock(&self.readiness).rehydrate_scope(namespace.to_string(), generation)
-                .ok_or(TransitionError::Store)?;
+            match lock(&self.readiness).rehydrate_scope(namespace.to_string(), generation) {
+                Some(token) => token,
+                None => {
+                    if enabled {
+                        self.emit_composition(
+                            EvidenceKind::Outcome,
+                            TransitionError::Store.code(),
+                            Some(DiagnosticOutcome::Failed),
+                            CompositionEvidence::new(CompositionPhase::ScopeBegun),
+                            EntityRef::default(),
+                        );
+                    }
+                    return Err(TransitionError::Store);
+                }
+            };
         self.apply_scoped_reset(&mut transition, generation);
+        if enabled {
+            let mut evidence = CompositionEvidence::new(CompositionPhase::ScopeBegun);
+            evidence.generation = Some(generation);
+            self.emit_composition(
+                EvidenceKind::Transition,
+                "scope_begun",
+                Some(DiagnosticOutcome::Succeeded),
+                evidence,
+                EntityRef {
+                    scope: Some(ScopeEntity {
+                        namespace: namespace.to_string(),
+                        generation,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
         Ok(ScopeHandle {
             namespace: namespace.to_string(),
             durable_generation: generation,
@@ -468,15 +682,52 @@ where
     /// claims the owner epoch for this instance in the advance
     /// transaction.
     pub fn clear_scope(&self) -> Result<(), TransitionError> {
-        let mut transition = self
-            .try_begin_transition()
-            .ok_or(TransitionError::TransitionInProgress)?;
-        let generation = CompositionStore::transact(&*self.store, |tx| {
+        let enabled = self.diagnostic_enabled();
+        let mut transition = match self.try_begin_transition() {
+            Some(transition) => transition,
+            None => {
+                if enabled {
+                    self.emit_composition(
+                        EvidenceKind::GateRejected,
+                        TransitionError::TransitionInProgress.code(),
+                        Some(DiagnosticOutcome::Rejected),
+                        CompositionEvidence::new(CompositionPhase::ScopeCleared),
+                        EntityRef::default(),
+                    );
+                }
+                return Err(TransitionError::TransitionInProgress);
+            }
+        };
+        let generation = match CompositionStore::transact(&*self.store, |tx| {
             tx.advance_scope(None, self.owner_epoch)
-        })
-        .map_err(|_| TransitionError::Store)?;
+        }) {
+            Ok(generation) => generation,
+            Err(()) => {
+                if enabled {
+                    self.emit_composition(
+                        EvidenceKind::Outcome,
+                        TransitionError::Store.code(),
+                        Some(DiagnosticOutcome::Failed),
+                        CompositionEvidence::new(CompositionPhase::ScopeCleared),
+                        EntityRef::default(),
+                    );
+                }
+                return Err(TransitionError::Store);
+            }
+        };
         lock(&self.readiness).clear_scope();
         self.apply_scoped_reset(&mut transition, generation);
+        if enabled {
+            let mut evidence = CompositionEvidence::new(CompositionPhase::ScopeCleared);
+            evidence.generation = Some(generation);
+            self.emit_composition(
+                EvidenceKind::Transition,
+                "scope_cleared",
+                Some(DiagnosticOutcome::Succeeded),
+                evidence,
+                EntityRef::default(),
+            );
+        }
         Ok(())
     }
 
@@ -515,6 +766,17 @@ where
             self.head_is_handle(handle)
         };
         if !allowed {
+            if self.diagnostic_enabled() {
+                let mut evidence = CompositionEvidence::new(CompositionPhase::Published);
+                evidence.generation = Some(handle.durable_generation);
+                self.emit_composition(
+                    EvidenceKind::GateRejected,
+                    "suppressed_stale_scope",
+                    Some(DiagnosticOutcome::Rejected),
+                    evidence,
+                    Self::handle_entity(handle),
+                );
+            }
             return false;
         }
         self.bus.publish(keys);
@@ -536,7 +798,17 @@ where
         C: Command<Tx = <S as CompositionStore>::Tx, Key = K>,
     {
         let id = command.id();
+        let enabled = self.diagnostic_enabled();
         if canonical_request.trim().is_empty() {
+            if enabled {
+                self.emit_composition(
+                    EvidenceKind::GateRejected,
+                    "empty_request_fingerprint",
+                    Some(DiagnosticOutcome::Rejected),
+                    CompositionEvidence::new(CompositionPhase::Executed),
+                    Self::handle_entity(handle),
+                );
+            }
             return CommandOutcome::Rejected(Rejection {
                 command: id,
                 kind: RejectionKind::Preconditions,
@@ -544,10 +816,28 @@ where
             });
         }
         if let Err(rejection) = command.validate(input) {
+            if enabled {
+                self.emit_composition(
+                    EvidenceKind::GateRejected,
+                    rejection.code,
+                    Some(DiagnosticOutcome::Rejected),
+                    CompositionEvidence::new(CompositionPhase::Executed),
+                    Self::handle_entity(handle),
+                );
+            }
             return CommandOutcome::Rejected(rejection);
         }
         let operation_id = command.operation_id(input);
         if operation_id.trim().is_empty() {
+            if enabled {
+                self.emit_composition(
+                    EvidenceKind::Outcome,
+                    "missing_operation_id",
+                    Some(DiagnosticOutcome::Failed),
+                    CompositionEvidence::new(CompositionPhase::Executed),
+                    Self::handle_entity(handle),
+                );
+            }
             return CommandOutcome::Failed(CommandFailure::internal(id, "missing_operation_id"));
         }
         let scoped_id = format!(
@@ -575,8 +865,7 @@ where
                 GuardOutcome::Stale => return Ok(TxOutcome::StaleScope),
             }
             if let Some(receipt) = tx.receipt(&scoped_id) {
-                let same = receipt.command == id.0
-                    && receipt.request_fingerprint == fingerprint;
+                let same = receipt.command == id.0 && receipt.request_fingerprint == fingerprint;
                 return Ok(if same {
                     TxOutcome::Duplicate {
                         enqueued: receipt.outcome_enqueued,
@@ -645,7 +934,53 @@ where
             Ok(TxOutcome::Applied { enqueued })
         });
 
-        match tx_result {
+        let (reason_code, kind, diag_outcome, duplicate, enqueued_detail) = match &tx_result {
+            Ok(TxOutcome::Applied { enqueued }) => (
+                if *enqueued { "enqueued" } else { "not_needed" },
+                EvidenceKind::Outcome,
+                DiagnosticOutcome::Succeeded,
+                false,
+                Some(*enqueued),
+            ),
+            Ok(TxOutcome::Duplicate { enqueued }) => (
+                "duplicate",
+                EvidenceKind::Outcome,
+                DiagnosticOutcome::Succeeded,
+                true,
+                Some(*enqueued),
+            ),
+            Ok(TxOutcome::Reuse) => (
+                "idempotency_key_reuse",
+                EvidenceKind::GateRejected,
+                DiagnosticOutcome::Rejected,
+                false,
+                None,
+            ),
+            Ok(TxOutcome::StaleScope) => (
+                "stale_scope",
+                EvidenceKind::GateRejected,
+                DiagnosticOutcome::Rejected,
+                false,
+                None,
+            ),
+            Err(()) => match &captured_rejection {
+                Some(rejection) => (
+                    rejection.code,
+                    EvidenceKind::GateRejected,
+                    DiagnosticOutcome::Rejected,
+                    false,
+                    None,
+                ),
+                None => (
+                    "local_commit_failed",
+                    EvidenceKind::Outcome,
+                    DiagnosticOutcome::Failed,
+                    false,
+                    None,
+                ),
+            },
+        };
+        let outcome = match tx_result {
             Ok(TxOutcome::Applied { enqueued }) => {
                 let _ = self.publish_scoped(handle, publish_keys);
                 CommandOutcome::Committed {
@@ -682,7 +1017,25 @@ where
                     CommandOutcome::Failed(CommandFailure::local_commit(id, "local_commit_failed"))
                 }
             }
+        };
+        if enabled {
+            let mut evidence = CompositionEvidence::new(CompositionPhase::Executed);
+            evidence.generation = Some(handle.durable_generation);
+            evidence.duplicate = duplicate;
+            evidence.enqueued = enqueued_detail;
+            self.emit_composition(
+                kind,
+                reason_code,
+                Some(diag_outcome),
+                evidence,
+                EntityRef {
+                    operation_id: Some(scoped_id),
+                    scope: Self::handle_entity(handle).scope,
+                    ..Default::default()
+                },
+            );
         }
+        outcome
     }
 
     /// §5.6.1 guarded claim — ONE transaction (repair R2-M1): the
@@ -704,7 +1057,20 @@ where
         if handle.owner_epoch > 0 {
             match self.store.scope_head() {
                 Ok(h) if h.owner_epoch == handle.owner_epoch => {}
-                _ => return Err(crate::delivery::DeliveryError::ScopeStale),
+                _ => {
+                    if self.diagnostic_enabled() {
+                        let mut evidence = CompositionEvidence::new(CompositionPhase::Guarded);
+                        evidence.generation = Some(handle.durable_generation);
+                        self.emit_composition(
+                            EvidenceKind::GateRejected,
+                            "scope_stale",
+                            Some(DiagnosticOutcome::Rejected),
+                            evidence,
+                            Self::handle_entity(handle),
+                        );
+                    }
+                    return Err(crate::delivery::DeliveryError::ScopeStale);
+                }
             }
         }
         let authority = AllowCurrentHead { inner: self };
@@ -721,7 +1087,16 @@ where
         } else {
             coord
         };
-        coord.claim_next(&handle.record_scope(), worker_id, now_ms, lease_expires_at_ms)
+        let coord = match self.diagnostic_handle() {
+            Some(diagnostic_handle) => coord.with_diagnostic_handle(diagnostic_handle),
+            None => coord,
+        };
+        coord.claim_next(
+            &handle.record_scope(),
+            worker_id,
+            now_ms,
+            lease_expires_at_ms,
+        )
     }
 
     /// §5.6.2 attempt: initiation guard = linearization point, then
@@ -740,14 +1115,58 @@ where
         F: FnOnce(&DeliveryIntent) -> TransportOutcome,
     {
         match &claim.scope {
-            RecordScope::Namespace { namespace, generation } => {
+            RecordScope::Namespace {
+                namespace,
+                generation,
+            } => {
                 let pair = (namespace.clone(), *generation, self.owner_epoch);
-                let outcome = CompositionStore::transact(&*self.store, |tx| {
+                let guard = CompositionStore::transact(&*self.store, |tx| {
                     tx.guard_scope_typed(Some(&pair))
-                })
-                .map_err(|_| crate::delivery::DeliveryError::Store)?;
-                if outcome == GuardOutcome::Stale {
-                    return Ok(AttemptOutcome::ScopeStale);
+                });
+                match guard {
+                    Err(()) => {
+                        if self.diagnostic_enabled() {
+                            let mut evidence = CompositionEvidence::new(CompositionPhase::Guarded);
+                            evidence.generation = Some(*generation);
+                            self.emit_composition(
+                                EvidenceKind::Outcome,
+                                "store",
+                                Some(DiagnosticOutcome::Failed),
+                                evidence,
+                                EntityRef {
+                                    operation_id: Some(claim.operation_id.clone()),
+                                    scope: Some(ScopeEntity {
+                                        namespace: namespace.clone(),
+                                        generation: *generation,
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        return Err(crate::delivery::DeliveryError::Store);
+                    }
+                    Ok(GuardOutcome::Stale) => {
+                        if self.diagnostic_enabled() {
+                            let mut evidence = CompositionEvidence::new(CompositionPhase::Guarded);
+                            evidence.generation = Some(*generation);
+                            self.emit_composition(
+                                EvidenceKind::GateRejected,
+                                "scope_stale",
+                                Some(DiagnosticOutcome::Rejected),
+                                evidence,
+                                EntityRef {
+                                    operation_id: Some(claim.operation_id.clone()),
+                                    scope: Some(ScopeEntity {
+                                        namespace: namespace.clone(),
+                                        generation: *generation,
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        return Ok(AttemptOutcome::ScopeStale);
+                    }
+                    Ok(GuardOutcome::Current) => {}
                 }
             }
             RecordScope::Background { .. } => {}
@@ -755,6 +1174,10 @@ where
         let authority = AllowCurrentHead { inner: self };
         let coord = DeliveryCoordinator::new(&*self.store, self.delivery_policy)
             .with_scope_authority(&authority);
+        let coord = match self.diagnostic_handle() {
+            Some(diagnostic_handle) => coord.with_diagnostic_handle(diagnostic_handle),
+            None => coord,
+        };
         coord.attempt_after_initiation(claim, now_ms, transport)
     }
 
@@ -773,22 +1196,59 @@ where
         sections: &[&str],
         mapper: &dyn Fn(&[(String, bool)]) -> DataAvailability,
     ) -> Result<BootstrapArm, BootstrapOutcome> {
+        let enabled = self.diagnostic_enabled();
         if handle.owner_epoch > 0 {
             match self.store.scope_head() {
                 Ok(h) if h.owner_epoch == handle.owner_epoch => {}
-                _ => return Err(BootstrapOutcome::DroppedStale),
+                _ => {
+                    if enabled {
+                        let mut evidence =
+                            CompositionEvidence::new(CompositionPhase::BootstrapBegun);
+                        evidence.generation = Some(handle.durable_generation);
+                        self.emit_composition(
+                            EvidenceKind::Outcome,
+                            BootstrapOutcome::DroppedStale.code(),
+                            Some(DiagnosticOutcome::StaleIgnored),
+                            evidence,
+                            Self::handle_entity(handle),
+                        );
+                    }
+                    return Err(BootstrapOutcome::DroppedStale);
+                }
             }
         }
-        let epoch_outcomes = self.queries.load_initial_scoped_epoch(
-            handle.durable_generation,
-            handle.durable_generation,
-        );
+        let epoch_outcomes = self
+            .queries
+            .load_initial_scoped_epoch(handle.durable_generation, handle.durable_generation);
         let outcomes = named_outcomes(&epoch_outcomes, sections, handle.durable_generation);
         let baseline = mapper(&outcomes);
         if !lock(&self.readiness).baseline_loaded(&handle.readiness_token, baseline) {
+            if enabled {
+                let mut evidence = CompositionEvidence::new(CompositionPhase::BootstrapBegun);
+                evidence.generation = Some(handle.durable_generation);
+                self.emit_composition(
+                    EvidenceKind::Outcome,
+                    BootstrapOutcome::DroppedStale.code(),
+                    Some(DiagnosticOutcome::StaleIgnored),
+                    evidence,
+                    Self::handle_entity(handle),
+                );
+            }
             return Err(BootstrapOutcome::DroppedStale);
         }
         lock(&self.readiness).reconcile_started(&handle.readiness_token);
+        if enabled {
+            let mut evidence = CompositionEvidence::new(CompositionPhase::BootstrapBegun);
+            evidence.generation = Some(handle.durable_generation);
+            evidence.baseline_has_data = Some(baseline.has_available_data());
+            self.emit_composition(
+                EvidenceKind::Transition,
+                "bootstrap_begun",
+                Some(DiagnosticOutcome::Succeeded),
+                evidence,
+                Self::handle_entity(handle),
+            );
+        }
         Ok(BootstrapArm {
             handle: handle.clone(),
             sections: sections.iter().map(|s| s.to_string()).collect(),
@@ -799,15 +1259,76 @@ where
     /// M8-owned bootstrap step 2 (no remote snapshot): degrade/blocked.
     pub fn finish_bootstrap_without_remote(&self, arm: BootstrapArm) -> BootstrapOutcome {
         lock(&self.readiness).reconcile_failed(&arm.handle.readiness_token);
-        if arm.baseline_has_data {
+        let outcome = if arm.baseline_has_data {
             BootstrapOutcome::Degraded
         } else {
             BootstrapOutcome::Blocked
+        };
+        if self.diagnostic_enabled() {
+            let mut evidence = CompositionEvidence::new(CompositionPhase::BootstrapFinished);
+            evidence.generation = Some(arm.handle.durable_generation);
+            evidence.baseline_has_data = Some(arm.baseline_has_data);
+            self.emit_composition(
+                EvidenceKind::Outcome,
+                outcome.code(),
+                Some(DiagnosticOutcome::Deferred),
+                evidence,
+                Self::handle_entity(&arm.handle),
+            );
         }
+        outcome
     }
 
     /// M8-owned bootstrap step 2 (remote snapshot obtained by M8): guarded apply.
     pub fn finish_bootstrap_with_remote(
+        &self,
+        arm: BootstrapArm,
+        snapshot: RemoteSnapshot,
+        mapper: &dyn Fn(&[(String, bool)]) -> DataAvailability,
+        publish: impl FnOnce(&RemoteSnapshot),
+    ) -> BootstrapOutcome {
+        let enabled = self.diagnostic_enabled();
+        let entity = if enabled {
+            Self::handle_entity(&arm.handle)
+        } else {
+            EntityRef::default()
+        };
+        let generation = if enabled {
+            Some(arm.handle.durable_generation)
+        } else {
+            None
+        };
+        let baseline_has_data = if enabled {
+            Some(arm.baseline_has_data)
+        } else {
+            None
+        };
+        let outcome = self.finish_bootstrap_with_remote_inner(arm, snapshot, mapper, publish);
+        if enabled {
+            let diag_outcome = match outcome {
+                BootstrapOutcome::Ready => DiagnosticOutcome::Succeeded,
+                BootstrapOutcome::Degraded | BootstrapOutcome::Blocked => {
+                    DiagnosticOutcome::Deferred
+                }
+                BootstrapOutcome::DroppedStale => DiagnosticOutcome::StaleIgnored,
+                BootstrapOutcome::DroppedMismatch => DiagnosticOutcome::Rejected,
+                BootstrapOutcome::Failed => DiagnosticOutcome::Failed,
+            };
+            let mut evidence = CompositionEvidence::new(CompositionPhase::BootstrapFinished);
+            evidence.generation = generation;
+            evidence.baseline_has_data = baseline_has_data;
+            self.emit_composition(
+                EvidenceKind::Outcome,
+                outcome.code(),
+                Some(diag_outcome),
+                evidence,
+                entity,
+            );
+        }
+        outcome
+    }
+
+    fn finish_bootstrap_with_remote_inner(
         &self,
         arm: BootstrapArm,
         snapshot: RemoteSnapshot,
@@ -856,7 +1377,8 @@ where
             arm.handle.durable_generation,
             arm.handle.durable_generation,
         );
-        let post_outcomes = named_outcomes(&post_epoch, &section_refs, arm.handle.durable_generation);
+        let post_outcomes =
+            named_outcomes(&post_epoch, &section_refs, arm.handle.durable_generation);
         let auth = mapper(&post_outcomes);
         if lock(&self.readiness).reconcile_succeeded(&arm.handle.readiness_token, auth) {
             BootstrapOutcome::Ready

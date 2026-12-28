@@ -453,6 +453,7 @@ fn restart_recovers_delivery_intent_and_completes_it() {
     let stored = coord
         .inspect(&claim.operation_id, &record_scope(&token))
         .unwrap()
+        .value
         .unwrap();
     assert!(stored.completed);
 }
@@ -501,6 +502,7 @@ fn scope_switch_retains_old_delivery_and_rejects_stale_command_and_claim() {
         coord
             .inspect("ns:tenant-a:gen:1:item:note-1", &record_scope(&old_token))
             .unwrap()
+            .value
             .is_some()
     );
     // New scope sees none of the old scope's intents.

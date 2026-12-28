@@ -68,16 +68,21 @@ impl SharedSqlStore {
             "terminal_kind TEXT",
             "last_claim_worker TEXT",
         ] {
-            match conn.execute(&format!("ALTER TABLE delivery_records ADD COLUMN {col}"), []) {
+            match conn.execute(
+                &format!("ALTER TABLE delivery_records ADD COLUMN {col}"),
+                [],
+            ) {
                 Ok(_) => {}
                 Err(e) if e.to_string().contains("duplicate column") => {}
                 Err(e) => panic!("delivery_records ALTER failed: {e}"),
             }
         }
-    {
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
-        if v < 3 {
-            conn.execute_batch(
+        {
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if v < 3 {
+                conn.execute_batch(
                 "UPDATE delivery_records SET external_certainty='certain_applied' WHERE completed=1;
                  UPDATE delivery_records SET external_certainty='uncertain' WHERE terminal_code IS NOT NULL AND COALESCE(terminal_exhausted,0)=0 AND completed=0 AND attempt_count>0;
                  UPDATE delivery_records SET external_certainty='uncertain' WHERE attempt_count>0 AND completed=0 AND (user_actionable_code IS NOT NULL OR terminal_code IS NOT NULL);
@@ -87,8 +92,8 @@ impl SharedSqlStore {
                  UPDATE delivery_records SET external_certainty='uncertain' WHERE claim_token IS NULL AND attempt_count>0 AND completed=0 AND terminal_code IS NULL AND user_actionable_code IS NULL;
                  PRAGMA user_version=3;",
             ).expect("delivery migration v3 backfill");
+            }
         }
-    }
         Self {
             conn: Mutex::new(conn),
             fail_next: AtomicBool::new(false),
@@ -199,10 +204,14 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
                 let raw: String = row.get(24)?;
                 if let Some(rest) = raw.strip_prefix("idem:") {
                     match rest.rsplit_once('@') {
-                        Some((authority, version)) => app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
-                            authority_id: authority.to_string(),
-                            declaration_version: version.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        },
+                        Some((authority, version)) => {
+                            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                                authority_id: authority.to_string(),
+                                declaration_version: version
+                                    .parse()
+                                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            }
+                        }
                         None => return Err(rusqlite::Error::InvalidQuery),
                     }
                 } else if raw == "retain" {
@@ -225,8 +234,7 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
         terminal: terminal_code.map(|code| app_model::delivery::TerminalInfo {
             code: leak(code),
             exhausted: terminal_exhausted.unwrap_or(0) != 0,
-            kind: decoded_terminal_kind
-                .expect("terminal row must decode a terminal kind"),
+            kind: decoded_terminal_kind.expect("terminal row must decode a terminal kind"),
         }),
         user_actionable_code: user_code.map(leak),
         last_outcome_code: last_code.map(leak),
@@ -315,15 +323,21 @@ fn record_params(
         r.last_reconcile_evidence_ref.clone(),
         match &r.intent.started_reclaim {
             app_model::delivery::StartedReclaimPolicy::RetainUncertain => "retain".to_string(),
-            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared { authority_id, declaration_version } => {
+            app_model::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                authority_id,
+                declaration_version,
+            } => {
                 format!("idem:{authority_id}@{declaration_version}")
             }
         },
-        r.terminal.as_ref().map(|t| match t.kind {
-            app_model::delivery::TerminalKind::BudgetExhausted => "budget",
-            app_model::delivery::TerminalKind::TransportTerminal => "transport",
-            app_model::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
-        }.to_string()),
+        r.terminal.as_ref().map(|t| {
+            match t.kind {
+                app_model::delivery::TerminalKind::BudgetExhausted => "budget",
+                app_model::delivery::TerminalKind::TransportTerminal => "transport",
+                app_model::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
+            }
+            .to_string()
+        }),
         r.last_claim_worker.clone(),
     )
 }
@@ -727,14 +741,24 @@ fn durable_atomic_commit_preserves_identity_payload_scope_and_lane() {
             &record_scope(&token),
         )
         .unwrap()
+        .value
         .unwrap();
+    assert_eq!(stored.scope, record_scope(&token));
+    assert_eq!(stored.created_at_ms, 42);
+    // Payload/lane persistence is verified through the store
+    // directly: the public inspection projection is redacted
+    // by design (Module 9 Phase 12b) and must not carry them.
+    let raw_records =
+        app_model::delivery::DeliveryStore::transact(&store, |tx| Ok(tx.records())).unwrap();
+    let raw = raw_records
+        .iter()
+        .find(|r| r.intent.operation_id == stored.operation_id)
+        .expect("persisted delivery record");
     assert_eq!(
-        stored.intent.payload,
+        raw.intent.payload,
         "{\"id\":\"note-1\",\"value\":\"hello\"}"
     );
-    assert_eq!(stored.intent.scope, record_scope(&token));
-    assert_eq!(stored.intent.ordering_lane.as_deref(), Some("notes"));
-    assert_eq!(stored.intent.created_at_ms, 42);
+    assert_eq!(raw.intent.ordering_lane.as_deref(), Some("notes"));
     cleanup(&path);
 }
 
@@ -999,25 +1023,47 @@ fn durable_started_certainty_persists_and_gates_reclaim_after_reopen() {
         let store = SharedSqlStore::open(&path);
         let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
         coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
-        let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
+        let claim = coord
+            .claim_specific("op1", &scope, "w1", 10, 100)
+            .unwrap()
+            .unwrap();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             coord.attempt(&claim, 10, |_| -> TransportOutcome { panic!("crash") })
         }));
-        let rec = coord.inspect("op1", &scope).unwrap().unwrap();
-        assert!(rec.claim.as_ref().unwrap().started, "started marker persisted via replace");
-        assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::Uncertain);
+        let rec = coord.inspect("op1", &scope).unwrap().value.unwrap();
+        assert!(
+            rec.claim.as_ref().unwrap().started,
+            "started marker persisted via replace"
+        );
+        assert_eq!(
+            rec.certainty,
+            app_model::delivery::ExternalCertainty::Uncertain
+        );
         assert_eq!(rec.uncertain_since_ms, Some(10));
     }
     // Reopen (restart): certainty axis must survive, and the Retain
     // gate must block reclaim after lease expiry (B1).
     let store = SharedSqlStore::open(&path);
     let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
-    let rec = coord.inspect("op1", &scope).unwrap().unwrap();
-    assert!(rec.claim.as_ref().unwrap().started, "started survives reopen");
-    assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::Uncertain, "certainty survives reopen");
+    let rec = coord.inspect("op1", &scope).unwrap().value.unwrap();
+    assert!(
+        rec.claim.as_ref().unwrap().started,
+        "started survives reopen"
+    );
+    assert_eq!(
+        rec.certainty,
+        app_model::delivery::ExternalCertainty::Uncertain,
+        "certainty survives reopen"
+    );
     assert_eq!(rec.uncertain_since_ms, Some(10));
-    assert_eq!(coord.claim_specific("op1", &scope, "w2", 200, 1000).unwrap(), None, "Retain gate blocks reclaim after expiry");
-    let rec = coord.inspect("op1", &scope).unwrap().unwrap();
+    assert_eq!(
+        coord
+            .claim_specific("op1", &scope, "w2", 200, 1000)
+            .unwrap(),
+        None,
+        "Retain gate blocks reclaim after expiry"
+    );
+    let rec = coord.inspect("op1", &scope).unwrap().value.unwrap();
     assert_eq!(rec.attempt_count, 1, "no budget burned by gated claim");
     cleanup(&path);
 }
@@ -1030,19 +1076,46 @@ fn durable_definitive_kind_and_certainty_survive_reopen_and_block_completion() {
         let store = SharedSqlStore::open(&path);
         let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
         coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
-        let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
-        coord.attempt(&claim, 10, |_| TransportOutcome::DefinitivelyNotApplied { code: "invalid" }).unwrap();
-        let rec = coord.inspect("op1", &scope).unwrap().unwrap();
-        assert_eq!(rec.terminal.unwrap().kind, app_model::delivery::TerminalKind::DefinitivelyNotApplied);
-        assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::CertainNotApplied);
+        let claim = coord
+            .claim_specific("op1", &scope, "w1", 10, 100)
+            .unwrap()
+            .unwrap();
+        coord
+            .attempt(&claim, 10, |_| TransportOutcome::DefinitivelyNotApplied {
+                code: "invalid",
+            })
+            .unwrap();
+        let rec = coord.inspect("op1", &scope).unwrap().value.unwrap();
+        assert_eq!(
+            rec.terminal.unwrap().kind,
+            app_model::delivery::TerminalKind::DefinitivelyNotApplied
+        );
+        assert_eq!(
+            rec.certainty,
+            app_model::delivery::ExternalCertainty::CertainNotApplied
+        );
     }
     let store = SharedSqlStore::open(&path);
     let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
-    let rec = coord.inspect("op1", &scope).unwrap().unwrap();
-    assert_eq!(rec.terminal.unwrap().kind, app_model::delivery::TerminalKind::DefinitivelyNotApplied, "kind survives reopen (not collapsed to TransportTerminal)");
-    assert_eq!(rec.certainty, app_model::delivery::ExternalCertainty::CertainNotApplied, "certainty survives reopen");
+    let rec = coord.inspect("op1", &scope).unwrap().value.unwrap();
     assert_eq!(
-        coord.record_completion("op1", &scope, app_model::delivery::CompletionEvidence::Applied).unwrap(),
+        rec.terminal.unwrap().kind,
+        app_model::delivery::TerminalKind::DefinitivelyNotApplied,
+        "kind survives reopen (not collapsed to TransportTerminal)"
+    );
+    assert_eq!(
+        rec.certainty,
+        app_model::delivery::ExternalCertainty::CertainNotApplied,
+        "certainty survives reopen"
+    );
+    assert_eq!(
+        coord
+            .record_completion(
+                "op1",
+                &scope,
+                app_model::delivery::CompletionEvidence::Applied
+            )
+            .unwrap(),
         app_model::delivery::CompletionOutcome::ContradictoryCertainty,
         "contradiction protection operative on durable adapter after reopen"
     );
@@ -1058,12 +1131,16 @@ fn durable_unknown_certainty_fails_loud_not_dropped() {
     coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
     {
         let conn = store.conn.lock().unwrap();
-        conn.execute("UPDATE delivery_records SET external_certainty='bogus'", []).unwrap();
+        conn.execute("UPDATE delivery_records SET external_certainty='bogus'", [])
+            .unwrap();
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         coord.inspect("op1", &scope)
     }));
-    assert!(result.is_err(), "unknown certainty must fail loud, never silently drop the row");
+    assert!(
+        result.is_err(),
+        "unknown certainty must fail loud, never silently drop the row"
+    );
     cleanup(&path);
 }
 
@@ -1074,16 +1151,25 @@ fn durable_unknown_terminal_kind_fails_loud() {
     let store = SharedSqlStore::open(&path);
     let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
     coord.enqueue(durable_intent("op1", scope.clone())).unwrap();
-    let claim = coord.claim_specific("op1", &scope, "w1", 10, 100).unwrap().unwrap();
-    coord.attempt(&claim, 10, |_| TransportOutcome::Terminal { code: "stop" }).unwrap();
+    let claim = coord
+        .claim_specific("op1", &scope, "w1", 10, 100)
+        .unwrap()
+        .unwrap();
+    coord
+        .attempt(&claim, 10, |_| TransportOutcome::Terminal { code: "stop" })
+        .unwrap();
     {
         let conn = store.conn.lock().unwrap();
-        conn.execute("UPDATE delivery_records SET terminal_kind='bogus'", []).unwrap();
+        conn.execute("UPDATE delivery_records SET terminal_kind='bogus'", [])
+            .unwrap();
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         coord.inspect("op1", &scope)
     }));
-    assert!(result.is_err(), "unknown terminal_kind must fail loud, not fall back via exhausted");
+    assert!(
+        result.is_err(),
+        "unknown terminal_kind must fail loud, not fall back via exhausted"
+    );
     cleanup(&path);
 }
 
@@ -1108,10 +1194,21 @@ fn durable_migration_useract_and_budget_rows_conservative() {
     let store = SharedSqlStore::open(&path);
     let scope = RecordScope::namespace("tenant-a", 1);
     let coord = DeliveryCoordinator::new(&store, DeliveryPolicy { max_attempts: 5 });
-    let ua = coord.inspect("op-useract", &scope).unwrap().unwrap();
-    assert_eq!(ua.certainty, app_model::delivery::ExternalCertainty::Uncertain, "user-actionable attempted row migrates to Uncertain");
-    let budget = coord.inspect("op-budget", &scope).unwrap().unwrap();
-    assert_eq!(budget.certainty, app_model::delivery::ExternalCertainty::Uncertain, "budget-terminal attempted row migrates to Uncertain");
-    assert_eq!(budget.terminal.unwrap().kind, app_model::delivery::TerminalKind::BudgetExhausted);
+    let ua = coord.inspect("op-useract", &scope).unwrap().value.unwrap();
+    assert_eq!(
+        ua.certainty,
+        app_model::delivery::ExternalCertainty::Uncertain,
+        "user-actionable attempted row migrates to Uncertain"
+    );
+    let budget = coord.inspect("op-budget", &scope).unwrap().value.unwrap();
+    assert_eq!(
+        budget.certainty,
+        app_model::delivery::ExternalCertainty::Uncertain,
+        "budget-terminal attempted row migrates to Uncertain"
+    );
+    assert_eq!(
+        budget.terminal.unwrap().kind,
+        app_model::delivery::TerminalKind::BudgetExhausted
+    );
     cleanup(&path);
 }

@@ -63,7 +63,7 @@ grep -qE "\.data (!=|==) null \?" App.tsx 2>/dev/null && candidate "shell-data-g
 if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots.rs 2>/dev/null && ! sed -n '/pub struct DiagnosticsSnapshot/,/^}/p' ext/nsh-sample-native/src/snapshots.rs | grep -q "pub availability"; then
   candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots.rs"
 fi
-grep -q "if !cfg!(debug_assertions)" crates/core/src/diagnostics/mod.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/diagnostics/mod.rs"
+grep -q "if !cfg!(debug_assertions)" crates/core/src/lib.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/lib.rs"
 if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -q "on_push" ext/nsh-sample-native/src/operations.rs 2>/dev/null; then
   candidate "push-invisible:crates/core/src/lib.rs"
 fi

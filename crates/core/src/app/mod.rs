@@ -7,8 +7,9 @@ pub(crate) mod demo;
 
 pub use crate::{
     Activity, AppError, AppResult, Availability, Connectivity, DataKey, DataOrigin,
-    DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, Freshness, ObservableQuery, Problem,
-    PushNotification, PushRegistrar, PushState, QueryState, Recovery,
+    DiagnosticModule, DiagnosticOutcome, EvidenceDetail, EvidenceKind, EvidenceRecord, Freshness,
+    HostEvidence, ObservableQuery, Problem, PushNotification, PushRegistrar, PushState, QueryState,
+    Recovery,
 };
 pub use application::{ApplicationWith, PendingRefresh, RemoteData, RemoteFuture};
 pub use composition::{ComposedApp, compose_app, compose_with};

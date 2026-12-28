@@ -3,6 +3,11 @@ use super::contract::{
     CommandFailure, CommandFailureKind, CommandId, CommandOutcome, CommandPhase, DeliveryState,
     LocalCommit, MutationError, NoopDiagnostics, OutboxRecord, Rejection,
 };
+use crate::diagnostics::{
+    CommandEvidence, DiagnosticsHandle, EntityRef, EvidenceDetail, EvidenceKind, EvidenceRecord,
+    Level, Module as DiagnosticModule, Outcome as DiagnosticOutcome, ScopeEntity,
+};
+use std::time::Instant;
 
 pub struct Mutation<'a, Tx> {
     tx: &'a mut Tx,
@@ -17,7 +22,12 @@ impl<'a, Tx> Mutation<'a, Tx> {
     // the rev. 3.1 sealed sequence over this same Mutation type.
     // Visibility only — no lifecycle semantics change. Deviation
     // documented in docs/composition-contract.md §11.
-    pub(crate) fn new(tx: &'a mut Tx, operation_id: &'a str, command: CommandId, now_ms: i64) -> Self {
+    pub(crate) fn new(
+        tx: &'a mut Tx,
+        operation_id: &'a str,
+        command: CommandId,
+        now_ms: i64,
+    ) -> Self {
         Self {
             tx,
             operation_id,
@@ -152,6 +162,7 @@ pub struct CommandExecutor<'a, R: CommandRuntime> {
     runtime: &'a R,
     scope_authority: &'a dyn ScopeAuthority,
     diagnostics: &'a dyn CommandDiagnostics,
+    diagnostic_handle: Option<DiagnosticsHandle>,
 }
 
 impl<'a, R: CommandRuntime> CommandExecutor<'a, R> {
@@ -160,6 +171,7 @@ impl<'a, R: CommandRuntime> CommandExecutor<'a, R> {
             runtime,
             scope_authority: &AllowAllScopeAuthority,
             diagnostics: &NoopDiagnostics,
+            diagnostic_handle: None,
         }
     }
 
@@ -173,17 +185,66 @@ impl<'a, R: CommandRuntime> CommandExecutor<'a, R> {
         self
     }
 
+    /// Attach the Module 9 diagnostic handle (additive; the
+    /// legacy `CommandDiagnostics` trait keeps firing unchanged).
+    /// Emission is observational only: Started at entry (no locks
+    /// held here), Finished after the transaction outcome is
+    /// established. Sink panics are isolated by the handle.
+    pub fn with_diagnostic_handle(mut self, handle: DiagnosticsHandle) -> Self {
+        self.diagnostic_handle = Some(handle);
+        self
+    }
+
+    fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic_handle
+            .as_ref()
+            .is_some_and(|handle| handle.enabled_for(Level::Light))
+    }
+
     pub fn execute<C>(&self, command: &C, input: &C::Input, ctx: &CommandContext) -> CommandOutcome
     where
         C: Command<Tx = R::Tx, Key = R::Key>,
     {
         let id = command.id();
+        let diagnostics_enabled = self.diagnostic_enabled();
+        let started_at = diagnostics_enabled.then(Instant::now);
+        let scope_entity = match &ctx.scope {
+            CommandScope::Namespace {
+                namespace,
+                generation,
+            } => Some(ScopeEntity {
+                namespace: namespace.clone(),
+                generation: *generation,
+            }),
+            CommandScope::Background { .. } => None,
+        };
         self.diagnostics.record(CommandDiagnostic {
             command: id,
             phase: CommandPhase::Started,
             outcome: None,
         });
+        if diagnostics_enabled {
+            if let Some(handle) = &self.diagnostic_handle {
+                handle.record(
+                    EvidenceRecord::new(
+                        DiagnosticModule::Command,
+                        EvidenceKind::Transition,
+                        "started",
+                        EvidenceDetail::Command(CommandEvidence {
+                            command: id.0,
+                            phase: CommandPhase::Started,
+                            delivery: None,
+                        }),
+                    )
+                    .with_entity(EntityRef {
+                        scope: scope_entity.clone(),
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
 
+        let mut evidence_operation_id: Option<String> = None;
         let outcome = (|| {
             if command.category() != CommandCategory::LocalFirstMutation {
                 return CommandOutcome::Failed(CommandFailure::internal(
@@ -234,6 +295,7 @@ impl<'a, R: CommandRuntime> CommandExecutor<'a, R> {
                 }
             }
             let scoped_operation_id = ctx.scope.scoped_operation_id(&operation_id);
+            evidence_operation_id = Some(scoped_operation_id.clone());
 
             if let Ok(true) = self.runtime.has_applied_operation(&scoped_operation_id) {
                 return CommandOutcome::Committed {
@@ -308,6 +370,47 @@ impl<'a, R: CommandRuntime> CommandExecutor<'a, R> {
             phase: CommandPhase::Finished,
             outcome: Some(outcome_kind),
         });
+        if diagnostics_enabled {
+            if let Some(handle) = &self.diagnostic_handle {
+                let (diagnostic_outcome, reason_code, delivery) = match &outcome {
+                    CommandOutcome::Committed { delivery, .. } => (
+                        DiagnosticOutcome::Succeeded,
+                        match delivery {
+                            DeliveryState::Enqueued => "enqueued",
+                            DeliveryState::NotNeeded => "not_needed",
+                            DeliveryState::AlreadyApplied => "already_applied",
+                        },
+                        Some(*delivery),
+                    ),
+                    CommandOutcome::Rejected(rejection) => {
+                        (DiagnosticOutcome::Rejected, rejection.code, None)
+                    }
+                    CommandOutcome::Failed(failure) => {
+                        (DiagnosticOutcome::Failed, failure.code, None)
+                    }
+                };
+                let mut record = EvidenceRecord::new(
+                    DiagnosticModule::Command,
+                    EvidenceKind::Outcome,
+                    reason_code,
+                    EvidenceDetail::Command(CommandEvidence {
+                        command: id.0,
+                        phase: CommandPhase::Finished,
+                        delivery,
+                    }),
+                )
+                .with_outcome(diagnostic_outcome)
+                .with_entity(EntityRef {
+                    operation_id: evidence_operation_id.clone(),
+                    scope: scope_entity,
+                    ..Default::default()
+                });
+                if let Some(started) = started_at {
+                    record = record.with_duration_ms(started.elapsed().as_millis() as u64);
+                }
+                handle.record(record);
+            }
+        }
         outcome
     }
 }
@@ -430,5 +533,247 @@ mod tests {
         let out = exec.execute(&SaveNote, &"".to_string(), &ctx);
         assert!(out.is_rejected());
         assert!(rt.committed.borrow().is_empty());
+    }
+
+    // --- Module 9 Phase 3: diagnostic handle producer ---
+
+    use crate::diagnostics::{DiagnosticSink, EvidenceRecord, Level, SessionConfig};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CaptureSink {
+        records: Mutex<Vec<EvidenceRecord>>,
+    }
+
+    impl CaptureSink {
+        fn take(&self) -> Vec<EvidenceRecord> {
+            self.records.lock().unwrap().clone()
+        }
+    }
+
+    impl DiagnosticSink for CaptureSink {
+        fn record(&self, record: EvidenceRecord) {
+            self.records.lock().unwrap().push(record);
+        }
+    }
+
+    struct PanicSink;
+
+    impl DiagnosticSink for PanicSink {
+        fn record(&self, _record: EvidenceRecord) {
+            panic!("sink exploded");
+        }
+    }
+
+    #[derive(Default)]
+    struct LegacyRecorder {
+        events: Mutex<Vec<CommandDiagnostic>>,
+    }
+
+    impl CommandDiagnostics for LegacyRecorder {
+        fn record(&self, event: CommandDiagnostic) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn handle_with(sink: Arc<dyn DiagnosticSink>, level: Level) -> DiagnosticsHandle {
+        DiagnosticsHandle::new(SessionConfig::test(level), sink)
+    }
+
+    fn command_detail(record: &EvidenceRecord) -> CommandEvidence {
+        match &record.detail {
+            EvidenceDetail::Command(detail) => detail.clone(),
+            other => panic!("expected command detail, got {other:?}"),
+        }
+    }
+
+    fn ctx() -> CommandContext {
+        CommandContext::new(1, CommandScope::namespace("u1", 1))
+    }
+
+    #[test]
+    fn successful_execution_emits_started_then_finished() {
+        let rt = FakeRuntime::default();
+        let sink = Arc::new(CaptureSink::default());
+        let exec = CommandExecutor::new(&rt)
+            .with_diagnostic_handle(handle_with(sink.clone(), Level::Light));
+        let out = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        assert!(matches!(
+            out,
+            CommandOutcome::Committed {
+                delivery: DeliveryState::Enqueued,
+                ..
+            }
+        ));
+
+        let records = sink.take();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].module, DiagnosticModule::Command);
+        assert_eq!(records[0].kind, EvidenceKind::Transition);
+        assert_eq!(records[0].reason_code, "started");
+        assert_eq!(records[0].outcome, None);
+        assert_eq!(command_detail(&records[0]).phase, CommandPhase::Started);
+        assert!(records[0].entity.operation_id.is_none());
+
+        assert_eq!(records[1].kind, EvidenceKind::Outcome);
+        assert_eq!(records[1].outcome, Some(DiagnosticOutcome::Succeeded));
+        assert_eq!(records[1].reason_code, "enqueued");
+        assert_eq!(command_detail(&records[1]).phase, CommandPhase::Finished);
+        assert_eq!(
+            command_detail(&records[1]).delivery,
+            Some(DeliveryState::Enqueued)
+        );
+        assert_eq!(
+            records[1].entity.operation_id.as_deref(),
+            Some("ns:u1:gen:1:note:hi")
+        );
+        assert_eq!(records[1].entity.scope.as_ref().unwrap().generation, 1);
+        assert!(records[1].duration_ms.is_some());
+        assert!(records[0].stamp.seq < records[1].stamp.seq);
+    }
+
+    #[test]
+    fn rejected_validation_emits_finished_with_rejection_code() {
+        let rt = FakeRuntime::default();
+        let sink = Arc::new(CaptureSink::default());
+        let exec = CommandExecutor::new(&rt)
+            .with_diagnostic_handle(handle_with(sink.clone(), Level::Full));
+        let out = exec.execute(&SaveNote, &"".to_string(), &ctx());
+        assert!(out.is_rejected());
+        let records = sink.take();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].outcome, Some(DiagnosticOutcome::Rejected));
+        assert_eq!(records[1].reason_code, "empty");
+        // Validation rejects before any operation id exists.
+        assert!(records[1].entity.operation_id.is_none());
+    }
+
+    #[test]
+    fn failed_commit_rolls_back_then_emits_failed() {
+        let mut rt = FakeRuntime::default();
+        rt.fail_commit = true;
+        let sink = Arc::new(CaptureSink::default());
+        let exec = CommandExecutor::new(&rt)
+            .with_diagnostic_handle(handle_with(sink.clone(), Level::Light));
+        let out = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        assert!(matches!(out, CommandOutcome::Failed(_)));
+        // Transaction boundary: rollback is real, and the Finished
+        // evidence describes the already-established failure.
+        assert!(rt.committed.borrow().is_empty());
+        let records = sink.take();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].outcome, Some(DiagnosticOutcome::Failed));
+        assert_eq!(records[1].reason_code, "local_commit_failed");
+        assert_eq!(
+            records[1].entity.operation_id.as_deref(),
+            Some("ns:u1:gen:1:note:hi")
+        );
+    }
+
+    #[test]
+    fn second_run_reports_already_applied_code() {
+        let rt = FakeRuntime::default();
+        let sink = Arc::new(CaptureSink::default());
+        let exec = CommandExecutor::new(&rt)
+            .with_diagnostic_handle(handle_with(sink.clone(), Level::Light));
+        let _ = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        let _ = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        let records = sink.take();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[3].reason_code, "already_applied");
+        assert_eq!(records[3].outcome, Some(DiagnosticOutcome::Succeeded));
+    }
+
+    struct DenyAll;
+
+    impl ScopeAuthority for DenyAll {
+        fn is_active_generation(&self, _namespace: &str, _generation: u64) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn stale_scope_rejection_code_is_stable() {
+        let rt = FakeRuntime::default();
+        let sink = Arc::new(CaptureSink::default());
+        let exec = CommandExecutor::new(&rt)
+            .with_scope_authority(&DenyAll)
+            .with_diagnostic_handle(handle_with(sink.clone(), Level::Light));
+        let out = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        assert!(out.is_rejected());
+        let records = sink.take();
+        assert_eq!(records[1].reason_code, "stale_scope");
+        assert_eq!(records[1].outcome, Some(DiagnosticOutcome::Rejected));
+    }
+
+    #[test]
+    fn outcomes_are_identical_at_every_diagnostic_level() {
+        for level in [
+            None,
+            Some(Level::Off),
+            Some(Level::Light),
+            Some(Level::Full),
+        ] {
+            let rt = FakeRuntime::default();
+            let sink = Arc::new(CaptureSink::default());
+            let mut exec = CommandExecutor::new(&rt);
+            if let Some(level) = level {
+                exec = exec.with_diagnostic_handle(handle_with(sink.clone(), level));
+            }
+            let ok = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+            let rejected = exec.execute(&SaveNote, &"".to_string(), &ctx());
+            assert!(matches!(
+                ok,
+                CommandOutcome::Committed {
+                    delivery: DeliveryState::Enqueued,
+                    ..
+                }
+            ));
+            assert!(rejected.is_rejected());
+            assert_eq!(
+                rt.committed.borrow().get("note").map(String::as_str),
+                Some("hi")
+            );
+            match level {
+                None | Some(Level::Off) => assert!(sink.take().is_empty()),
+                _ => assert_eq!(sink.take().len(), 4),
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_trait_still_fires_alongside_handle() {
+        let rt = FakeRuntime::default();
+        let legacy = LegacyRecorder::default();
+        let sink = Arc::new(CaptureSink::default());
+        let exec = CommandExecutor::new(&rt)
+            .with_diagnostics(&legacy)
+            .with_diagnostic_handle(handle_with(sink.clone(), Level::Light));
+        let _ = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        let events = legacy.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].phase, CommandPhase::Started);
+        assert_eq!(events[1].phase, CommandPhase::Finished);
+        assert_eq!(events[1].outcome, Some(CommandDiagnosticOutcome::Succeeded));
+        assert_eq!(sink.take().len(), 2);
+    }
+
+    #[test]
+    fn panicking_sink_does_not_change_command_outcome() {
+        let rt = FakeRuntime::default();
+        let exec = CommandExecutor::new(&rt)
+            .with_diagnostic_handle(handle_with(Arc::new(PanicSink), Level::Full));
+        let out = exec.execute(&SaveNote, &"hi".to_string(), &ctx());
+        assert!(matches!(
+            out,
+            CommandOutcome::Committed {
+                delivery: DeliveryState::Enqueued,
+                ..
+            }
+        ));
+        assert_eq!(
+            rt.committed.borrow().get("note").map(String::as_str),
+            Some("hi")
+        );
     }
 }

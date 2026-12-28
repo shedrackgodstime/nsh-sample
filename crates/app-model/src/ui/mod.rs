@@ -293,7 +293,10 @@ pub fn section_view<T>(state: &QueryState<T>) -> SectionView {
 /// let v = section_view_with(&s, SectionClassification::Empty(EmptyKind::NoResults));
 /// assert!(matches!(v, SectionView::Empty { kind: EmptyKind::NoResults, .. }));
 /// ```
-pub fn section_view_with<T>(state: &QueryState<T>, classification: SectionClassification) -> SectionView {
+pub fn section_view_with<T>(
+    state: &QueryState<T>,
+    classification: SectionClassification,
+) -> SectionView {
     if let SectionClassification::Locked { reason_key } = classification {
         return SectionView::Locked { reason_key };
     }
@@ -301,13 +304,19 @@ pub fn section_view_with<T>(state: &QueryState<T>, classification: SectionClassi
         state.activity,
         Activity::Refreshing | Activity::Warming | Activity::SyncingLocal
     );
-    let has_data = matches!(state.availability, Availability::Full | Availability::Partial)
-        && state.data.is_some();
+    let has_data = matches!(
+        state.availability,
+        Availability::Full | Availability::Partial
+    ) && state.data.is_some();
 
     if has_data {
-        let stale = matches!(state.freshness, Freshness::Stale) || syncing || state.problem != Problem::None;
+        let stale = matches!(state.freshness, Freshness::Stale)
+            || syncing
+            || state.problem != Problem::None;
         let notice = match state.problem {
-            Problem::RefreshDeferred | Problem::LoadDeferred => Some(SectionNotice::RefreshDeferred),
+            Problem::RefreshDeferred | Problem::LoadDeferred => {
+                Some(SectionNotice::RefreshDeferred)
+            }
             Problem::OfflineNoLocalData => Some(SectionNotice::Offline),
             Problem::ActionNeedsConnectivity => Some(SectionNotice::ActionNeedsConnectivity),
             Problem::SyncNeedsAttention => Some(SectionNotice::SyncNeedsAttention),
@@ -363,13 +372,22 @@ pub fn screen_chrome(sections: &[(&str, SectionView)]) -> ScreenChrome {
 
     for (_, s) in sections {
         match s {
-            SectionView::Content { data_present: true, .. } => any_content = true,
+            SectionView::Content {
+                data_present: true, ..
+            } => any_content = true,
             SectionView::LoadingInitial => any_loading = true,
             SectionView::Empty { .. } | SectionView::Locked { .. } => any_empty_or_locked = true,
-            SectionView::Unavailable { problem: Problem::OfflineNoLocalData, .. } => {
+            SectionView::Unavailable {
+                problem: Problem::OfflineNoLocalData,
+                ..
+            } => {
                 any_offline_unavailable = true;
             }
-            SectionView::Unavailable { .. } | SectionView::Content { data_present: false, .. } => {
+            SectionView::Unavailable { .. }
+            | SectionView::Content {
+                data_present: false,
+                ..
+            } => {
                 any_non_offline_unavailable = true;
             }
         }
@@ -410,7 +428,11 @@ pub fn screen_view(sections: Vec<NamedSectionView>) -> ScreenView {
 /// # Why
 ///
 /// Pagination failures are local; existing rows remain visible.
-pub fn list_footer_view(loading_more: bool, append_failed: bool, end_reached: bool) -> ListFooterView {
+pub fn list_footer_view(
+    loading_more: bool,
+    append_failed: bool,
+    end_reached: bool,
+) -> ListFooterView {
     if loading_more {
         ListFooterView::LoadingMore
     } else if append_failed {
@@ -541,7 +563,9 @@ pub fn command_view(outcome: &CommandOutcome) -> ActionView {
 /// Map a final command outcome to an action view.
 pub fn action_view_from_outcome(outcome: &CommandOutcome) -> ActionView {
     match outcome {
-        CommandOutcome::Committed { delivery, .. } => ActionView::Success { delivery: *delivery },
+        CommandOutcome::Committed { delivery, .. } => ActionView::Success {
+            delivery: *delivery,
+        },
         CommandOutcome::Rejected(r) => match r.kind {
             RejectionKind::Actionable => ActionView::InlineFix {
                 kind: r.kind,
@@ -623,7 +647,11 @@ pub struct PendingWorkView {
 
 impl PendingWorkView {
     pub const fn new(pending_count: u32, failed_count: u32, needs_review_count: u32) -> Self {
-        Self { pending_count, failed_count, needs_review_count }
+        Self {
+            pending_count,
+            failed_count,
+            needs_review_count,
+        }
     }
 
     /// Whether to show any badge/indicator.

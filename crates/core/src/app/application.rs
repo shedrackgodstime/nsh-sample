@@ -1,8 +1,7 @@
 use crate::AppCore;
 use crate::lock;
 use crate::{
-    Connectivity, DiagnosticCategory, DiagnosticEvent, DiagnosticOutcome, PushNotification,
-    PushRegistrar,
+    Connectivity, DiagnosticOutcome, EvidenceKind, EvidenceRecord, PushNotification, PushRegistrar,
 };
 use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};
 use sample_storage::Store;
@@ -65,7 +64,7 @@ impl<S: Store> ApplicationWith<S> {
         self.core.connectivity()
     }
 
-    pub fn observe_diagnostics(&self) -> crate::ObservableQuery<Vec<DiagnosticEvent>> {
+    pub fn observe_diagnostics(&self) -> crate::ObservableQuery<Vec<EvidenceRecord>> {
         self.core.observe_diagnostics()
     }
 
@@ -134,9 +133,10 @@ impl<S: Store> ApplicationWith<S> {
         let core = self.core.clone();
         let started = Instant::now();
         core.record_diagnostic(
-            DiagnosticCategory::Runtime,
+            "runtime",
             "refresh_profile",
-            DiagnosticOutcome::Started,
+            EvidenceKind::Transition,
+            None,
             Vec::new(),
             None,
         );
@@ -170,13 +170,14 @@ impl<S: Store> ApplicationWith<S> {
             }
         };
         self.core.record_diagnostic(
-            DiagnosticCategory::Runtime,
+            "runtime",
             "refresh_profile",
-            if failed {
+            EvidenceKind::Outcome,
+            Some(if failed {
                 DiagnosticOutcome::Failed
             } else {
                 DiagnosticOutcome::Succeeded
-            },
+            }),
             Vec::new(),
             Some(started.elapsed()),
         );
@@ -187,9 +188,10 @@ impl<S: Store> ApplicationWith<S> {
         let core = self.core.clone();
         let started = Instant::now();
         core.record_diagnostic(
-            DiagnosticCategory::Runtime,
+            "runtime",
             "refresh_lessons",
-            DiagnosticOutcome::Started,
+            EvidenceKind::Transition,
+            None,
             Vec::new(),
             None,
         );
@@ -218,13 +220,14 @@ impl<S: Store> ApplicationWith<S> {
             }
         };
         self.core.record_diagnostic(
-            DiagnosticCategory::Runtime,
+            "runtime",
             "refresh_lessons",
-            if failed {
+            EvidenceKind::Outcome,
+            Some(if failed {
                 DiagnosticOutcome::Failed
             } else {
                 DiagnosticOutcome::Succeeded
-            },
+            }),
             Vec::new(),
             Some(started.elapsed()),
         );

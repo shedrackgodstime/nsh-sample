@@ -9,9 +9,9 @@
 
 use nsh_core::prelude::*;
 use sample_core::app::{
-    Activity, Availability, Bookmark, Connectivity, DataOrigin, DiagnosticCategory,
-    DiagnosticEvent, DiagnosticOutcome, Freshness, LessonView, Problem, Profile, PushNotification,
-    DataKey, PushState, QueryState, Recovery, Session,
+    Activity, Availability, Bookmark, Connectivity, DataKey, DataOrigin, DiagnosticOutcome,
+    EvidenceDetail, EvidenceKind, EvidenceRecord, Freshness, LessonView, Problem, Profile,
+    PushNotification, PushState, QueryState, Recovery, Session,
 };
 
 /// Data availability as TS sees it.
@@ -232,6 +232,10 @@ pub enum OutcomeValue {
     Started,
     Succeeded,
     Failed,
+    Deferred,
+    Rejected,
+    Suppressed,
+    StaleIgnored,
 }
 
 /// Changed-key as TS sees it (string union).
@@ -296,37 +300,69 @@ pub struct PushSnapshot {
     pub data: Option<PushData>,
 }
 
-fn diagnostic_event(event: &DiagnosticEvent) -> DiagnosticEventData {
+fn key_value(code: &str) -> Option<KeyValue> {
+    match code {
+        "session" => Some(KeyValue::Session),
+        "profile" => Some(KeyValue::Profile),
+        "lessons" => Some(KeyValue::Lessons),
+        "bookmarks" => Some(KeyValue::Bookmarks),
+        _ => None,
+    }
+}
+
+fn diagnostic_event(event: &EvidenceRecord) -> DiagnosticEventData {
+    let (category, operation, changed_keys) = match &event.detail {
+        EvidenceDetail::Query(_) => (
+            CategoryValue::Query,
+            match event.entity.query_label {
+                Some(label) => label.to_string(),
+                None => "query".to_string(),
+            },
+            Vec::new(),
+        ),
+        EvidenceDetail::Host(host) => (
+            match host.category_code {
+                "query" => CategoryValue::Query,
+                "repository" => CategoryValue::Repository,
+                _ => CategoryValue::Runtime,
+            },
+            host.operation.to_string(),
+            host.changed_key_codes
+                .iter()
+                .filter_map(|code| key_value(code))
+                .collect(),
+        ),
+        EvidenceDetail::Command(command) => {
+            (CategoryValue::Runtime, command.command.to_string(), Vec::new())
+        }
+        _ => (
+            CategoryValue::Runtime,
+            event.module.code().to_string(),
+            Vec::new(),
+        ),
+    };
     DiagnosticEventData {
-        sequence: event.sequence,
-        elapsed_ms: event.elapsed_ms,
-        category: match event.category {
-            DiagnosticCategory::Query => CategoryValue::Query,
-            DiagnosticCategory::Repository => CategoryValue::Repository,
-            DiagnosticCategory::Runtime => CategoryValue::Runtime,
-        },
-        operation: event.operation.clone(),
-        outcome: match event.outcome {
-            DiagnosticOutcome::Started => OutcomeValue::Started,
-            DiagnosticOutcome::Succeeded => OutcomeValue::Succeeded,
-            DiagnosticOutcome::Failed => OutcomeValue::Failed,
+        sequence: event.stamp.seq,
+        elapsed_ms: event.stamp.elapsed_ms,
+        category,
+        operation,
+        outcome: match (event.outcome, event.kind) {
+            (Some(DiagnosticOutcome::Succeeded), _) => OutcomeValue::Succeeded,
+            (Some(DiagnosticOutcome::Failed), _) => OutcomeValue::Failed,
+            (Some(DiagnosticOutcome::Deferred), _) => OutcomeValue::Deferred,
+            (Some(DiagnosticOutcome::Rejected), _) => OutcomeValue::Rejected,
+            (Some(DiagnosticOutcome::Suppressed), _) => OutcomeValue::Suppressed,
+            (Some(DiagnosticOutcome::StaleIgnored), _) => OutcomeValue::StaleIgnored,
+            (None, EvidenceKind::Transition) => OutcomeValue::Started,
+            (None, _) => OutcomeValue::Succeeded,
         },
         duration_ms: event.duration_ms,
-        changed_keys: event
-            .changed_keys
-            .iter()
-            .map(|key| match key {
-                DataKey::Session => KeyValue::Session,
-                DataKey::Profile => KeyValue::Profile,
-                DataKey::Lessons => KeyValue::Lessons,
-                DataKey::Bookmarks => KeyValue::Bookmarks,
-            })
-            .collect(),
+        changed_keys,
     }
 }
 
 pub(crate) fn diagnostics_snapshot(
-    state: &QueryState<Vec<DiagnosticEvent>>,
+    state: &QueryState<Vec<EvidenceRecord>>,
 ) -> DiagnosticsSnapshot {
     DiagnosticsSnapshot {
         availability: availability_value(state.availability),

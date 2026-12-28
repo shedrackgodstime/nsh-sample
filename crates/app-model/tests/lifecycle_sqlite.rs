@@ -47,7 +47,7 @@ fn dedupe_and_recovery_survive_reopen() {
         decisions,
         vec![("w1".to_string(), RecoveryDecision::Resume)]
     );
-    let att = c2.attempt("att-1").unwrap().unwrap();
+    let att = c2.inspect_attempt("att-1").unwrap().value.unwrap();
     assert_eq!(att.outcome, Some(AttemptOutcome::Interrupted));
     // The pre-restart executor cannot rewrite the recorded outcome.
     assert_eq!(
@@ -117,9 +117,9 @@ fn concurrent_recovery_single_authoritative_transition() {
         assert_eq!(decisions.len(), 1);
     }
     let c = coordinator(Arc::new(SqlStore::open(&path)));
-    let att = c.attempt("att-1").unwrap().unwrap();
+    let att = c.inspect_attempt("att-1").unwrap().value.unwrap();
     assert_eq!(att.outcome, Some(AttemptOutcome::Interrupted));
-    let w = c.work("w1").unwrap().unwrap();
+    let w = c.inspect_work("w1").unwrap().value.unwrap();
     assert_eq!(w.state, WorkState::Eligible);
     // Exactly one new claim can now succeed.
     assert!(c.claim_attempt("w1", "exec-2", "att-2", 10_000).is_ok());
@@ -147,7 +147,7 @@ fn transfer_survives_reopen_and_linearizes_once() {
     let c2 = coordinator(Arc::new(SqlStore::open(&path)));
     // Recovery linearizes from the durable transition record.
     assert_eq!(c2.recover_transfer("w1").unwrap(), "b");
-    let w = c2.work("w1").unwrap().unwrap();
+    let w = c2.inspect_work("w1").unwrap().value.unwrap();
     assert_eq!(w.obligation_owner, "b");
     assert!(w.transfer.is_none());
     assert_eq!(
@@ -208,8 +208,8 @@ fn malformed_attempt_and_generation_rows_abort_load() {
         .unwrap();
     }
     assert_eq!(
-        c.work("w1"),
-        Err(LifecycleError::Store),
+        c.inspect_work("w1").unwrap_err().code,
+        "store",
         "load failure is explicit, tx aborted"
     );
     let conn = reopen(&path);
@@ -244,8 +244,8 @@ fn unknown_persisted_enum_values_are_explicit_errors() {
         .unwrap();
     }
     assert_eq!(
-        c.work("w1"),
-        Err(LifecycleError::Store),
+        c.inspect_work("w1").unwrap_err().code,
+        "store",
         "unknown durability must error, not default"
     );
     {
@@ -257,8 +257,8 @@ fn unknown_persisted_enum_values_are_explicit_errors() {
         .unwrap();
     }
     assert_eq!(
-        c.work("w1"),
-        Err(LifecycleError::Store),
+        c.inspect_work("w1").unwrap_err().code,
+        "store",
         "unknown work state must error"
     );
     cleanup(&path);
@@ -533,6 +533,6 @@ fn composition_scope_switch_invalidates_lifecycle_validity() {
         ),
         Err(LifecycleError::StaleValidity)
     );
-    assert_eq!(life.attempt("att-1").unwrap().unwrap().outcome, None);
+    assert_eq!(life.inspect_attempt("att-1").unwrap().value.unwrap().outcome, None);
     cleanup(&path);
 }

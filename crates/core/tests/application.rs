@@ -1,8 +1,8 @@
 use sample_core::app::{
-    Activity, Availability, Connectivity, Lesson, PendingRefresh, Problem, Profile, Recovery,
-    RemoteData, RemoteFuture, compose_app, compose_with,
+    Activity, Availability, Connectivity, DiagnosticModule, DiagnosticOutcome, EvidenceDetail,
+    EvidenceKind, Lesson, PendingRefresh, Problem, Profile, Recovery, RemoteData, RemoteFuture,
+    compose_app, compose_with,
 };
-use sample_core::{DataKey, DiagnosticCategory, DiagnosticOutcome};
 use sample_storage::MemoryStore;
 use std::future::Future;
 use std::sync::Arc;
@@ -87,9 +87,9 @@ fn composition_loads_the_app_and_refresh_is_an_application_operation() {
             .unwrap()
             .iter()
             .any(|event| {
-                event.category == DiagnosticCategory::Query
-                    && event.operation == "profile"
-                    && event.outcome == DiagnosticOutcome::Succeeded
+                event.module == DiagnosticModule::Query
+                    && event.entity.query_label == Some("profile")
+                    && event.outcome == Some(DiagnosticOutcome::Succeeded)
             })
     );
 
@@ -100,20 +100,22 @@ fn composition_loads_the_app_and_refresh_is_an_application_operation() {
 
     let events = app.observe_diagnostics().snapshot().data.unwrap();
     assert!(events.iter().any(|event| {
-        event.category == DiagnosticCategory::Repository
-            && event.operation == "save_profile"
-            && event.outcome == DiagnosticOutcome::Succeeded
-            && event.changed_keys == vec![DataKey::Profile]
+        event.outcome == Some(DiagnosticOutcome::Succeeded)
+            && matches!(&event.detail, EvidenceDetail::Host(host)
+                if host.category_code == "repository"
+                    && host.operation == "save_profile"
+                    && host.changed_key_codes == vec!["profile"])
     }));
     assert!(events.iter().any(|event| {
-        event.category == DiagnosticCategory::Runtime
-            && event.operation == "refresh_profile"
-            && event.outcome == DiagnosticOutcome::Started
+        event.kind == EvidenceKind::Transition
+            && event.outcome.is_none()
+            && matches!(&event.detail, EvidenceDetail::Host(host)
+                if host.category_code == "runtime" && host.operation == "refresh_profile")
     }));
     assert!(events.iter().any(|event| {
-        event.category == DiagnosticCategory::Runtime
-            && event.operation == "refresh_profile"
-            && event.outcome == DiagnosticOutcome::Succeeded
+        event.outcome == Some(DiagnosticOutcome::Succeeded)
+            && matches!(&event.detail, EvidenceDetail::Host(host)
+                if host.category_code == "runtime" && host.operation == "refresh_profile")
     }));
 }
 

@@ -14,7 +14,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::composition::{ScopeHandle, TransitionError, BootstrapOutcome};
+use crate::composition::{BootstrapOutcome, ScopeHandle, TransitionError};
+use crate::diagnostics::{
+    Consistency, DiagnosticsHandle, EntityRef, EvidenceDetail, EvidenceKind, EvidenceRecord,
+    FetchEvidence, FetchPhase, InspectionError, InspectionResult, Level,
+    Module as DiagnosticModule, Outcome as DiagnosticOutcome,
+};
 use crate::lifecycle::{
     AttemptOutcome, AttemptRecord, ClosurePolicy, LifecycleCoordinator, LifecycleError,
     LifecycleStore, LifecycleTx, RuntimeState, ScopeLifecycle, WaitingReason, WorkRecord,
@@ -23,22 +28,24 @@ use crate::lifecycle::{
 use crate::query::ActivationRecord;
 
 use super::admission::{
-    AdmissionDenial, accrue_buckets, bucket_available, class_has_floor,
+    AdmissionDenial, RegistrationContext, accrue_buckets, bucket_available, class_has_floor,
     denial_for_claim_error, effective_class, reserved_byte_share, slot_available, spend_bucket,
-    validate_budget, validate_registration, RegistrationContext,
+    validate_budget, validate_registration,
 };
 use super::blob::BlobTx as _;
-use super::clocks::{compute_reanchor, mint_epoch_id, refill_remaining_ms, REFILL_RESTART_SHARED_TOKENS};
+use super::clocks::{
+    REFILL_RESTART_SHARED_TOKENS, compute_reanchor, mint_epoch_id, refill_remaining_ms,
+};
 use super::plan_store::{EpochFencedStore, PlanError, PlanStore, PlanTx};
 use super::types::{
-    ArmContext, ArmRef, AttemptLedgerEntry, CancelOutcome, CancelReason, ChunkCommit,
-    ClaimSample, EndpointDeclaration, EpisodeKey, EpisodePolicy, ExecutorOutcome, FetchClass, FetchIdentity,
-    EvictOutcome, FinisherKind, FinishSample, LatchStamp, PinnedSet, RegistrationId,
-    RegistrationRecord, RestartElection,
+    ArmContext, ArmRef, AttemptLedgerEntry, BudgetCounters, CancelOutcome, CancelReason,
+    ChunkCommit, ClaimSample, EndpointDeclaration, EpisodeKey, EpisodePolicy, EvictOutcome,
+    ExecutionShape, ExecutorOutcome, FetchClass, FetchIdentity, FinishSample, FinisherKind,
+    LatchStamp, PinnedSet, ProbeOutcome, RegistrationId, RegistrationRecord, RestartElection,
     ScopeIdentity, SessionFinishView, SessionRecord, SessionState, StampClass, StampExpectation,
-    ProbeOutcome, TargetId, Tombstone, TombstoneKey, TriggerKind, TriggerState, TurnReport, ViolationKind,
-    ViolationRecord, WaiterId, WaiterRecord, WorksLedgerEntry, deterministic_source_event,
-    deterministic_work_id,
+    TargetId, Tombstone, TombstoneKey, TriggerKind, TriggerSpec, TriggerState, TurnReport,
+    ViolationKind, ViolationRecord, WaiterId, WaiterRecord, WorksLedgerEntry,
+    deterministic_source_event, deterministic_work_id,
 };
 
 use super::{EngagementReport, Planner, PlannerConfig};
@@ -80,7 +87,9 @@ impl Finisher for TokenBoundFinisher {
         let fs = &ctx.finish_sample;
         let cs = &ctx.claim_sample;
         // (1) there is a token-bound activation record.
-        let Some(act) = ctx.activation else { return false };
+        let Some(act) = ctx.activation else {
+            return false;
+        };
         // (2) Ready|Empty and not refreshing.
         if !fs.status_ready_or_empty || fs.refreshing {
             return false;
@@ -188,6 +197,112 @@ pub(crate) struct PlannerState {
     last_local_baseline_epoch_virtual_ms: Option<i64>,
 }
 
+/// Redacted planner-state projection (Module 9 §7): engagement,
+/// epoch, virtual clock, and turn byte counters from
+/// `PlannerState`. No handles, probes, or executor references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchPlannerStateInspection {
+    pub engaged: bool,
+    pub owner_epoch: Option<u64>,
+    pub virtual_now: Option<i64>,
+    pub bootstrap_window_open: bool,
+    pub bytes_this_turn: u64,
+    pub scope_namespace: Option<String>,
+    pub scope_generation: Option<u64>,
+}
+
+/// Redacted counter projection: slot/byte usage and bucket
+/// tokens. Internal mint counters and evidence-refusal markers
+/// never project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchCountersInspection {
+    pub slots_in_use: [u32; 4],
+    pub byte_spent: [u64; 4],
+    pub bucket_tokens: [f64; 4],
+    pub reserved_tokens: [u64; 4],
+    pub small_fetch_spent_bytes: u64,
+    pub small_fetch_window_start_virtual_ms: i64,
+}
+
+impl FetchCountersInspection {
+    fn project(counters: &BudgetCounters) -> Self {
+        FetchCountersInspection {
+            slots_in_use: counters.slots_in_use,
+            byte_spent: counters.byte_spent,
+            bucket_tokens: counters.bucket_tokens,
+            reserved_tokens: counters.reserved_tokens,
+            small_fetch_spent_bytes: counters.small_fetch_spent_bytes,
+            small_fetch_window_start_virtual_ms: counters.small_fetch_window_start_virtual_ms,
+        }
+    }
+}
+
+/// Redacted registration projection: identity, graph, triggers,
+/// episode policy, and counters lookup. Entitlement bindings
+/// are authority material and never project; the full
+/// `WorkDefinition` is represented by id+version only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchRegistrationInspection {
+    pub registration_id: String,
+    pub identity: FetchIdentity,
+    pub definition_id: String,
+    pub definition_version: u32,
+    pub shape: ExecutionShape,
+    pub triggers: Vec<TriggerSpec>,
+    pub depends_on: Vec<FetchIdentity>,
+    pub episode_nonce: u64,
+    pub seq: u64,
+    pub declared_class: FetchClass,
+    pub stamp_family: Option<String>,
+    pub executor_id: Option<String>,
+    pub restamp_on_rotate: bool,
+    pub finisher: FinisherKind,
+    pub episode_policy: EpisodePolicy,
+    pub critical_deadline_ms: Option<i64>,
+    pub episode_terminal: bool,
+    pub episode_plan_count: u64,
+}
+
+impl FetchRegistrationInspection {
+    fn project(record: RegistrationRecord, counters: &BudgetCounters) -> Self {
+        let episode_plan_count = counters
+            .episode_plan_count
+            .iter()
+            .find(|(key, _)| key.identity == record.identity && key.nonce == record.episode_nonce)
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
+        FetchRegistrationInspection {
+            registration_id: record.identity.registration_id(record.episode_nonce).0,
+            identity: record.identity.clone(),
+            definition_id: record.definition.definition_id.clone(),
+            definition_version: record.definition.version,
+            shape: record.shape,
+            triggers: record.triggers.clone(),
+            depends_on: record.depends_on.clone(),
+            episode_nonce: record.episode_nonce,
+            seq: record.seq,
+            declared_class: record.declared_class,
+            stamp_family: record.stamp_family.clone(),
+            executor_id: record.executor_id.clone(),
+            restamp_on_rotate: record.restamp_on_rotate,
+            finisher: record.finisher,
+            episode_policy: record.episode_policy.clone(),
+            critical_deadline_ms: record.critical_deadline_ms,
+            episode_terminal: record.episode_terminal,
+            episode_plan_count,
+        }
+    }
+}
+
+/// Bounded registration+counter snapshot value: the retained
+/// window plus the pre-limit total so truncation is measurable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FetchPlanInspection {
+    pub registrations: Vec<FetchRegistrationInspection>,
+    pub total_count: usize,
+    pub counters: FetchCountersInspection,
+}
+
 pub(crate) struct PlannerInner<S: PlanStore, L: LifecycleStore> {
     pub coordinator: Arc<LifecycleCoordinator<L>>,
     pub plan_store: Arc<S>,
@@ -203,12 +318,77 @@ pub(crate) struct PlannerInner<S: PlanStore, L: LifecycleStore> {
     pub lifecycle_store: Arc<L>,
     pub config: PlannerConfig,
     pub state: Mutex<PlannerState>,
+    pub diagnostics: Mutex<Option<DiagnosticsHandle>>,
 }
 
 fn lock_state<S: PlanStore, L: LifecycleStore>(
     inner: &PlannerInner<S, L>,
 ) -> std::sync::MutexGuard<'_, PlannerState> {
     inner.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Build one unstamped fetch evidence draft (the shared handle
+/// stamps it at emission, after the turn gate is released).
+fn fetch_record(
+    registration_id: Option<&str>,
+    reason_code: &'static str,
+    kind: EvidenceKind,
+    outcome: Option<DiagnosticOutcome>,
+    evidence: FetchEvidence,
+) -> EvidenceRecord {
+    let mut record = EvidenceRecord::new(
+        DiagnosticModule::Fetch,
+        kind,
+        reason_code,
+        EvidenceDetail::Fetch(evidence),
+    )
+    .with_entity(EntityRef {
+        operation_id: registration_id.map(|id| id.to_string()),
+        ..Default::default()
+    });
+    if let Some(outcome) = outcome {
+        record = record.with_outcome(outcome);
+    }
+    record
+}
+
+impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
+    fn diagnostic_handle(&self) -> Option<DiagnosticsHandle> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn diagnostic_enabled(&self) -> bool {
+        self.diagnostic_handle()
+            .is_some_and(|handle| handle.enabled_for(Level::Light))
+    }
+
+    fn emit_record(&self, record: EvidenceRecord) {
+        if let Some(handle) = self.diagnostic_handle() {
+            if handle.enabled_for(Level::Light) {
+                handle.record(record);
+            }
+        }
+    }
+
+    fn emit_fetch_error(&self, phase: FetchPhase, registration_id: Option<&str>, error: PlanError) {
+        if !self.diagnostic_enabled() {
+            return;
+        }
+        let (kind, outcome) = match error {
+            PlanError::Store => (EvidenceKind::Outcome, DiagnosticOutcome::Failed),
+            _ => (EvidenceKind::GateRejected, DiagnosticOutcome::Rejected),
+        };
+        self.emit_record(fetch_record(
+            registration_id,
+            error.code(),
+            kind,
+            Some(outcome),
+            FetchEvidence::new(phase),
+        ));
+    }
 }
 
 /// Backoff growth (§2): `min(initial × 2^(consumed−1),
@@ -267,7 +447,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     }
 
     fn work_of(&self, work_id: &str) -> Option<WorkRecord> {
-        self.coordinator.work(work_id).ok().flatten()
+        self.coordinator.work_full(work_id).ok().flatten()
     }
 
     // -- virtual clock (§9 subset in WP3; re-anchor in WP4) --
@@ -383,10 +563,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     }
 
     /// Effective class of a registration from durable waiters.
-    fn effective_class_of(
-        tx: &dyn PlanTx,
-        reg: &RegistrationRecord,
-    ) -> FetchClass {
+    fn effective_class_of(tx: &dyn PlanTx, reg: &RegistrationRecord) -> FetchClass {
         let waiter_classes: Vec<FetchClass> = tx
             .waiters()
             .iter()
@@ -410,10 +587,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         effective_class(declared, &waiter_classes)
     }
 
-    fn episode_counts(
-        counters: &super::types::BudgetCounters,
-        episode: &EpisodeKey,
-    ) -> (u64, u64) {
+    fn episode_counts(counters: &super::types::BudgetCounters, episode: &EpisodeKey) -> (u64, u64) {
         let plan = counters
             .episode_plan_count
             .iter()
@@ -434,7 +608,11 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         episode: &EpisodeKey,
         plan: u64,
     ) {
-        if let Some(slot) = counters.episode_plan_count.iter_mut().find(|(k, _)| k == episode) {
+        if let Some(slot) = counters
+            .episode_plan_count
+            .iter_mut()
+            .find(|(k, _)| k == episode)
+        {
             slot.1 = plan;
         } else {
             counters.episode_plan_count.push((episode.clone(), plan));
@@ -491,9 +669,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         Self::set_episode_count(&mut counters, &episode, plan + 1);
                     }
                     let regs = tx.registrations();
-                    if let Some(reg) =
-                        Self::find_registration_for_episode(&regs, episode)
-                    {
+                    if let Some(reg) = Self::find_registration_for_episode(&regs, episode) {
                         // Release into the class charged at
                         // claim (durable ClaimSample), never the
                         // possibly-reclassified effective class.
@@ -502,12 +678,9 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                             .iter()
                             .find(|s| s.attempt_id == attempt_id)
                             .map(|s| s.charged_class);
-                        let class = charged.unwrap_or_else(|| {
-                            Self::effective_class_of(tx, &reg)
-                        });
+                        let class = charged.unwrap_or_else(|| Self::effective_class_of(tx, &reg));
                         let idx = class.index();
-                        counters.slots_in_use[idx] =
-                            counters.slots_in_use[idx].saturating_sub(1);
+                        counters.slots_in_use[idx] = counters.slots_in_use[idx].saturating_sub(1);
                     }
                 }
                 tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
@@ -606,10 +779,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
 
     /// Diff helper (§5.3): attempts transitioning `None →
     /// Interrupted` between snapshots.
-    fn newly_interrupted(
-        before: &[AttemptRecord],
-        after: &[AttemptRecord],
-    ) -> Vec<AttemptRecord> {
+    fn newly_interrupted(before: &[AttemptRecord], after: &[AttemptRecord]) -> Vec<AttemptRecord> {
         let before_map: HashMap<&str, Option<AttemptOutcome>> = before
             .iter()
             .map(|a| (a.attempt_id.as_str(), a.outcome))
@@ -618,7 +788,11 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             .iter()
             .filter(|a| {
                 a.outcome == Some(AttemptOutcome::Interrupted)
-                    && before_map.get(a.attempt_id.as_str()).copied().flatten().is_none()
+                    && before_map
+                        .get(a.attempt_id.as_str())
+                        .copied()
+                        .flatten()
+                        .is_none()
                     && before_map.contains_key(a.attempt_id.as_str())
             })
             .cloned()
@@ -628,11 +802,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     /// Record every newly-interrupted attempt in a diff exactly
     /// once (consumption + slot release + expiry-window
     /// rollback). Returns the number recorded.
-    fn record_interrupted_diff(
-        &self,
-        before: &[AttemptRecord],
-        after: &[AttemptRecord],
-    ) -> usize {
+    fn record_interrupted_diff(&self, before: &[AttemptRecord], after: &[AttemptRecord]) -> usize {
         let mut n = 0;
         for attempt in Self::newly_interrupted(before, after) {
             if self.record_attempt_outcome(&attempt.attempt_id, &attempt.work_id, true) {
@@ -679,9 +849,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     }
 
     fn turn_gate_lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.turn_gate.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Bootstrap window state: in-memory mirror or durable
@@ -764,9 +932,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     /// the re-anchor tx at engage and at turn end — never a
     /// standalone pre-persist, errors propagated typed.
     fn persist_virtual_now(&self, now: i64) -> Result<(), PlanError> {
-        self.fenced_store.transact(|tx| {
-            tx.put_last_virtual_ms(now).map_err(|_| PlanError::Store)
-        })
+        self.fenced_store
+            .transact(|tx| tx.put_last_virtual_ms(now).map_err(|_| PlanError::Store))
     }
 }
 
@@ -786,11 +953,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         // Owner epoch claimed in engage's first transaction (§3).
         let owner_epoch = self
             .plan_store
-            .transact(|tx| {
-                tx.claim_owner_epoch().map_err(|_| PlanError::Store)
-            })?;
-        self.expected_epoch
-            .store(owner_epoch, Ordering::SeqCst);
+            .transact(|tx| tx.claim_owner_epoch().map_err(|_| PlanError::Store))?;
+        self.expected_epoch.store(owner_epoch, Ordering::SeqCst);
         {
             let mut st = lock_state(self);
             st.owner_epoch = Some(owner_epoch);
@@ -874,8 +1038,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         let _ = self.fenced_store.transact(|tx| {
                             let mut next = reg.clone();
                             next.episode_terminal = true;
-                            tx.put_registration(&next)
-                                .map_err(|_| PlanError::Store)?;
+                            tx.put_registration(&next).map_err(|_| PlanError::Store)?;
                             Ok::<(), PlanError>(())
                         });
                     }
@@ -895,7 +1058,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     RuntimeState::Suspended | RuntimeState::Terminated
                 ) =>
             {
-                return Err(PlanError::RuntimeSuspended)
+                return Err(PlanError::RuntimeSuspended);
             }
             Err(e) => return Err(PlanError::from(e)),
         }
@@ -1028,7 +1191,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
             }
             let epoch_id = mint_epoch_id(existing_epoch.as_deref(), pid, nanos);
-            tx.put_clock_epoch_id(&epoch_id).map_err(|_| PlanError::Store)?;
+            tx.put_clock_epoch_id(&epoch_id)
+                .map_err(|_| PlanError::Store)?;
             tx.put_last_virtual_ms(now0).map_err(|_| PlanError::Store)?;
             Ok::<i64, PlanError>(now0)
         })?;
@@ -1080,8 +1244,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 let Some(entry) = ledger.iter().find(|e| e.work_id == work.work_id) else {
                     continue;
                 };
-                let Some(reg) = Self::find_registration_for_episode(&regs, &entry.episode)
-                else {
+                let Some(reg) = Self::find_registration_for_episode(&regs, &entry.episode) else {
                     continue;
                 };
                 if reg.shape != super::types::ExecutionShape::Delegated {
@@ -1116,8 +1279,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     .map(|w| w.class)
                     .collect();
                 let class = effective_class(breg.declared_class, &waiter_classes);
-                slots[class.index()] =
-                    slots[class.index()].saturating_add(breg.charges);
+                slots[class.index()] = slots[class.index()].saturating_add(breg.charges);
             }
             let mut counters = tx.counters();
             counters.slots_in_use = slots;
@@ -1140,8 +1302,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         works.contains(a.work_id.as_str())
                             && matches!(
                                 a.outcome,
-                                Some(AttemptOutcome::Failed)
-                                    | Some(AttemptOutcome::Interrupted)
+                                Some(AttemptOutcome::Failed) | Some(AttemptOutcome::Interrupted)
                             )
                     })
                     .count() as u64;
@@ -1218,16 +1379,13 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             .fenced_store
             .transact(|tx| Ok((tx.works_ledger(), tx.waiters(), tx.sessions())))?;
         for reg in &regs {
-            if reg.episode_terminal
-                || reg.shape == super::types::ExecutionShape::Delegated
-            {
+            if reg.episode_terminal || reg.shape == super::types::ExecutionShape::Delegated {
                 continue;
             }
             let work_id = deterministic_work_id(&reg.identity, reg.episode_nonce);
             let has_history = attempts.iter().any(|a| a.work_id == work_id)
-                || ledger.iter().any(|e| {
-                    e.work_id == work_id
-                }) && attempts.iter().any(|a| a.work_id == work_id);
+                || ledger.iter().any(|e| e.work_id == work_id)
+                    && attempts.iter().any(|a| a.work_id == work_id);
             let session = sessions.iter().find(|s| s.identity == reg.identity);
             if !has_history && session.is_none() {
                 continue;
@@ -1238,9 +1396,9 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             if session.is_some() {
                 self.fenced_store.transact(|tx| {
                     tx.put_tombstone(&Tombstone {
-                        key: TombstoneKey::RegistrationId(reg.identity.registration_id(
-                            reg.episode_nonce,
-                        )),
+                        key: TombstoneKey::RegistrationId(
+                            reg.identity.registration_id(reg.episode_nonce),
+                        ),
                         reason: CancelReason::WaiterClose,
                         recorded_at_virtual_ms: now,
                     })
@@ -1293,15 +1451,16 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         if rec.episode_nonce == 0 {
             rec.episode_nonce = self.fenced_store.transact(|tx| {
                 let mut counters = tx.counters();
-                counters.episode_nonce_counter =
-                    counters.episode_nonce_counter.saturating_add(1);
+                counters.episode_nonce_counter = counters.episode_nonce_counter.saturating_add(1);
                 let minted = counters.episode_nonce_counter;
                 tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                 Ok::<u64, PlanError>(minted)
             })?;
-        } else if self.registrations().iter().any(|r| {
-            r.identity == rec.identity && r.episode_nonce == rec.episode_nonce
-        }) {
+        } else if self
+            .registrations()
+            .iter()
+            .any(|r| r.identity == rec.identity && r.episode_nonce == rec.episode_nonce)
+        {
             return Err(PlanError::DuplicateRegistration);
         }
         let existing = self.registrations();
@@ -1327,7 +1486,10 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             || self
                 .fenced_store
                 .transact(|tx| {
-                    Ok(tx.counters().bootstrap_window_opened_at_virtual_ms.is_some())
+                    Ok(tx
+                        .counters()
+                        .bootstrap_window_opened_at_virtual_ms
+                        .is_some())
                 })
                 .unwrap_or(false);
         let ctx = RegistrationContext {
@@ -1352,30 +1514,21 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         if let Some(ceiling) = self.config.budget.max_attempts_by_class[class_idx] {
             rec.episode_policy.max_attempts = ceiling;
         }
-        rec.episode_policy.backoff_initial_ms =
-            self.config.budget.backoff_ms_by_class[class_idx];
-        rec.episode_policy.backoff_max_ms =
-            self.config.budget.backoff_max_ms_by_class[class_idx];
+        rec.episode_policy.backoff_initial_ms = self.config.budget.backoff_ms_by_class[class_idx];
+        rec.episode_policy.backoff_max_ms = self.config.budget.backoff_max_ms_by_class[class_idx];
         rec.definition.retry_delay_ms = grown_backoff(&rec.episode_policy, 0);
 
         let reg_id = self.fenced_store.transact(|tx| {
             let mut counters = tx.counters();
             if rec.episode_nonce == 0 {
-                counters.episode_nonce_counter =
-                    counters.episode_nonce_counter.saturating_add(1);
+                counters.episode_nonce_counter = counters.episode_nonce_counter.saturating_add(1);
                 rec.episode_nonce = counters.episode_nonce_counter;
             } else {
                 counters.episode_nonce_counter =
                     counters.episode_nonce_counter.max(rec.episode_nonce);
             }
             if rec.seq == 0 {
-                rec.seq = tx
-                    .registrations()
-                    .iter()
-                    .map(|r| r.seq)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
+                rec.seq = tx.registrations().iter().map(|r| r.seq).max().unwrap_or(0) + 1;
             }
             tx.put_registration(&rec).map_err(|_| PlanError::Store)?;
             for (i, _) in rec.triggers.iter().enumerate() {
@@ -1451,10 +1604,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             let bootstraps = tx.bootstrap_registrations();
             let recordings = tx.bootstrap_recordings();
             let mut w = waiter;
-            w.durability_durable = matches!(
-                w.class,
-                FetchClass::Critical | FetchClass::Foreground
-            );
+            w.durability_durable = matches!(w.class, FetchClass::Critical | FetchClass::Foreground);
             if let Some(reg) = Self::resolve_registration(&regs, reg_id) {
                 if reg.episode_terminal || w.identity != reg.identity {
                     return Err(PlanError::NotFound);
@@ -1463,20 +1613,17 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 tx.put_waiter(&w).map_err(|_| PlanError::Store)?;
                 let after = Self::effective_class_of(tx, &reg);
                 if before != after {
-                    let work_id =
-                        deterministic_work_id(&reg.identity, reg.episode_nonce);
+                    let work_id = deterministic_work_id(&reg.identity, reg.episode_nonce);
                     let held = attempts
                         .iter()
                         .filter(|a| a.work_id == work_id && a.outcome.is_none())
                         .count() as u32;
                     if held > 0 {
                         let mut counters = tx.counters();
-                        counters.slots_in_use[before.index()] = counters
-                            .slots_in_use[before.index()]
-                            .saturating_sub(held);
-                        counters.slots_in_use[after.index()] = counters
-                            .slots_in_use[after.index()]
-                            .saturating_add(held);
+                        counters.slots_in_use[before.index()] =
+                            counters.slots_in_use[before.index()].saturating_sub(held);
+                        counters.slots_in_use[after.index()] =
+                            counters.slots_in_use[after.index()].saturating_add(held);
                         tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                     }
                 }
@@ -1489,20 +1636,12 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 if breg.episode_terminal || w.identity != breg.identity {
                     return Err(PlanError::NotFound);
                 }
-                let before = Self::effective_class_for_identity(
-                    tx,
-                    &breg.identity,
-                    breg.declared_class,
-                );
+                let before =
+                    Self::effective_class_for_identity(tx, &breg.identity, breg.declared_class);
                 tx.put_waiter(&w).map_err(|_| PlanError::Store)?;
-                let after = Self::effective_class_for_identity(
-                    tx,
-                    &breg.identity,
-                    breg.declared_class,
-                );
-                let recorded = recordings
-                    .iter()
-                    .any(|r| r.registration_id == reg_id.0);
+                let after =
+                    Self::effective_class_for_identity(tx, &breg.identity, breg.declared_class);
+                let recorded = recordings.iter().any(|r| r.registration_id == reg_id.0);
                 let released = tx
                     .counters()
                     .bootstrap_released
@@ -1510,12 +1649,10 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     .any(|x| x == &reg_id.0);
                 if before != after && !recorded && !released {
                     let mut counters = tx.counters();
-                    counters.slots_in_use[before.index()] = counters
-                        .slots_in_use[before.index()]
-                        .saturating_sub(breg.charges);
-                    counters.slots_in_use[after.index()] = counters
-                        .slots_in_use[after.index()]
-                        .saturating_add(breg.charges);
+                    counters.slots_in_use[before.index()] =
+                        counters.slots_in_use[before.index()].saturating_sub(breg.charges);
+                    counters.slots_in_use[after.index()] =
+                        counters.slots_in_use[after.index()].saturating_add(breg.charges);
                     tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                 }
                 return Ok::<(), PlanError>(());
@@ -1536,9 +1673,10 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             let bootstraps = tx.bootstrap_registrations();
             let recordings = tx.bootstrap_recordings();
             if let Some(reg) = Self::resolve_registration(&regs, reg_id) {
-                let exists = tx.waiters().iter().any(|w| {
-                    w.waiter_id == *waiter_id && w.identity == reg.identity
-                });
+                let exists = tx
+                    .waiters()
+                    .iter()
+                    .any(|w| w.waiter_id == *waiter_id && w.identity == reg.identity);
                 if !exists {
                     return Err(PlanError::NotFound);
                 }
@@ -1546,20 +1684,17 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 tx.remove_waiter(waiter_id).map_err(|_| PlanError::Store)?;
                 let after = Self::effective_class_of(tx, &reg);
                 if before != after {
-                    let work_id =
-                        deterministic_work_id(&reg.identity, reg.episode_nonce);
+                    let work_id = deterministic_work_id(&reg.identity, reg.episode_nonce);
                     let held = attempts
                         .iter()
                         .filter(|a| a.work_id == work_id && a.outcome.is_none())
                         .count() as u32;
                     if held > 0 {
                         let mut counters = tx.counters();
-                        counters.slots_in_use[before.index()] = counters
-                            .slots_in_use[before.index()]
-                            .saturating_sub(held);
-                        counters.slots_in_use[after.index()] = counters
-                            .slots_in_use[after.index()]
-                            .saturating_add(held);
+                        counters.slots_in_use[before.index()] =
+                            counters.slots_in_use[before.index()].saturating_sub(held);
+                        counters.slots_in_use[after.index()] =
+                            counters.slots_in_use[after.index()].saturating_add(held);
                         tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                     }
                 }
@@ -1569,26 +1704,19 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 .iter()
                 .find(|r| r.identity.registration_id(r.episode_nonce) == *reg_id)
             {
-                let exists = tx.waiters().iter().any(|w| {
-                    w.waiter_id == *waiter_id && w.identity == breg.identity
-                });
+                let exists = tx
+                    .waiters()
+                    .iter()
+                    .any(|w| w.waiter_id == *waiter_id && w.identity == breg.identity);
                 if !exists {
                     return Err(PlanError::NotFound);
                 }
-                let before = Self::effective_class_for_identity(
-                    tx,
-                    &breg.identity,
-                    breg.declared_class,
-                );
+                let before =
+                    Self::effective_class_for_identity(tx, &breg.identity, breg.declared_class);
                 tx.remove_waiter(waiter_id).map_err(|_| PlanError::Store)?;
-                let after = Self::effective_class_for_identity(
-                    tx,
-                    &breg.identity,
-                    breg.declared_class,
-                );
-                let recorded = recordings
-                    .iter()
-                    .any(|r| r.registration_id == reg_id.0);
+                let after =
+                    Self::effective_class_for_identity(tx, &breg.identity, breg.declared_class);
+                let recorded = recordings.iter().any(|r| r.registration_id == reg_id.0);
                 let released = tx
                     .counters()
                     .bootstrap_released
@@ -1596,12 +1724,10 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     .any(|x| x == &reg_id.0);
                 if before != after && !recorded && !released {
                     let mut counters = tx.counters();
-                    counters.slots_in_use[before.index()] = counters
-                        .slots_in_use[before.index()]
-                        .saturating_sub(breg.charges);
-                    counters.slots_in_use[after.index()] = counters
-                        .slots_in_use[after.index()]
-                        .saturating_add(breg.charges);
+                    counters.slots_in_use[before.index()] =
+                        counters.slots_in_use[before.index()].saturating_sub(breg.charges);
+                    counters.slots_in_use[after.index()] =
+                        counters.slots_in_use[after.index()].saturating_add(breg.charges);
                     tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                 }
                 return Ok::<(), PlanError>(());
@@ -1665,7 +1791,9 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         // Endpoint lookup: host-declared payload class names;
         // try the class debug/lowercase spellings, refuse typed
         // when a declaration exists but names no endpoint.
-        let endpoint = self.fenced_store.transact(|tx| Ok(tx.endpoint_declaration()))?;
+        let endpoint = self
+            .fenced_store
+            .transact(|tx| Ok(tx.endpoint_declaration()))?;
         let endpoint_id = match &endpoint {
             Some(decl) => {
                 let debug = format!("{:?}", reg.declared_class);
@@ -1746,10 +1874,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     /// First-use revalidation (§7.2): host-called before first
     /// delivery/use of a session; revalidates the binding and
     /// refuses typed on mismatch/loss.
-    pub(crate) fn validate_first_use_inner(
-        &self,
-        session_id: &str,
-    ) -> Result<(), PlanError> {
+    pub(crate) fn validate_first_use_inner(&self, session_id: &str) -> Result<(), PlanError> {
         let session = self
             .sessions()
             .into_iter()
@@ -1790,10 +1915,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             ownership_generation: attempt.ownership_generation,
             identity: reg.identity.clone(),
         };
-        let is_bulk = self
-            .sessions()
-            .iter()
-            .any(|s| s.identity == reg.identity);
+        let is_bulk = self.sessions().iter().any(|s| s.identity == reg.identity);
         if is_bulk {
             if let Some(executor) = &self.config.transfer_executor {
                 executor.request_cancel(&arm);
@@ -1840,7 +1962,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             }
             for (sid, digest) in tx.chunk_keys() {
                 if sid == sid_owned {
-                    tx.delete_chunk(&sid, &digest).map_err(|_| PlanError::Store)?;
+                    tx.delete_chunk(&sid, &digest)
+                        .map_err(|_| PlanError::Store)?;
                 }
             }
             Ok::<(), PlanError>(())
@@ -2016,7 +2139,9 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         for reg in &regs {
             if in_family(reg)
                 && reg.identity.validity_scope() != identity
-                && !predecessors.iter().any(|x| x == reg.identity.validity_scope())
+                && !predecessors
+                    .iter()
+                    .any(|x| x == reg.identity.validity_scope())
             {
                 predecessors.push(reg.identity.validity_scope().to_string());
             }
@@ -2060,16 +2185,16 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         if spec.kind != TriggerKind::OnScopeActivation {
                             continue;
                         }
-                        if let Some(state) = states.iter_mut().find(|s| {
-                            s.identity == *ident && s.spec_index == i
-                        }) {
+                        if let Some(state) = states
+                            .iter_mut()
+                            .find(|s| s.identity == *ident && s.spec_index == i)
+                        {
                             state.latch = Some(latch.clone());
                             state.fired_at_virtual_ms = Some(now);
                             state.ttl_expires_virtual_ms =
                                 spec.ttl_ms.map(|t| now.saturating_add(t));
                             state.consumed = false;
-                            tx.put_trigger_state(state)
-                                .map_err(|_| PlanError::Store)?;
+                            tx.put_trigger_state(state).map_err(|_| PlanError::Store)?;
                         }
                     }
                 }
@@ -2122,8 +2247,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         if reg.episode_nonce == 0 {
             reg.episode_nonce = self.fenced_store.transact(|tx| {
                 let mut counters = tx.counters();
-                counters.episode_nonce_counter =
-                    counters.episode_nonce_counter.saturating_add(1);
+                counters.episode_nonce_counter = counters.episode_nonce_counter.saturating_add(1);
                 let minted = counters.episode_nonce_counter;
                 tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                 Ok::<u64, PlanError>(minted)
@@ -2152,15 +2276,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 Ok(tx
                     .bootstrap_registrations()
                     .into_iter()
-                    .filter(|r| {
-                        r.identity.registration_id(r.episode_nonce) != reg_id
-                    })
-                    .map(|r| {
-                        (
-                            r.identity.registration_id(r.episode_nonce),
-                            r.charges,
-                        )
-                    })
+                    .filter(|r| r.identity.registration_id(r.episode_nonce) != reg_id)
+                    .map(|r| (r.identity.registration_id(r.episode_nonce), r.charges))
                     .collect())
             })
             .unwrap_or_default();
@@ -2244,17 +2361,11 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             return false;
         }
         match self.expected_stamp_for(&reg.identity) {
-            Some(StampExpectation::HandleGeneration(g)) => {
-                evidence.scope_generation == g
-            }
-            Some(StampExpectation::DeclaredStamp(s)) => {
-                evidence.declared_stamp == Some(s)
-            }
+            Some(StampExpectation::HandleGeneration(g)) => evidence.scope_generation == g,
+            Some(StampExpectation::DeclaredStamp(s)) => evidence.declared_stamp == Some(s),
             None => match &reg.identity.scope {
                 ScopeIdentity::Handle { .. } => false,
-                ScopeIdentity::HandleLess { .. } => {
-                    evidence.declared_stamp.is_some()
-                }
+                ScopeIdentity::HandleLess { .. } => evidence.declared_stamp.is_some(),
             },
         }
     }
@@ -2281,10 +2392,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     Ok(tx
                         .bootstrap_registrations()
                         .into_iter()
-                        .find(|r| {
-                            r.identity.registration_id(r.episode_nonce)
-                                == *reg_id
-                        }))
+                        .find(|r| r.identity.registration_id(r.episode_nonce) == *reg_id))
                 })?
                 .ok_or(PlanError::NotFound)?;
             if !self.bootstrap_evidence_ok(&breg, ev) {
@@ -2332,8 +2440,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             .map_err(|_| PlanError::Store)?;
             let mut counters = tx.counters();
             let class = reg.declared_class;
-            counters.slots_in_use[class.index()] = counters.slots_in_use[class.index()]
-                .saturating_sub(reg.charges);
+            counters.slots_in_use[class.index()] =
+                counters.slots_in_use[class.index()].saturating_sub(reg.charges);
             let episode = EpisodeKey {
                 identity: reg.identity.clone(),
                 nonce: reg.episode_nonce,
@@ -2434,8 +2542,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         if let Some(new_reg) = &redrive {
             self.coordinator
                 .register_definition(new_reg.definition.clone());
-            let work_id =
-                deterministic_work_id(&new_reg.identity, new_reg.episode_nonce);
+            let work_id = deterministic_work_id(&new_reg.identity, new_reg.episode_nonce);
             self.coordinator
                 .register_work(
                     &new_reg.definition.definition_id,
@@ -2544,12 +2651,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 return false;
             }
             match self.expected_stamp_for(identity) {
-                Some(StampExpectation::HandleGeneration(g)) => {
-                    sample.scope_generation == g
-                }
-                Some(StampExpectation::DeclaredStamp(s)) => {
-                    sample.declared_stamp == Some(s)
-                }
+                Some(StampExpectation::HandleGeneration(g)) => sample.scope_generation == g,
+                Some(StampExpectation::DeclaredStamp(s)) => sample.declared_stamp == Some(s),
                 None => true,
             }
         };
@@ -2625,10 +2728,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     /// (handle-presented) or the durable latch (handle-less) —
     /// never from the M7 validity generation, never from the
     /// finish sample itself. `None` ⇒ fail closed typed.
-    pub(crate) fn expected_stamp_for(
-        &self,
-        identity: &FetchIdentity,
-    ) -> Option<StampExpectation> {
+    pub(crate) fn expected_stamp_for(&self, identity: &FetchIdentity) -> Option<StampExpectation> {
         match &identity.scope {
             ScopeIdentity::Handle { namespace } => {
                 let handle = lock_state(self).handle.clone();
@@ -2726,10 +2826,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     }
                 }
             }
-            for state in states
-                .iter()
-                .filter(|s| s.identity == reg.identity)
-            {
+            for state in states.iter().filter(|s| s.identity == reg.identity) {
                 tx.put_trigger_state(state).map_err(|_| PlanError::Store)?;
             }
             Ok::<(), PlanError>(())
@@ -2773,8 +2870,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     break;
                 }
                 calls += 1;
-                let granted =
-                    matches!(probe.probe(subset), ProbeOutcome::Granted);
+                let granted = matches!(probe.probe(subset), ProbeOutcome::Granted);
                 let transition: Option<TriggerKind> = self
                     .fenced_store
                     .transact(|tx| {
@@ -2797,15 +2893,10 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                                 .entitlement_prev_outcome
                                 .push((subset.clone(), granted));
                         }
-                        tx.put_counters(&counters)
-                            .map_err(|_| PlanError::Store)?;
+                        tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
                         Ok::<Option<TriggerKind>, PlanError>(match (prev, granted) {
-                            (Some(true), false) => {
-                                Some(TriggerKind::OnEntitlementLoss)
-                            }
-                            (Some(false), true) => {
-                                Some(TriggerKind::OnEntitlementGain)
-                            }
+                            (Some(true), false) => Some(TriggerKind::OnEntitlementLoss),
+                            (Some(false), true) => Some(TriggerKind::OnEntitlementGain),
                             _ => None,
                         })
                     })
@@ -3047,23 +3138,24 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 .any(|a| a.work_id == work_id && a.outcome.is_none());
             // Bootstrap-epoch term: interval overlaps the
             // durable [opened, closed) window.
-            let bootstrap_attributable =
-                match counters.bootstrap_window_opened_at_virtual_ms {
-                    Some(opened) => {
-                        opened <= now
-                            && counters
+            let bootstrap_attributable = match counters.bootstrap_window_opened_at_virtual_ms {
+                Some(opened) => {
+                    opened <= now
+                        && counters
+                            .bootstrap_window_closed_at_virtual_ms
+                            .map(|c| c > since)
+                            .unwrap_or(true)
+                        && (counters.bootstrap_window_open
+                            || opened > since
+                            || counters
                                 .bootstrap_window_closed_at_virtual_ms
                                 .map(|c| c > since)
-                                .unwrap_or(true)
-                            && (counters.bootstrap_window_open || opened > since || counters.bootstrap_window_closed_at_virtual_ms.map(|c| c > since).unwrap_or(false))
-                    }
-                    None => false,
-                };
+                                .unwrap_or(false))
+                }
+                None => false,
+            };
             let transition_expected = transition_at.is_some_and(in_interval);
-            let local_expected = self
-                .config
-                .declared_local_baseline
-                .contains(&reg.identity)
+            let local_expected = self.config.declared_local_baseline.contains(&reg.identity)
                 && local_epoch.is_some_and(in_interval);
             if !(claimed_attributable
                 || live_attributable
@@ -3142,12 +3234,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             }
             let detail = work.work_id.clone();
             let _ = self.coordinator.cancel_work(&work.work_id);
-            self.record_violation_once(
-                ViolationKind::UnplannedAnchor,
-                None,
-                &detail,
-                now,
-            );
+            self.record_violation_once(ViolationKind::UnplannedAnchor, None, &detail, now);
         }
     }
 
@@ -3180,22 +3267,21 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         let _ = self.blob_apply(&|tx| {
             for (sid, digest) in tx.chunk_keys() {
                 if !referenced.contains(&(sid.clone(), digest.clone())) {
-                    tx.delete_chunk(&sid, &digest).map_err(|_| PlanError::Store)?;
+                    tx.delete_chunk(&sid, &digest)
+                        .map_err(|_| PlanError::Store)?;
                 }
             }
             Ok::<(), PlanError>(())
         });
     }
 
-pub(crate) fn tombstone_and_request(
+    pub(crate) fn tombstone_and_request(
         &self,
         reg: &RegistrationRecord,
         reason: CancelReason,
         now: i64,
     ) -> bool {
-        let key = TombstoneKey::RegistrationId(
-            reg.identity.registration_id(reg.episode_nonce),
-        );
+        let key = TombstoneKey::RegistrationId(reg.identity.registration_id(reg.episode_nonce));
         let written = self
             .fenced_store
             .transact(|tx| {
@@ -3266,12 +3352,11 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
     /// Bulk/Background occupants for Critical/Foreground candidates.
     /// Uses existing cancellation+finish paths (no ad-hoc slot counter
     /// mutation). Returns true if a preemption was completed.
-    fn preempt_lower_slot_occupant(
-        &self,
-        candidate_effective: FetchClass,
-        now: i64,
-    ) -> bool {
-        if !matches!(candidate_effective, FetchClass::Critical | FetchClass::Foreground) {
+    fn preempt_lower_slot_occupant(&self, candidate_effective: FetchClass, now: i64) -> bool {
+        if !matches!(
+            candidate_effective,
+            FetchClass::Critical | FetchClass::Foreground
+        ) {
             return false;
         }
         let regs = self.registrations();
@@ -3280,24 +3365,60 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             .fenced_store
             .transact(|tx| Ok(tx.attempt_ledger()))
             .unwrap_or_default();
-        let mut best: Option<(FetchClass, u64, RegistrationRecord, String, crate::lifecycle::AttemptRecord)> = None;
+        let mut best: Option<(
+            FetchClass,
+            u64,
+            RegistrationRecord,
+            String,
+            crate::lifecycle::AttemptRecord,
+        )> = None;
         for att in attempts.iter().filter(|a| a.outcome.is_none()) {
-            let Some(entry) = ledger.iter().find(|e| e.attempt_id == att.attempt_id) else { continue; };
-            let Some(reg) = regs.iter().find(|r| deterministic_work_id(&r.identity, r.episode_nonce) == entry.work_id) else { continue; };
-            let charged = self.fenced_store.transact(|tx| {
-                Ok(tx.claim_samples().into_iter().find(|s| s.attempt_id == att.attempt_id).map(|s| s.charged_class))
-            }).ok().flatten().unwrap_or(reg.declared_class);
-            if !matches!(charged, FetchClass::Bulk | FetchClass::Background) { continue; }
-            if charged.index() <= candidate_effective.index() { continue; }
+            let Some(entry) = ledger.iter().find(|e| e.attempt_id == att.attempt_id) else {
+                continue;
+            };
+            let Some(reg) = regs
+                .iter()
+                .find(|r| deterministic_work_id(&r.identity, r.episode_nonce) == entry.work_id)
+            else {
+                continue;
+            };
+            let charged = self
+                .fenced_store
+                .transact(|tx| {
+                    Ok(tx
+                        .claim_samples()
+                        .into_iter()
+                        .find(|s| s.attempt_id == att.attempt_id)
+                        .map(|s| s.charged_class))
+                })
+                .ok()
+                .flatten()
+                .unwrap_or(reg.declared_class);
+            if !matches!(charged, FetchClass::Bulk | FetchClass::Background) {
+                continue;
+            }
+            if charged.index() <= candidate_effective.index() {
+                continue;
+            }
             let dominated = match &best {
                 None => true,
-                Some((bc, bseq, _, _, _)) => charged.index() > bc.index() || (charged == *bc && reg.seq < *bseq),
+                Some((bc, bseq, _, _, _)) => {
+                    charged.index() > bc.index() || (charged == *bc && reg.seq < *bseq)
+                }
             };
             if dominated {
-                best = Some((charged, reg.seq, reg.clone(), entry.work_id.clone(), att.clone()));
+                best = Some((
+                    charged,
+                    reg.seq,
+                    reg.clone(),
+                    entry.work_id.clone(),
+                    att.clone(),
+                ));
             }
         }
-        let Some((_class, _seq, reg, work_id, attempt)) = best else { return false; };
+        let Some((_class, _seq, reg, work_id, attempt)) = best else {
+            return false;
+        };
 
         // Durable tombstone + cancellation request (existing path).
         self.tombstone_and_request(&reg, CancelReason::Preempted, now);
@@ -3326,7 +3447,11 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 true
             }
             Err(e) => {
-                self.record_violation(ViolationKind::FenceRejected, Some(reg.identity.clone()), &format!("preempt finish failed: {e:?}"));
+                self.record_violation(
+                    ViolationKind::FenceRejected,
+                    Some(reg.identity.clone()),
+                    &format!("preempt finish failed: {e:?}"),
+                );
                 false
             }
         }
@@ -3370,9 +3495,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         .iter()
                         .find(|e| &e.work_id == wid)
                         .map(|e| e.episode.clone());
-                    let reg = episode.and_then(|ep| {
-                        Self::find_registration_for_episode(&regs, &ep)
-                    });
+                    let reg =
+                        episode.and_then(|ep| Self::find_registration_for_episode(&regs, &ep));
                     (wid.clone(), reg)
                 }
             };
@@ -3395,9 +3519,9 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     self.mark_episode_terminal(r);
                 }
                 let key = tombstone.key.clone();
-                let _ = self.fenced_store.transact(|tx| {
-                    tx.remove_tombstone(&key).map_err(|_| PlanError::Store)
-                });
+                let _ = self
+                    .fenced_store
+                    .transact(|tx| tx.remove_tombstone(&key).map_err(|_| PlanError::Store));
                 discharged += 1;
                 continue;
             }
@@ -3415,10 +3539,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 // for this registration's shape.
                 let expected_executor = reg.as_ref().and_then(|r| {
                     r.executor_id.clone().or_else(|| {
-                        let is_bulk = self
-                            .sessions()
-                            .iter()
-                            .any(|s| s.identity == r.identity);
+                        let is_bulk = self.sessions().iter().any(|s| s.identity == r.identity);
                         if is_bulk {
                             self.config
                                 .transfer_executor
@@ -3432,8 +3553,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         }
                     })
                 });
-                let foreign = live_attempt.claim_instance
-                    != self.coordinator.instance_id()
+                let foreign = live_attempt.claim_instance != self.coordinator.instance_id()
                     || expected_executor
                         .is_some_and(|expected| expected != live_attempt.executor_id);
                 if foreign {
@@ -3451,9 +3571,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             }
             // Delegated InProgress works: `cancel_work` refuses
             // (frozen) and the loop never calls it there (§14).
-            if work.delegated_module.is_some()
-                && work.state == WorkState::InProgress
-            {
+            if work.delegated_module.is_some() && work.state == WorkState::InProgress {
                 continue;
             }
             match self.coordinator.cancel_work(&work_id) {
@@ -3465,16 +3583,16 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         self.mark_episode_terminal(r);
                     }
                     let key = tombstone.key.clone();
-                    let _ = self.fenced_store.transact(|tx| {
-                        tx.remove_tombstone(&key).map_err(|_| PlanError::Store)
-                    });
+                    let _ = self
+                        .fenced_store
+                        .transact(|tx| tx.remove_tombstone(&key).map_err(|_| PlanError::Store));
                     discharged += 1;
                 }
                 Err(LifecycleError::NotFound) => {
                     let key = tombstone.key.clone();
-                    let _ = self.fenced_store.transact(|tx| {
-                        tx.remove_tombstone(&key).map_err(|_| PlanError::Store)
-                    });
+                    let _ = self
+                        .fenced_store
+                        .transact(|tx| tx.remove_tombstone(&key).map_err(|_| PlanError::Store));
                     discharged += 1;
                 }
                 Err(_) => {}
@@ -3500,10 +3618,10 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         let already = self
             .fenced_store
             .transact(|tx| {
-                Ok(tx.tombstones().iter().any(|t| {
-                    t.key
-                        == TombstoneKey::RegistrationId(reg_id.clone())
-                }))
+                Ok(tx
+                    .tombstones()
+                    .iter()
+                    .any(|t| t.key == TombstoneKey::RegistrationId(reg_id.clone())))
             })
             .unwrap_or(false);
         if already {
@@ -3692,20 +3810,14 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
 
     /// §13 `can_retry` coupling query: `None` (no episode) means
     /// the caller must NOT suppress retry.
-    pub(crate) fn episode_state_inner(
-        &self,
-        identity: &FetchIdentity,
-    ) -> Option<EpisodeState> {
+    pub(crate) fn episode_state_inner(&self, identity: &FetchIdentity) -> Option<EpisodeState> {
         let regs = self.registrations();
         // Prefer a non-terminal registration, latest nonce.
         let reg = regs
             .iter()
             .filter(|r| &r.identity == identity)
             .max_by_key(|r| (r.episode_nonce, !r.episode_terminal))?;
-        let counters = self
-            .fenced_store
-            .transact(|tx| Ok(tx.counters()))
-            .ok()?;
+        let counters = self.fenced_store.transact(|tx| Ok(tx.counters())).ok()?;
         if Self::episode_exhausted(&counters, reg) {
             Some(EpisodeState::Exhausted)
         } else {
@@ -3867,9 +3979,9 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 .iter()
                 .any(|a| a.work_id == work_id && a.outcome.is_none());
             let current_latch = self.current_latch(reg);
-            let is_latest_for_identity = !regs.iter().any(|r| {
-                r.identity == reg.identity && r.episode_nonce > reg.episode_nonce
-            });
+            let is_latest_for_identity = !regs
+                .iter()
+                .any(|r| r.identity == reg.identity && r.episode_nonce > reg.episode_nonce);
             let mut queue_redrive = false;
             self.fenced_store.transact(|tx| {
                 let mut states = tx.trigger_states();
@@ -3897,22 +4009,15 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         // NewEpisodePerRefire redrive (latest
                         // nonce for the identity, due).
                         if is_latest_for_identity
-                            && matches!(
-                                spec.kind,
-                                TriggerKind::PeriodicRefire { .. }
-                            )
+                            && matches!(spec.kind, TriggerKind::PeriodicRefire { .. })
                             && reg.episode_policy.periodic_refire_episode
                                 == super::types::PeriodicEpisodeRule::NewEpisodePerRefire
                         {
-                            if let TriggerKind::PeriodicRefire { interval_ms } =
-                                &spec.kind
-                            {
+                            if let TriggerKind::PeriodicRefire { interval_ms } = &spec.kind {
                                 let due = match state.fired_at_virtual_ms {
                                     None => true,
                                     Some(fired) => {
-                                        now >= fired.saturating_add(
-                                            (*interval_ms).max(0),
-                                        )
+                                        now >= fired.saturating_add((*interval_ms).max(0))
                                     }
                                 };
                                 if due {
@@ -3956,9 +4061,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                                             StampClass::TriggerTtl,
                                             format!(
                                                 "{}:{}",
-                                                reg.identity
-                                                    .registration_id(reg.episode_nonce)
-                                                    .0,
+                                                reg.identity.registration_id(reg.episode_nonce).0,
                                                 i
                                             ),
                                             now,
@@ -3974,9 +4077,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         TriggerKind::PeriodicRefire { interval_ms } => {
                             let due = match state.fired_at_virtual_ms {
                                 None => true,
-                                Some(fired) => {
-                                    now >= fired.saturating_add((*interval_ms).max(0))
-                                }
+                                Some(fired) => now >= fired.saturating_add((*interval_ms).max(0)),
                             };
                             if !due {
                                 continue;
@@ -4014,9 +4115,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                                     StampClass::TriggerTtl,
                                     format!(
                                         "{}:{}",
-                                        reg.identity
-                                            .registration_id(reg.episode_nonce)
-                                            .0,
+                                        reg.identity.registration_id(reg.episode_nonce).0,
                                         i
                                     ),
                                     now,
@@ -4031,10 +4130,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     }
                 }
                 if dirty {
-                    for state in states
-                        .iter()
-                        .filter(|s| s.identity == reg.identity)
-                    {
+                    for state in states.iter().filter(|s| s.identity == reg.identity) {
                         tx.put_trigger_state(state).map_err(|_| PlanError::Store)?;
                     }
                 }
@@ -4064,22 +4160,14 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
         let mut new_reg: Option<RegistrationRecord> = None;
         self.fenced_store.transact(|tx| {
             let mut counters = tx.counters();
-            counters.episode_nonce_counter =
-                counters.episode_nonce_counter.saturating_add(1);
+            counters.episode_nonce_counter = counters.episode_nonce_counter.saturating_add(1);
             let nonce = counters.episode_nonce_counter;
-            let seq = tx
-                .registrations()
-                .iter()
-                .map(|r| r.seq)
-                .max()
-                .unwrap_or(0)
-                + 1;
+            let seq = tx.registrations().iter().map(|r| r.seq).max().unwrap_or(0) + 1;
             let mut reg = old.clone();
             reg.episode_nonce = nonce;
             reg.seq = seq;
             reg.episode_terminal = false;
-            reg.definition.retry_delay_ms =
-                grown_backoff(&reg.episode_policy, 0);
+            reg.definition.retry_delay_ms = grown_backoff(&reg.episode_policy, 0);
             tx.put_registration(&reg).map_err(|_| PlanError::Store)?;
             tx.put_works_ledger(&WorksLedgerEntry {
                 work_id: deterministic_work_id(&reg.identity, nonce),
@@ -4090,10 +4178,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
             })
             .map_err(|_| PlanError::Store)?;
             for (i, spec) in reg.triggers.iter().enumerate() {
-                let (fired, ttl_exp) = if matches!(
-                    spec.kind,
-                    TriggerKind::PeriodicRefire { .. }
-                ) {
+                let (fired, ttl_exp) = if matches!(spec.kind, TriggerKind::PeriodicRefire { .. }) {
                     (Some(now), spec.ttl_ms.map(|t| now.saturating_add(t)))
                 } else {
                     (None, None)
@@ -4103,11 +4188,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         Self::put_stamp(
                             tx,
                             StampClass::TriggerTtl,
-                            format!(
-                                "{}:{}",
-                                reg.identity.registration_id(nonce).0,
-                                i
-                            ),
+                            format!("{}:{}", reg.identity.registration_id(nonce).0, i),
                             now,
                             wall,
                             ttl,
@@ -4137,10 +4218,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 .register_work(
                     &reg.definition.definition_id,
                     &work_id,
-                    Some(deterministic_source_event(
-                        &reg.identity,
-                        reg.episode_nonce,
-                    )),
+                    Some(deterministic_source_event(&reg.identity, reg.episode_nonce)),
                     &work_id,
                     None,
                     reg.identity.validity_scope(),
@@ -4202,23 +4280,21 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                 // cumulative bytes are monotone-consistent.
                 let bytes_len = c.bytes.len() as u64;
                 if let Some(manifest) = &session.manifest {
-                    let Some(meta) =
-                        manifest.chunks.iter().find(|m| m.digest == c.digest)
-                    else {
+                    let Some(meta) = manifest.chunks.iter().find(|m| m.digest == c.digest) else {
                         return Err(PlanError::Store);
                     };
                     if meta.len != bytes_len || meta.index != c.seq {
                         return Err(PlanError::Store);
                     }
                     if c.cumulative_bytes > 0
-                        && c.cumulative_bytes
-                            != session.committed_bytes.saturating_add(bytes_len)
+                        && c.cumulative_bytes != session.committed_bytes.saturating_add(bytes_len)
                     {
                         return Err(PlanError::Store);
                     }
                 }
                 // Bytes durable before the progress record (§4).
-                let (sid, digest, bytes) = (c.session_id.clone(), c.digest.clone(), c.bytes.clone());
+                let (sid, digest, bytes) =
+                    (c.session_id.clone(), c.digest.clone(), c.bytes.clone());
                 self.blob_apply(&|tx| {
                     tx.put_chunk(&sid, &digest, &bytes)
                         .map_err(|_| PlanError::Store)?;
@@ -4248,8 +4324,7 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                         digest: c.digest.clone(),
                         len: bytes_len,
                     });
-                    session.committed_bytes =
-                        session.committed_bytes.saturating_add(bytes_len);
+                    session.committed_bytes = session.committed_bytes.saturating_add(bytes_len);
                     session.charged_bytes = session.charged_bytes.saturating_add(bytes_len);
                     // Manifest fulfilled ⇒ Verifying (planner-
                     // owned state machine, I4.1′); the finisher
@@ -4278,9 +4353,8 @@ impl<S: PlanStore, L: LifecycleStore> PlannerInner<S, L> {
                     accrue_buckets(&mut counters, now, &self.config.budget, &stamps);
                     if let Some(reg) = regs.iter().find(|r| r.identity == session.identity) {
                         let class = Self::effective_class_of(tx, reg);
-                        counters.byte_spent[class.index()] = counters.byte_spent[class
-                            .index()]
-                        .saturating_add(bytes_len);
+                        counters.byte_spent[class.index()] =
+                            counters.byte_spent[class.index()].saturating_add(bytes_len);
                         spend_bucket(&mut counters, class, &self.config.budget, bytes_len);
                     }
                     tx.put_counters(&counters).map_err(|_| PlanError::Store)?;
@@ -4381,9 +4455,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
     }
 
     fn tombstone_reason_for(&self, reg: &RegistrationRecord) -> Option<CancelReason> {
-        let key = TombstoneKey::RegistrationId(
-            reg.identity.registration_id(reg.episode_nonce),
-        );
+        let key = TombstoneKey::RegistrationId(reg.identity.registration_id(reg.episode_nonce));
         self.fenced_store
             .transact(|tx| {
                 Ok(tx
@@ -4406,17 +4478,16 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         let mut out = session.clone();
         let _ = self.fenced_store.transact(|tx| {
             let current = tx.sessions();
-            if let Some(mut cur) =
-                current.into_iter().find(|s| s.session_id == session.session_id)
+            if let Some(mut cur) = current
+                .into_iter()
+                .find(|s| s.session_id == session.session_id)
             {
                 if cur.state == SessionState::Verifying {
                     let fulfilled = cur.manifest.as_ref().is_some_and(|m| {
                         !m.chunks.is_empty()
-                            && m.chunks.iter().all(|c| {
-                                cur.committed_chunks
-                                    .iter()
-                                    .any(|k| k.digest == c.digest)
-                            })
+                            && m.chunks
+                                .iter()
+                                .all(|c| cur.committed_chunks.iter().any(|k| k.digest == c.digest))
                     });
                     if fulfilled {
                         cur.state = SessionState::Complete;
@@ -4430,17 +4501,10 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         out
     }
 
-    fn set_session_state(
-        &self,
-        session_id: &str,
-        state: SessionState,
-        skip_terminal: bool,
-    ) {
+    fn set_session_state(&self, session_id: &str, state: SessionState, skip_terminal: bool) {
         let _ = self.fenced_store.transact(|tx| {
             let sessions = tx.sessions();
-            if let Some(mut cur) =
-                sessions.into_iter().find(|s| s.session_id == session_id)
-            {
+            if let Some(mut cur) = sessions.into_iter().find(|s| s.session_id == session_id) {
                 if skip_terminal
                     && matches!(
                         cur.state,
@@ -4481,7 +4545,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         let finish_now = self.advance_virtual().max(now);
         let lease_expired = self
             .coordinator
-            .attempt(attempt_id)
+            .attempt_full(attempt_id)
             .ok()
             .flatten()
             .is_some_and(|a| a.outcome.is_none() && a.claim_expires_at_ms <= finish_now);
@@ -4494,9 +4558,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             }
         }
         let session_view: Option<SessionRecord> = match &outcome {
-            ExecutorOutcome::Loaded => session
-                .as_ref()
-                .map(|s| self.promote_verifying_session(s)),
+            ExecutorOutcome::Loaded => session.as_ref().map(|s| self.promote_verifying_session(s)),
             _ => session.clone(),
         };
         let (m7_outcome, evidence) = match &outcome {
@@ -4520,8 +4582,10 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 };
                 let (plan, b) = Self::episode_counts(&counters, &episode);
                 let mut def = reg.definition.clone();
-                def.retry_delay_ms =
-                    grown_backoff(&reg.episode_policy, plan.saturating_add(b).saturating_add(1));
+                def.retry_delay_ms = grown_backoff(
+                    &reg.episode_policy,
+                    plan.saturating_add(b).saturating_add(1),
+                );
                 self.coordinator.register_definition(def);
                 if let Some(s) = &session_view {
                     self.set_session_state(&s.session_id, SessionState::Failed, true);
@@ -4804,7 +4868,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 .unwrap_or_default();
             let already = self
                 .coordinator
-                .work(&work_id)
+                .work_full(&work_id)
                 .ok()
                 .flatten()
                 .is_some_and(|w| w.state == WorkState::InProgress);
@@ -4834,14 +4898,12 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         })?;
         let already_claimed = self
             .coordinator
-            .work(&work_id)
+            .work_full(&work_id)
             .ok()
             .flatten()
             .is_some_and(|w| w.state == WorkState::InProgress);
-        let adapter = super::executor::SessionDelegatedAdapter::new(
-            self.fenced_store.clone(),
-            worker_id,
-        );
+        let adapter =
+            super::executor::SessionDelegatedAdapter::new(self.fenced_store.clone(), worker_id);
         if let Err(e) = self.coordinator.claim_delegated(&work_id, &adapter) {
             let suspended = matches!(
                 self.coordinator.runtime_state(),
@@ -4924,9 +4986,8 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                             .find(|s| s.work_id == work_id)
                             .map(|s| s.charged_class)
                             .unwrap_or(effective);
-                        counters.slots_in_use[charged.index()] = counters.slots_in_use
-                            [charged.index()]
-                            .saturating_sub(1);
+                        counters.slots_in_use[charged.index()] =
+                            counters.slots_in_use[charged.index()].saturating_sub(1);
                         // Consumption only on genuine module
                         // failure (no tombstone reason) — §7.3.
                         // Tombstone keys are RegistrationId
@@ -4937,8 +4998,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                                 reg.identity.registration_id(reg.episode_nonce),
                             );
                             let tombstoned = tx.tombstones().iter().any(|t| {
-                                t.key == reg_key
-                                    || t.key == TombstoneKey::WorkId(work_id.clone())
+                                t.key == reg_key || t.key == TombstoneKey::WorkId(work_id.clone())
                             });
                             if !tombstoned {
                                 let episode = EpisodeKey {
@@ -5049,9 +5109,13 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             let configured_load = self.config.load_executor.clone();
             let configured_transfer = self.config.transfer_executor.clone();
             let configured = if is_bulk {
-                configured_transfer.as_ref().map(|e| e.executor_id().to_string())
+                configured_transfer
+                    .as_ref()
+                    .map(|e| e.executor_id().to_string())
             } else {
-                configured_load.as_ref().map(|e| e.executor_id().to_string())
+                configured_load
+                    .as_ref()
+                    .map(|e| e.executor_id().to_string())
             };
             let executor_id_str = match (&reg.executor_id, &configured) {
                 (Some(bound), Some(cfg)) => {
@@ -5133,10 +5197,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                         .as_ref()
                         .map(|p| p.claimed_at_virtual_ms)
                         .unwrap_or(now),
-                    charged_class: prior
-                        .as_ref()
-                        .map(|p| p.charged_class)
-                        .unwrap_or(effective),
+                    charged_class: prior.as_ref().map(|p| p.charged_class).unwrap_or(effective),
                 })
                 .map_err(|_| PlanError::Store)?;
                 if !already_reserved {
@@ -5157,8 +5218,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                         .into_iter()
                         .find(|s| s.session_id == session.session_id)
                         .ok_or(PlanError::Store)?;
-                    current.session_generation =
-                        current.session_generation.saturating_add(1);
+                    current.session_generation = current.session_generation.saturating_add(1);
                     current.recorded_attempt_generation = u64::MAX;
                     if current.state == SessionState::Queued
                         || current.state == SessionState::Paused
@@ -5193,16 +5253,13 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 let mut counters = tx.counters();
                 let stamps = tx.stamp_records();
                 accrue_buckets(&mut counters, now, &self.config.budget, &stamps);
-                if !force_admit
-                    && !slot_available(&counters, effective, &self.config.budget)
-                {
+                if !force_admit && !slot_available(&counters, effective, &self.config.budget) {
                     return Ok(None);
                 }
                 let attempt_id = match reuse_id.clone() {
                     Some(id) => id,
                     None => {
-                        counters.attempt_id_counter =
-                            counters.attempt_id_counter.saturating_add(1);
+                        counters.attempt_id_counter = counters.attempt_id_counter.saturating_add(1);
                         format!("attempt:{}", counters.attempt_id_counter)
                     }
                 };
@@ -5236,15 +5293,12 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 return Ok(DriveOutcome::Denied(AdmissionDenial::BudgetDenied));
             };
             // Step (3) claim.
-            let lease = now.saturating_add(
-                self.config.engagement.arm_lease_ms[reg.declared_class.index()],
-            );
-            match self.coordinator.claim_attempt(
-                &work_id,
-                &executor_id_str,
-                &attempt_id,
-                lease,
-            ) {
+            let lease =
+                now.saturating_add(self.config.engagement.arm_lease_ms[reg.declared_class.index()]);
+            match self
+                .coordinator
+                .claim_attempt(&work_id, &executor_id_str, &attempt_id, lease)
+            {
                 Ok(_) => {
                     // Evidence refusal is NOT cleared at claim
                     // (I1.1′): only an evidence-success finish
@@ -5446,7 +5500,11 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                     format!("bucket:{}", idx),
                     now,
                     wall,
-                    refill_remaining_ms(counters.bucket_tokens[idx], params.capacity, params.refill_per_ms),
+                    refill_remaining_ms(
+                        counters.bucket_tokens[idx],
+                        params.capacity,
+                        params.refill_per_ms,
+                    ),
                     election,
                     Some(params),
                 )?;
@@ -5511,7 +5569,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
     pub(crate) fn turn_inner(
         &self,
         self_arc: &Arc<Self>,
-    ) -> Result<TurnReport, PlanError> {
+    ) -> Result<(TurnReport, Vec<EvidenceRecord>), PlanError> {
         // Turn serialization (§5.2): concurrent turn() calls on
         // this instance serialize on the gate; the owner-epoch
         // fence refuses a zombie planner before any duty runs.
@@ -5521,8 +5579,19 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             return Err(PlanError::NotEngaged);
         }
         let mut report = TurnReport::default();
-        let preempted_before = self.fenced_store.transact(|tx| Ok(tx.tombstones().iter().filter(|t| matches!(t.reason, CancelReason::Preempted)).count())).unwrap_or(0);
-        { lock_state(self).bytes_this_turn = 0; }
+        let preempted_before = self
+            .fenced_store
+            .transact(|tx| {
+                Ok(tx
+                    .tombstones()
+                    .iter()
+                    .filter(|t| matches!(t.reason, CancelReason::Preempted))
+                    .count())
+            })
+            .unwrap_or(0);
+        {
+            lock_state(self).bytes_this_turn = 0;
+        }
         let now = self.advance_virtual();
         let violations_before = self
             .fenced_store
@@ -5581,8 +5650,10 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         // (trigger-fire time, seq)) + arm driving, bounded by
         // the declared arm policy.
         self.accrue_and_stamp(now)?;
+        let diagnostics_enabled = self.diagnostic_enabled();
+        let mut drafts = Vec::new();
         report.terminalized_wait_expired =
-            self.admission_pass(self_arc, now)?;
+            self.admission_pass(self_arc, now, diagnostics_enabled, &mut drafts)?;
         report.violations_recorded = self
             .fenced_store
             .transact(|tx| Ok(tx.violations().len()))
@@ -5590,13 +5661,19 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             .saturating_sub(violations_before);
         report.preemptions_issued = self
             .fenced_store
-            .transact(|tx| Ok(tx.tombstones().iter().filter(|t| matches!(t.reason, CancelReason::Preempted)).count()))
+            .transact(|tx| {
+                Ok(tx
+                    .tombstones()
+                    .iter()
+                    .filter(|t| matches!(t.reason, CancelReason::Preempted))
+                    .count())
+            })
             .unwrap_or(preempted_before)
             .saturating_sub(preempted_before);
         // Turn-end virtual-clock persistence (folded here and
         // into the engage re-anchor tx; errors propagate).
         self.persist_virtual_now(now)?;
-        Ok(report)
+        Ok((report, drafts))
     }
 
     /// Duty 3: poll ledger attempt ids; apply slot release and
@@ -5609,11 +5686,12 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             .unwrap_or_default();
         let attempts = self.attempts();
         for entry in ledger.iter().filter(|e| !e.consumed) {
-            let Some(attempt) = attempts.iter().find(|a| a.attempt_id == entry.attempt_id)
-            else {
+            let Some(attempt) = attempts.iter().find(|a| a.attempt_id == entry.attempt_id) else {
                 continue;
             };
-            let Some(outcome) = attempt.outcome else { continue };
+            let Some(outcome) = attempt.outcome else {
+                continue;
+            };
             let count_failure = matches!(
                 outcome,
                 AttemptOutcome::Failed | AttemptOutcome::Interrupted
@@ -5634,7 +5712,9 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             .iter()
             .filter(|r| r.declared_class == FetchClass::Critical && !r.episode_terminal)
         {
-            let Some(deadline) = reg.critical_deadline_ms else { continue };
+            let Some(deadline) = reg.critical_deadline_ms else {
+                continue;
+            };
             if now <= deadline {
                 continue;
             }
@@ -5656,6 +5736,8 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         &self,
         self_arc: &Arc<Self>,
         now: i64,
+        diagnostics_enabled: bool,
+        drafts: &mut Vec<EvidenceRecord>,
     ) -> Result<Vec<RegistrationId>, PlanError> {
         let mut terminalized = Vec::new();
         let regs = self.registrations();
@@ -5681,7 +5763,8 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         let tombstoned_regs: HashSet<String> = self
             .fenced_store
             .transact(|tx| {
-                Ok(tx.tombstones()
+                Ok(tx
+                    .tombstones()
                     .iter()
                     .filter_map(|t| match &t.key {
                         TombstoneKey::RegistrationId(id) => Some(id.0.clone()),
@@ -5703,17 +5786,14 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             }
             // Tombstoned registrations are skipped by admission
             // (I8.2′): a cancelled execution is never re-driven.
-            if tombstoned_regs
-                .contains(&reg.identity.registration_id(reg.episode_nonce).0)
-            {
+            if tombstoned_regs.contains(&reg.identity.registration_id(reg.episode_nonce).0) {
                 continue;
             }
             // Claim-window gating (§5.2 duty 13): WaitForReturn
             // defers covered keys while the §11 window is open.
             if window_open {
                 if let Some(decl) = &endpoint {
-                    if decl.bootstrap_window_claims
-                        == super::types::ClaimWindowRule::WaitForReturn
+                    if decl.bootstrap_window_claims == super::types::ClaimWindowRule::WaitForReturn
                         && decl
                             .bootstrap_sections
                             .iter()
@@ -5754,9 +5834,9 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             // re-drive of a Complete session, §5.1 step 7)?
             let mut fired_at: Option<i64> = None;
             for (i, spec) in reg.triggers.iter().enumerate() {
-                let s = states.iter().find(|s| {
-                    s.identity == reg.identity && s.spec_index == i
-                });
+                let s = states
+                    .iter()
+                    .find(|s| s.identity == reg.identity && s.spec_index == i);
                 let Some(s) = s else { continue };
                 if s.consumed || s.fired_at_virtual_ms.is_none() {
                     continue;
@@ -5815,33 +5895,60 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
 
         let policy = self.config.engagement.arm_policy;
         let mut arms = 0usize;
-        for candidate in candidates {
+        let mut push_draft = |record: EvidenceRecord| {
+            if diagnostics_enabled {
+                drafts.push(record);
+            }
+        };
+        for idx in 0..candidates.len() {
+            let candidate = &candidates[idx];
             if arms >= policy.max_arms_per_turn.max(1) {
+                if diagnostics_enabled {
+                    for rest in &candidates[idx..] {
+                        let mut evidence = FetchEvidence::new(FetchPhase::Deferred);
+                        evidence.effective_class = Some(rest.effective);
+                        push_draft(fetch_record(
+                            Some(&rest.reg.identity.registration_id(rest.reg.episode_nonce).0),
+                            "arm_bound",
+                            EvidenceKind::Decision,
+                            Some(DiagnosticOutcome::Deferred),
+                            evidence,
+                        ));
+                    }
+                }
                 break;
             }
             if lock_state(self).bytes_this_turn >= policy.max_bytes_per_turn
                 && policy.max_bytes_per_turn > 0
             {
+                if diagnostics_enabled {
+                    for rest in &candidates[idx..] {
+                        let mut evidence = FetchEvidence::new(FetchPhase::Deferred);
+                        evidence.effective_class = Some(rest.effective);
+                        push_draft(fetch_record(
+                            Some(&rest.reg.identity.registration_id(rest.reg.episode_nonce).0),
+                            "byte_bound",
+                            EvidenceKind::Decision,
+                            Some(DiagnosticOutcome::Deferred),
+                            evidence,
+                        ));
+                    }
+                }
                 break;
             }
             // Refresh the registration in case an earlier drive
             // in this pass terminalized/consumed it.
-            let fresh = self
-                .registrations()
-                .into_iter()
-                .find(|r| {
-                    r.identity == candidate.reg.identity
-                        && r.episode_nonce == candidate.reg.episode_nonce
-                });
+            let fresh = self.registrations().into_iter().find(|r| {
+                r.identity == candidate.reg.identity
+                    && r.episode_nonce == candidate.reg.episode_nonce
+            });
             let Some(reg) = fresh else { continue };
             if reg.episode_terminal {
                 continue;
             }
             // Fresh tombstone check: an earlier drive in this
             // pass may have cancelled this registration.
-            let tombstoned_now = self
-                .tombstone_reason_for(&reg)
-                .is_some();
+            let tombstoned_now = self.tombstone_reason_for(&reg).is_some();
             if tombstoned_now {
                 continue;
             }
@@ -5853,9 +5960,23 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             // ahead of lower classes); a floorless class is
             // terminalized typed. Waiting never promotes class.
             // W4/W5 host-policy gate (general): speculative classes defer.
-            if matches!(candidate.effective, FetchClass::Bulk | FetchClass::Background) {
+            if matches!(
+                candidate.effective,
+                FetchClass::Bulk | FetchClass::Background
+            ) {
                 if let Some(policy) = &self.config.fetch_policy {
                     if !policy.allows_class(candidate.effective) {
+                        if diagnostics_enabled {
+                            let mut evidence = FetchEvidence::new(FetchPhase::Deferred);
+                            evidence.effective_class = Some(candidate.effective);
+                            push_draft(fetch_record(
+                                Some(&reg.identity.registration_id(reg.episode_nonce).0),
+                                "host_policy",
+                                EvidenceKind::Decision,
+                                Some(DiagnosticOutcome::Deferred),
+                                evidence,
+                            ));
+                        }
                         continue;
                     }
                 }
@@ -5864,7 +5985,8 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 .fenced_store
                 .transact(|tx| Ok(tx.counters()))
                 .unwrap_or_default();
-            let mut slot_ok = slot_available(&counters_now, candidate.effective, &self.config.budget);
+            let mut slot_ok =
+                slot_available(&counters_now, candidate.effective, &self.config.budget);
             let byte_ok = match reserved_byte_share(candidate.effective, &self.config.budget) {
                 Some(b) => bucket_available(
                     &counters_now,
@@ -5874,16 +5996,12 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
                 ),
                 None => true,
             };
-            let max_wait_expired = self
-                .config
-                .budget
-                .max_wait_ms[candidate.effective.index()]
+            let max_wait_expired = self.config.budget.max_wait_ms[candidate.effective.index()]
                 .is_some_and(|mw| {
-                    candidate.fired_at != i64::MIN
-                        && now.saturating_sub(candidate.fired_at) > mw
+                    candidate.fired_at != i64::MIN && now.saturating_sub(candidate.fired_at) > mw
                 });
-            let force_admit = max_wait_expired
-                && class_has_floor(candidate.effective, &self.config.budget);
+            let force_admit =
+                max_wait_expired && class_has_floor(candidate.effective, &self.config.budget);
             if !force_admit && !slot_ok {
                 // R3: yield one lower-class speculative occupant to W1/W2 pressure.
                 if self.preempt_lower_slot_occupant(candidate.effective, now) {
@@ -5897,29 +6015,89 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
             if !force_admit && (!slot_ok || !byte_ok) {
                 if max_wait_expired {
                     {
-                        self.tombstone_and_request(
-                            &reg,
-                            CancelReason::WaitExpired,
-                            now,
-                        );
-                        let work_id =
-                            deterministic_work_id(&reg.identity, reg.episode_nonce);
+                        self.tombstone_and_request(&reg, CancelReason::WaitExpired, now);
+                        let work_id = deterministic_work_id(&reg.identity, reg.episode_nonce);
                         let _ = self.coordinator.cancel_work(&work_id);
                         let _ = self.fenced_store.transact(|tx| {
                             let mut next = reg.clone();
                             next.episode_terminal = true;
-                            tx.put_registration(&next)
-                                .map_err(|_| PlanError::Store)?;
+                            tx.put_registration(&next).map_err(|_| PlanError::Store)?;
                             Ok::<(), PlanError>(())
                         });
                         self.consume_triggers(&reg.identity);
-                        terminalized
-                            .push(reg.identity.registration_id(reg.episode_nonce));
+                        terminalized.push(reg.identity.registration_id(reg.episode_nonce));
                     }
+                    if diagnostics_enabled {
+                        let mut evidence = FetchEvidence::new(FetchPhase::Terminalized);
+                        evidence.effective_class = Some(candidate.effective);
+                        push_draft(fetch_record(
+                            Some(&reg.identity.registration_id(reg.episode_nonce).0),
+                            "wait_expired",
+                            EvidenceKind::Outcome,
+                            Some(DiagnosticOutcome::Failed),
+                            evidence,
+                        ));
+                    }
+                } else if diagnostics_enabled {
+                    let reason_code = match (slot_ok, byte_ok) {
+                        (false, false) => "budget_slot_and_byte_share",
+                        (false, _) => "budget_slot",
+                        _ => "byte_share",
+                    };
+                    let mut evidence = FetchEvidence::new(FetchPhase::Deferred);
+                    evidence.effective_class = Some(candidate.effective);
+                    push_draft(fetch_record(
+                        Some(&reg.identity.registration_id(reg.episode_nonce).0),
+                        reason_code,
+                        EvidenceKind::Decision,
+                        Some(DiagnosticOutcome::Deferred),
+                        evidence,
+                    ));
                 }
                 continue;
             }
-            match self.drive_arm(self_arc, &reg, candidate.effective, now, force_admit)? {
+            let drive_outcome =
+                self.drive_arm(self_arc, &reg, candidate.effective, now, force_admit)?;
+            if diagnostics_enabled {
+                let registration_id = reg.identity.registration_id(reg.episode_nonce).0;
+                match &drive_outcome {
+                    DriveOutcome::Armed => {
+                        let mut evidence = FetchEvidence::new(FetchPhase::Admitted);
+                        evidence.effective_class = Some(candidate.effective);
+                        push_draft(fetch_record(
+                            Some(&registration_id),
+                            "admitted",
+                            EvidenceKind::Transition,
+                            Some(DiagnosticOutcome::Succeeded),
+                            evidence,
+                        ));
+                    }
+                    DriveOutcome::Denied(denial) => {
+                        let mut evidence = FetchEvidence::new(FetchPhase::Denied);
+                        evidence.effective_class = Some(candidate.effective);
+                        evidence.denial = Some(*denial);
+                        push_draft(fetch_record(
+                            Some(&registration_id),
+                            denial.code(),
+                            EvidenceKind::GateRejected,
+                            Some(DiagnosticOutcome::Rejected),
+                            evidence,
+                        ));
+                    }
+                    DriveOutcome::Skipped => {
+                        let mut evidence = FetchEvidence::new(FetchPhase::Deferred);
+                        evidence.effective_class = Some(candidate.effective);
+                        push_draft(fetch_record(
+                            Some(&registration_id),
+                            "skipped",
+                            EvidenceKind::Decision,
+                            Some(DiagnosticOutcome::Deferred),
+                            evidence,
+                        ));
+                    }
+                }
+            }
+            match drive_outcome {
                 DriveOutcome::Armed => arms += 1,
                 DriveOutcome::Denied(_) | DriveOutcome::Skipped => {}
             }
@@ -5932,27 +6110,98 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
 // Public Planner surface (§§1,2,5,7,13,14)
 // ---------------------------------------------------------------------
 
-impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'static> Planner<S, L> {
+impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'static>
+    Planner<S, L>
+{
+    /// Attach the shared Module 9 diagnostic handle. Stored in
+    /// the shared inner state; clones of this planner (if any)
+    /// share it. Emission is post-turn/post-transaction only.
+    pub fn set_diagnostics(&self, handle: DiagnosticsHandle) {
+        *self
+            .inner
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
     /// §5.1 engagement sequence.
-    pub fn engage(
-        &self,
-        handle: Option<&ScopeHandle>,
-    ) -> Result<EngagementReport, PlanError> {
-        self.inner.engage_inner(handle)
+    pub fn engage(&self, handle: Option<&ScopeHandle>) -> Result<EngagementReport, PlanError> {
+        let result = self.inner.engage_inner(handle);
+        if self.inner.diagnostic_enabled() {
+            match &result {
+                Ok(_) => self.inner.emit_record(fetch_record(
+                    None,
+                    "engaged",
+                    EvidenceKind::Transition,
+                    Some(DiagnosticOutcome::Succeeded),
+                    FetchEvidence::new(FetchPhase::Engaged),
+                )),
+                Err(error) => self
+                    .inner
+                    .emit_fetch_error(FetchPhase::Engaged, None, *error),
+            }
+        }
+        result
     }
 
     /// §5.2 turn loop (duties 1–6/12–13; §5.2 order).
     pub fn turn(&self) -> Result<TurnReport, PlanError> {
-        self.inner.turn_inner(&self.inner)
+        let result = self.inner.turn_inner(&self.inner);
+        match result {
+            Ok((report, drafts)) => {
+                if self.inner.diagnostic_enabled() {
+                    for draft in drafts {
+                        self.inner.emit_record(draft);
+                    }
+                    let mut evidence = FetchEvidence::new(FetchPhase::TurnFinished);
+                    evidence.terminalized_count = report.terminalized_wait_expired.len();
+                    evidence.violations_count = report.violations_recorded;
+                    evidence.preemptions_count = report.preemptions_issued;
+                    self.inner.emit_record(fetch_record(
+                        None,
+                        "turn_completed",
+                        EvidenceKind::Outcome,
+                        Some(DiagnosticOutcome::Succeeded),
+                        evidence,
+                    ));
+                }
+                Ok(report)
+            }
+            Err(error) => {
+                self.inner
+                    .emit_fetch_error(FetchPhase::TurnFinished, None, error);
+                Err(error)
+            }
+        }
     }
 
     /// §2 register (validation + ledger reservation +
     /// deterministic identity).
-    pub fn register(
-        &self,
-        record: RegistrationRecord,
-    ) -> Result<RegistrationId, PlanError> {
-        self.inner.register_inner(record)
+    pub fn register(&self, record: RegistrationRecord) -> Result<RegistrationId, PlanError> {
+        let enabled = self.inner.diagnostic_enabled();
+        let registration_id = if enabled {
+            Some(record.identity.registration_id(record.episode_nonce).0)
+        } else {
+            None
+        };
+        let result = self.inner.register_inner(record);
+        if enabled {
+            match &result {
+                Ok(id) => self.inner.emit_record(fetch_record(
+                    Some(&id.0),
+                    "registered",
+                    EvidenceKind::Transition,
+                    Some(DiagnosticOutcome::Succeeded),
+                    FetchEvidence::new(FetchPhase::Registered),
+                )),
+                Err(error) => self.inner.emit_fetch_error(
+                    FetchPhase::Registered,
+                    registration_id.as_deref(),
+                    *error,
+                ),
+            }
+        }
+        result
     }
 
     /// §5.2 duty-12 host trigger event entry.
@@ -5985,19 +6234,12 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         self.inner.attach_waiter_inner(reg, waiter)
     }
 
-    pub fn leave_waiter(
-        &self,
-        reg: &RegistrationId,
-        waiter: &WaiterId,
-    ) -> Result<(), PlanError> {
+    pub fn leave_waiter(&self, reg: &RegistrationId, waiter: &WaiterId) -> Result<(), PlanError> {
         self.inner.leave_waiter_inner(reg, waiter)
     }
 
     /// Effective class (I2.5′) for a registration.
-    pub fn effective_class(
-        &self,
-        reg: &RegistrationId,
-    ) -> Result<FetchClass, PlanError> {
+    pub fn effective_class(&self, reg: &RegistrationId) -> Result<FetchClass, PlanError> {
         self.inner.effective_class_for(reg)
     }
 
@@ -6088,7 +6330,8 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         reg_id: &str,
         reason: CancelReason,
     ) -> Result<CancelOutcome, PlanError> {
-        self.inner.cancel_bootstrap_registration_inner(reg_id, reason)
+        self.inner
+            .cancel_bootstrap_registration_inner(reg_id, reason)
     }
 
     /// §7.2/I7.2′ shell-interactive presentation predicate.
@@ -6106,10 +6349,7 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
     }
 
     /// §11 endpoint declaration write (SpineFilter refused typed).
-    pub fn put_endpoint_declaration(
-        &self,
-        decl: EndpointDeclaration,
-    ) -> Result<(), PlanError> {
+    pub fn put_endpoint_declaration(&self, decl: EndpointDeclaration) -> Result<(), PlanError> {
         self.inner.put_endpoint_declaration_inner(decl)
     }
 
@@ -6119,15 +6359,39 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
         reg: &RegistrationId,
         reason: CancelReason,
     ) -> Result<CancelOutcome, PlanError> {
-        self.inner.cancel_inner(reg, reason)
+        let result = self.inner.cancel_inner(reg, reason);
+        if self.inner.diagnostic_enabled() {
+            match &result {
+                Ok(outcome) => {
+                    let diag_outcome = match outcome {
+                        CancelOutcome::Tombstoned | CancelOutcome::AlreadyRecorded => {
+                            DiagnosticOutcome::Succeeded
+                        }
+                        CancelOutcome::AlreadyTerminal | CancelOutcome::BootstrapInFlight => {
+                            DiagnosticOutcome::Deferred
+                        }
+                    };
+                    let mut evidence = FetchEvidence::new(FetchPhase::Cancelled);
+                    evidence.cancel_reason = Some(reason);
+                    self.inner.emit_record(fetch_record(
+                        Some(&reg.0),
+                        reason.code(),
+                        EvidenceKind::Outcome,
+                        Some(diag_outcome),
+                        evidence,
+                    ));
+                }
+                Err(error) => {
+                    self.inner
+                        .emit_fetch_error(FetchPhase::Cancelled, Some(&reg.0), *error)
+                }
+            }
+        }
+        result
     }
 
     /// §14/C15 scope close wiring.
-    pub fn close_scope(
-        &self,
-        scope: &str,
-        policy: ClosurePolicy,
-    ) -> Result<(), PlanError> {
+    pub fn close_scope(&self, scope: &str, policy: ClosurePolicy) -> Result<(), PlanError> {
         self.inner.close_scope_inner(scope, policy)
     }
 
@@ -6139,6 +6403,88 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
     /// §13 `can_retry` coupling query.
     pub fn episode_state(&self, id: &FetchIdentity) -> Option<EpisodeState> {
         self.inner.episode_state_inner(id)
+    }
+
+    /// Labelled planner-state inspection (Module 9 §7): one
+    /// `PlannerState` lock read (`PerModuleAtomic`), watermark
+    /// captured before the read. Infallible by construction —
+    /// there is no empty/error distinction for a state snapshot.
+    pub fn inspect_state(&self) -> InspectionResult<FetchPlannerStateInspection> {
+        let watermark = self.inner.diagnostic_handle().map(|h| h.watermark());
+        let value = {
+            let state = lock_state(&self.inner);
+            FetchPlannerStateInspection {
+                engaged: state.engaged,
+                owner_epoch: state.owner_epoch,
+                virtual_now: state.virtual_now,
+                bootstrap_window_open: state.bootstrap_window_open,
+                bytes_this_turn: state.bytes_this_turn,
+                scope_namespace: state
+                    .handle
+                    .as_ref()
+                    .map(|handle| handle.namespace().to_string()),
+                scope_generation: state
+                    .handle
+                    .as_ref()
+                    .map(|handle| handle.durable_generation()),
+            }
+        };
+        InspectionResult::new(value, Consistency::PerModuleAtomic, watermark)
+    }
+
+    /// Bounded registration+counter inspection: registrations
+    /// and counters read in **one** fenced plan transaction
+    /// (`WithinTx`, exactly as strong as the adapter provides),
+    /// sorted by registration sequence, truncated to `limit`
+    /// with the pre-limit total reported in the value. Fenced
+    /// (superseded-epoch) reads are typed errors, never empty
+    /// successes. Pull-only; emits nothing.
+    pub fn inspect_registrations(
+        &self,
+        limit: usize,
+    ) -> Result<InspectionResult<FetchPlanInspection>, InspectionError> {
+        let watermark = self.inner.diagnostic_handle().map(|h| h.watermark());
+        let result = self
+            .inner
+            .fenced_store
+            .transact(|tx| Ok((tx.registrations(), tx.counters())));
+        match result {
+            Ok((mut registrations, counters)) => {
+                registrations.sort_by(|a, b| {
+                    a.seq.cmp(&b.seq).then_with(|| {
+                        a.identity
+                            .registration_id(a.episode_nonce)
+                            .0
+                            .cmp(&b.identity.registration_id(b.episode_nonce).0)
+                    })
+                });
+                let total_count = registrations.len();
+                let truncated = total_count > limit;
+                let projected = registrations
+                    .into_iter()
+                    .take(limit)
+                    .map(|record| FetchRegistrationInspection::project(record, &counters))
+                    .collect();
+                Ok(InspectionResult::bounded(
+                    FetchPlanInspection {
+                        registrations: projected,
+                        total_count,
+                        counters: FetchCountersInspection::project(&counters),
+                    },
+                    Consistency::WithinTx,
+                    watermark,
+                    limit,
+                    truncated,
+                ))
+            }
+            Err(error) => Err(InspectionError::new(
+                DiagnosticModule::Fetch,
+                match error {
+                    PlanError::OwnerEpochFenced => "owner_epoch_fenced",
+                    _ => "store",
+                },
+            )),
+        }
     }
 
     /// Current virtual now (§9), advancing 1:1 with the
@@ -6203,14 +6549,10 @@ impl<S: PlanStore + Send + Sync + 'static, L: LifecycleStore + Send + Sync + 'st
     }
 
     /// Clears a navigation-intent promotion waiter (R1/R4).
-    pub fn clear_navigation_promotion(
-        &self,
-        waiter_id: &str,
-    ) -> Result<(), PlanError> {
+    pub fn clear_navigation_promotion(&self, waiter_id: &str) -> Result<(), PlanError> {
         self.inner.fenced_store.transact(|tx| {
             tx.remove_waiter(&WaiterId(waiter_id.to_string()))
                 .map_err(|_| PlanError::Store)
         })
     }
 }
-

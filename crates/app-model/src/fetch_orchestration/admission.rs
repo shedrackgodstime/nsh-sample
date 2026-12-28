@@ -37,6 +37,27 @@ pub enum AdmissionDenial {
     OutcomeAlreadyRecordedDenied,
 }
 
+impl AdmissionDenial {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(self) -> &'static str {
+        match self {
+            AdmissionDenial::BudgetDenied => "budget_denied",
+            AdmissionDenial::TriggerNotFired => "trigger_not_fired",
+            AdmissionDenial::ClaimConflictDenied => "claim_conflict_denied",
+            AdmissionDenial::ScopeClosingDenied => "scope_closing_denied",
+            AdmissionDenial::StaleValidityDenied => "stale_validity_denied",
+            AdmissionDenial::RuntimeSuspendedDenied => "runtime_suspended_denied",
+            AdmissionDenial::ClaimDeniedNotEligible => "claim_denied_not_eligible",
+            AdmissionDenial::ClaimDeniedInvalidTransition => "claim_denied_invalid_transition",
+            AdmissionDenial::ClaimDeniedStaleExecutor => "claim_denied_stale_executor",
+            AdmissionDenial::ClaimDeniedStaleGeneration => "claim_denied_stale_generation",
+            AdmissionDenial::ClaimDeniedStaleData => "claim_denied_stale_data",
+            AdmissionDenial::DelegatedDenied => "delegated_denied",
+            AdmissionDenial::OutcomeAlreadyRecordedDenied => "outcome_already_recorded_denied",
+        }
+    }
+}
+
 /// Full frozen `LifecycleError -> AdmissionDenial` classification
 /// (design §6 table, exhaustive over the frozen enum). Claim-time
 /// `InvalidTransition` is classified by a gated re-check: the
@@ -71,15 +92,11 @@ pub fn denial_for_claim_error(
         }
         LifecycleError::Delegated => AdmissionDenial::DelegatedDenied,
         LifecycleError::DelegatedOutcomeConflict => AdmissionDenial::DelegatedDenied,
-        LifecycleError::OutcomeAlreadyRecorded => {
-            AdmissionDenial::OutcomeAlreadyRecordedDenied
-        }
+        LifecycleError::OutcomeAlreadyRecorded => AdmissionDenial::OutcomeAlreadyRecordedDenied,
         LifecycleError::Store => return Err(PlanError::Store),
         LifecycleError::NotFound => return Err(PlanError::NotFound),
         LifecycleError::UnknownDefinition => return Err(PlanError::UnknownDefinition),
-        LifecycleError::DuplicateWorkId => {
-            return Err(PlanError::DuplicateRegistration)
-        }
+        LifecycleError::DuplicateWorkId => return Err(PlanError::DuplicateRegistration),
     })
 }
 
@@ -153,10 +170,7 @@ pub fn slot_available(counters: &BudgetCounters, class: FetchClass, decl: &Budge
         FetchClass::Bulk,
     ]
     .iter()
-    .map(|c| {
-        counters.slots_in_use[c.index()]
-            .saturating_sub(own_reserved_slots(*c, decl))
-    })
+    .map(|c| counters.slots_in_use[c.index()].saturating_sub(own_reserved_slots(*c, decl)))
     .sum();
     let total: u32 = counters.slots_in_use.iter().sum();
     beyond_used < borrowable && total.saturating_add(1) <= decl.global_cap
@@ -205,9 +219,7 @@ pub fn accrue_buckets(
         let snapshot = stamps
             .iter()
             .rev()
-            .find(|s| {
-                s.class == StampClass::Refill && s.id == format!("bucket:{}", idx)
-            })
+            .find(|s| s.class == StampClass::Refill && s.id == format!("bucket:{}", idx))
             .and_then(|s| s.bucket_snapshot);
         let params = snapshot.unwrap_or(decl.buckets[idx]);
         let elapsed = (now - counters.bucket_last_credit_virtual_ms[idx]).max(0);
@@ -345,11 +357,7 @@ pub fn validate_budget(decl: &BudgetDecl) -> Result<(), PlanError> {
                 .ok_or_else(invalid)?;
         }
     }
-    if reserved
-        .checked_add(slot_floor_sum)
-        .ok_or_else(invalid)?
-        > g
-    {
+    if reserved.checked_add(slot_floor_sum).ok_or_else(invalid)? > g {
         return Err(invalid());
     }
     let sum_b: u64 = decl

@@ -65,6 +65,44 @@ pub enum PlanError {
     SupersedePending,
 }
 
+impl PlanError {
+    /// Stable machine code for diagnostics (compatibility contract).
+    pub fn code(self) -> &'static str {
+        match self {
+            PlanError::Store => "store",
+            PlanError::NotEngaged => "not_engaged",
+            PlanError::PeriodicForbidden => "periodic_forbidden",
+            PlanError::EphemeralForbidden => "ephemeral_forbidden",
+            PlanError::ValidityScopeRequired => "validity_scope_required",
+            PlanError::RecoverableForbidden => "recoverable_forbidden",
+            PlanError::DependenciesForbidden => "dependencies_forbidden",
+            PlanError::UncertainOutcomeForbidden => "uncertain_outcome_forbidden",
+            PlanError::EvidenceNotRequired => "evidence_not_required",
+            PlanError::ShapeDefinitionMismatch => "shape_definition_mismatch",
+            PlanError::ScopeStringCollision => "scope_string_collision",
+            PlanError::StampSourceNotSampleable => "stamp_source_not_sampleable",
+            PlanError::EntitlementSurfaceUnavailable => "entitlement_surface_unavailable",
+            PlanError::BootstrapSpineFilterUnavailable => "bootstrap_spine_filter_unavailable",
+            PlanError::ScopeTransferUnsupported => "scope_transfer_unsupported",
+            PlanError::RuntimeSuspended => "runtime_suspended",
+            PlanError::GraphCycle => "graph_cycle",
+            PlanError::BudgetInvalid => "budget_invalid",
+            PlanError::DuplicateRegistration => "duplicate_registration",
+            PlanError::NotFound => "not_found",
+            PlanError::BootstrapAlreadyStarted => "bootstrap_already_started",
+            PlanError::BootstrapInFlight => "bootstrap_in_flight",
+            PlanError::AlreadyRecorded => "already_recorded",
+            PlanError::ScopeClosing => "scope_closing",
+            PlanError::ExecutorUnconfigured => "executor_unconfigured",
+            PlanError::UnknownDefinition => "unknown_definition",
+            PlanError::BootstrapEvidenceRequired => "bootstrap_evidence_required",
+            PlanError::EntitlementRevoked => "entitlement_revoked",
+            PlanError::OwnerEpochFenced => "owner_epoch_fenced",
+            PlanError::SupersedePending => "supersede_pending",
+        }
+    }
+}
+
 /// The `Err(())` conflict channel on puts maps to
 /// `PlanError::Store` (§3), so planner code can propagate put
 /// failures with `?` inside a plan transaction.
@@ -200,9 +238,7 @@ impl<S: PlanStore> PlanStore for EpochFencedStore<S> {
     where
         F: FnOnce(&mut Self::Tx) -> Result<T, PlanError>,
     {
-        let expected = self
-            .expected
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let expected = self.expected.load(std::sync::atomic::Ordering::SeqCst);
         self.inner.transact(|tx| {
             if expected != 0 && tx.owner_epoch() != expected {
                 return Err(PlanError::OwnerEpochFenced);

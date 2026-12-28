@@ -1,9 +1,12 @@
 pub mod command;
 pub mod composition;
 pub mod delivery;
+pub mod diagnostics;
 pub mod fetch_orchestration;
 pub mod lifecycle;
 pub mod query;
 pub mod readiness;
 pub mod server_truth;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 pub mod ui;

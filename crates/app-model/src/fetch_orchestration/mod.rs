@@ -44,8 +44,9 @@ pub use clocks::{ClockDecl, compute_reanchor, mint_epoch_id};
 pub use mem::{InMemoryBlobStore, InMemoryBlobTx, InMemoryPlanStore, InMemoryPlanTx};
 pub use plan_store::{EpochFencedStore, PlanError, PlanStore, PlanTx};
 pub use planner::{
-    BootstrapRecordOutcome, BridgeError, EpisodeState, FinishCtx, Finisher,
-    TokenBoundFinisher,
+    BootstrapRecordOutcome, BridgeError, EpisodeState, FetchCountersInspection,
+    FetchPlanInspection, FetchPlannerStateInspection, FetchRegistrationInspection, FinishCtx,
+    Finisher, TokenBoundFinisher,
 };
 pub use types::*;
 
@@ -153,6 +154,7 @@ impl<S: PlanStore, L: LifecycleStore> Planner<S, L> {
                 lifecycle_store,
                 config,
                 state: Mutex::new(planner::PlannerState::default()),
+                diagnostics: Mutex::new(None),
             }),
         })
     }

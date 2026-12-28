@@ -20,14 +20,13 @@ use crate::command::{
     Command, CommandId, CommandOutcome, DeliveryState, LocalCommit, Mutation, MutationError,
     Rejection, RejectionKind,
 };
-use crate::composition::{
-    BootstrapOutcome, ComposedTx, Composition, CompositionStore, Receipt, RemoteSnapshot,
-    ScopeHead,
-};
 use crate::composition::ScopeHandle;
+use crate::composition::{
+    BootstrapOutcome, ComposedTx, Composition, CompositionStore, Receipt, RemoteSnapshot, ScopeHead,
+};
 use crate::delivery::{
-    AttemptOutcome, Claim, DeliveryIntent, DeliveryPolicy, DeliveryStore, DeliveryTx,
-    GuardOutcome, RecordScope, StoredRecord, TransportOutcome,
+    AttemptOutcome, Claim, DeliveryIntent, DeliveryPolicy, DeliveryStore, DeliveryTx, GuardOutcome,
+    RecordScope, StoredRecord, TransportOutcome,
 };
 use crate::query::{ChangeBus, ObservableQuery, QueryManager};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -71,25 +70,30 @@ fn reopen(path: &PathBuf) -> Connection {
     conn.pragma_update(None, "synchronous", "FULL").unwrap();
     conn.pragma_update(None, "busy_timeout", 10000).unwrap();
     conn.execute_batch(SCHEMA).unwrap();
-        // ALTER path for pre-existing tables lacking new columns
-        // (migration is loud on any other error).
-        for col in [
-            "claim_started INTEGER NOT NULL DEFAULT 0",
-            "external_certainty TEXT NOT NULL DEFAULT 'not_started'",
-            "uncertain_since_ms INTEGER",
-            "last_reconcile_evidence_ref TEXT",
-            "started_reclaim TEXT NOT NULL DEFAULT 'retain'",
-            "terminal_kind TEXT",
-            "last_claim_worker TEXT",
-        ] {
-            match conn.execute(&format!("ALTER TABLE delivery_records ADD COLUMN {col}"), []) {
-                Ok(_) => {}
-                Err(e) if e.to_string().contains("duplicate column") => {}
-                Err(e) => panic!("delivery_records ALTER failed: {e}"),
-            }
+    // ALTER path for pre-existing tables lacking new columns
+    // (migration is loud on any other error).
+    for col in [
+        "claim_started INTEGER NOT NULL DEFAULT 0",
+        "external_certainty TEXT NOT NULL DEFAULT 'not_started'",
+        "uncertain_since_ms INTEGER",
+        "last_reconcile_evidence_ref TEXT",
+        "started_reclaim TEXT NOT NULL DEFAULT 'retain'",
+        "terminal_kind TEXT",
+        "last_claim_worker TEXT",
+    ] {
+        match conn.execute(
+            &format!("ALTER TABLE delivery_records ADD COLUMN {col}"),
+            [],
+        ) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            Err(e) => panic!("delivery_records ALTER failed: {e}"),
         }
+    }
     {
-        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap_or(0);
+        let v: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
         if v < 3 {
             conn.execute_batch(
                 "UPDATE delivery_records SET external_certainty='certain_applied' WHERE completed=1;
@@ -128,6 +132,7 @@ impl InspectGate {
 struct SqlStore {
     path: PathBuf,
     fail_next_commit: Arc<AtomicBool>,
+    fail_next_scope_head: Arc<AtomicBool>,
     inspect_gate: Arc<Mutex<Option<Arc<InspectGate>>>>,
 }
 
@@ -137,8 +142,13 @@ impl SqlStore {
         SqlStore {
             path: path.clone(),
             fail_next_commit: Arc::new(AtomicBool::new(false)),
+            fail_next_scope_head: Arc::new(AtomicBool::new(false)),
             inspect_gate: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn fail_next_scope_head(&self) {
+        self.fail_next_scope_head.store(true, Ordering::SeqCst);
     }
 
     fn fail_next_commit(&self) {
@@ -224,11 +234,7 @@ impl ComposedTx for SqlTx {
         Ok(changed == 1)
     }
 
-    fn advance_scope(
-        &mut self,
-        namespace: Option<String>,
-        owner_epoch: u64,
-    ) -> Result<u64, ()> {
+    fn advance_scope(&mut self, namespace: Option<String>, owner_epoch: u64) -> Result<u64, ()> {
         self.conn
             .execute(
                 "UPDATE scope_head SET namespace = ?1, generation = generation + 1, \
@@ -363,13 +369,13 @@ impl CompositionStore for SqlStore {
     }
 
     fn scope_head(&self) -> Result<ScopeHead, ()> {
+        if self.fail_next_scope_head.swap(false, Ordering::SeqCst) {
+            return Err(());
+        }
         Ok(read_head(&reopen(&self.path)))
     }
 
-    fn snapshot_sections(
-        &self,
-        sections: &[&str],
-    ) -> Vec<(String, Vec<(String, String)>)> {
+    fn snapshot_sections(&self, sections: &[&str]) -> Vec<(String, Vec<(String, String)>)> {
         // §6.4: ONE deferred read transaction for the whole batch —
         // every section comes from the same WAL snapshot, even
         // while writers commit on other connections.
@@ -435,7 +441,10 @@ impl DeliveryTx for SqlDelivTx {
         // §5.3/§5.6.1 conditional write on the head row, inside the
         // claim transaction (BEGIN IMMEDIATE already held).
         match scope {
-            RecordScope::Namespace { namespace, generation } => {
+            RecordScope::Namespace {
+                namespace,
+                generation,
+            } => {
                 let changed = self
                     .conn
                     .execute(
@@ -463,11 +472,9 @@ impl DeliveryTx for SqlDelivTx {
             if epoch > 0 {
                 let head_epoch: i64 = self
                     .conn
-                    .query_row(
-                        "SELECT owner_epoch FROM scope_head WHERE id = 1",
-                        [],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT owner_epoch FROM scope_head WHERE id = 1", [], |r| {
+                        r.get(0)
+                    })
                     .map_err(|_| ())?;
                 if head_epoch != epoch as i64 {
                     return Ok(GuardOutcome::Stale);
@@ -509,7 +516,10 @@ fn leak(s: String) -> &'static str {
 
 fn scope_columns(scope: &RecordScope) -> (String, Option<String>, Option<i64>, Option<String>) {
     match scope {
-        RecordScope::Namespace { namespace, generation } => (
+        RecordScope::Namespace {
+            namespace,
+            generation,
+        } => (
             "namespace".to_string(),
             Some(namespace.clone()),
             Some(*generation as i64),
@@ -586,10 +596,14 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
                 let raw: String = row.get(24)?;
                 if let Some(rest) = raw.strip_prefix("idem:") {
                     match rest.rsplit_once('@') {
-                        Some((authority, version)) => crate::delivery::StartedReclaimPolicy::IdempotentDeclared {
-                            authority_id: authority.to_string(),
-                            declaration_version: version.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                        },
+                        Some((authority, version)) => {
+                            crate::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                                authority_id: authority.to_string(),
+                                declaration_version: version
+                                    .parse()
+                                    .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                            }
+                        }
                         None => return Err(rusqlite::Error::InvalidQuery),
                     }
                 } else if raw == "retain" {
@@ -612,8 +626,7 @@ fn decode_record(row: &rusqlite::Row) -> rusqlite::Result<StoredRecord> {
         terminal: terminal_code.map(|code| crate::delivery::TerminalInfo {
             code: leak(code),
             exhausted: terminal_exhausted.unwrap_or(0) != 0,
-            kind: decoded_terminal_kind
-                .expect("terminal row must decode a terminal kind"),
+            kind: decoded_terminal_kind.expect("terminal row must decode a terminal kind"),
         }),
         user_actionable_code: user_code.map(leak),
         last_outcome_code: last_code.map(leak),
@@ -702,15 +715,21 @@ fn record_params(
         r.last_reconcile_evidence_ref.clone(),
         match &r.intent.started_reclaim {
             crate::delivery::StartedReclaimPolicy::RetainUncertain => "retain".to_string(),
-            crate::delivery::StartedReclaimPolicy::IdempotentDeclared { authority_id, declaration_version } => {
+            crate::delivery::StartedReclaimPolicy::IdempotentDeclared {
+                authority_id,
+                declaration_version,
+            } => {
                 format!("idem:{authority_id}@{declaration_version}")
             }
         },
-        r.terminal.as_ref().map(|t| match t.kind {
-            crate::delivery::TerminalKind::BudgetExhausted => "budget",
-            crate::delivery::TerminalKind::TransportTerminal => "transport",
-            crate::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
-        }.to_string()),
+        r.terminal.as_ref().map(|t| {
+            match t.kind {
+                crate::delivery::TerminalKind::BudgetExhausted => "budget",
+                crate::delivery::TerminalKind::TransportTerminal => "transport",
+                crate::delivery::TerminalKind::DefinitivelyNotApplied => "definitive",
+            }
+            .to_string()
+        }),
         r.last_claim_worker.clone(),
     )
 }
@@ -851,7 +870,9 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
     let path = temp_db(name);
     let store = SqlStore::open(&path);
     let bus = ChangeBus::<Key>::new();
-    let source = Arc::new(ProfileSource { store: store.clone() });
+    let source = Arc::new(ProfileSource {
+        store: store.clone(),
+    });
     let queries = Arc::new(QueryManager::new(source, bus.clone()));
     let profile = queries.observe(ProfileQuery);
     let composition = Arc::new(Composition::new(
@@ -860,9 +881,7 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
         bus.clone(),
         DeliveryPolicy { max_attempts: 5 },
     ));
-    let handle = composition
-        .begin_scope(namespace)
-        .expect("begin scope");
+    let handle = composition.begin_scope(namespace).expect("begin scope");
     (
         Fixture {
             store,
@@ -876,13 +895,7 @@ fn fixture(name: &str, namespace: &str) -> (Fixture, PathBuf) {
     )
 }
 
-fn save(
-    f: &Fixture,
-    id: &str,
-    value: &str,
-    fingerprint: &str,
-    now_ms: i64,
-) -> CommandOutcome {
+fn save(f: &Fixture, id: &str, value: &str, fingerprint: &str, now_ms: i64) -> CommandOutcome {
     let cmd = SaveItem {
         id: id.to_string(),
         value: value.to_string(),
@@ -897,7 +910,6 @@ fn save(
         None,
     )
 }
-
 
 // ============================= probes =============================
 
@@ -977,20 +989,23 @@ fn run_bootstrap_m8_owned(
     match composition.begin_bootstrap(handle, sections, mapper) {
         Err(out) => out,
         Ok(arm) => match fetch_remote() {
-            Some(snapshot) => composition.finish_bootstrap_with_remote(arm, snapshot, mapper, publish),
+            Some(snapshot) => {
+                composition.finish_bootstrap_with_remote(arm, snapshot, mapper, publish)
+            }
             None => composition.finish_bootstrap_without_remote(arm),
         },
     }
 }
 
 // Bootstrap contract tests using the M8-owned split:
- // M8/caller owns fetch; Spine owns baseline+apply+readiness primitives.
+// M8/caller owns fetch; Spine owns baseline+apply+readiness primitives.
 
 #[test]
 fn probe06_08_bootstrap_drops_stale_and_mismatch() {
     let (f, path) = fixture("p06", "tenant-a");
     // Wrong namespace snapshot -> mismatch, nothing applied.
-    let out = run_bootstrap_m8_owned(&f.composition, 
+    let out = run_bootstrap_m8_owned(
+        &f.composition,
         &f.handle,
         &["profile"],
         &mapper_present,
@@ -1007,7 +1022,8 @@ fn probe06_08_bootstrap_drops_stale_and_mismatch() {
     assert_eq!(out, BootstrapOutcome::DroppedMismatch);
     assert_eq!(f.store.snapshot_section("profile").len(), 0);
     // Stale generation snapshot -> dropped stale.
-    let out2 = run_bootstrap_m8_owned(&f.composition, 
+    let out2 = run_bootstrap_m8_owned(
+        &f.composition,
         &f.handle,
         &["profile"],
         &mapper_present,
@@ -1031,7 +1047,8 @@ fn probe06_08_bootstrap_drops_stale_and_mismatch() {
 fn probe07_torn_bootstrap_rolls_back() {
     let (f, path) = fixture("p07", "tenant-a");
     f.store.fail_next_commit();
-    let out = run_bootstrap_m8_owned(&f.composition, 
+    let out = run_bootstrap_m8_owned(
+        &f.composition,
         &f.handle,
         &["profile"],
         &mapper_present,
@@ -1046,7 +1063,11 @@ fn probe07_torn_bootstrap_rolls_back() {
         |_| {},
     );
     assert_eq!(out, BootstrapOutcome::Failed);
-    assert_eq!(f.store.snapshot_section("profile").len(), 0, "nothing applied");
+    assert_eq!(
+        f.store.snapshot_section("profile").len(),
+        0,
+        "nothing applied"
+    );
     cleanup(&path);
 }
 
@@ -1055,11 +1076,25 @@ fn probe07_torn_bootstrap_rolls_back() {
 fn probe09_offline_bootstrap_degrades_not_empty() {
     let (f, path) = fixture("p09", "tenant-a");
     // No local data, offline fetch -> Blocked (unknown, not empty).
-    let out = run_bootstrap_m8_owned(&f.composition, &f.handle, &["profile"], &mapper_unknown, || None, |_| {});
+    let out = run_bootstrap_m8_owned(
+        &f.composition,
+        &f.handle,
+        &["profile"],
+        &mapper_unknown,
+        || None,
+        |_| {},
+    );
     assert_eq!(out, BootstrapOutcome::Blocked);
     // Seed local baseline, offline -> Degraded with usable data.
     assert!(save(&f, "seed", "1", "fp-seed", 10).is_committed());
-    let out2 = run_bootstrap_m8_owned(&f.composition, &f.handle, &["profile"], &mapper_present, || None, |_| {});
+    let out2 = run_bootstrap_m8_owned(
+        &f.composition,
+        &f.handle,
+        &["profile"],
+        &mapper_present,
+        || None,
+        |_| {},
+    );
     assert_eq!(out2, BootstrapOutcome::Degraded);
     cleanup(&path);
 }
@@ -1068,7 +1103,8 @@ fn probe09_offline_bootstrap_degrades_not_empty() {
 #[test]
 fn probe_bootstrap_success_reaches_ready() {
     let (f, path) = fixture("pbootok", "tenant-a");
-    let out = run_bootstrap_m8_owned(&f.composition, 
+    let out = run_bootstrap_m8_owned(
+        &f.composition,
         &f.handle,
         &["profile"],
         &mapper_present,
@@ -1085,7 +1121,10 @@ fn probe_bootstrap_success_reaches_ready() {
     assert_eq!(out, BootstrapOutcome::Ready);
     let rows = f.store.snapshot_section("profile");
     assert_eq!(rows, vec![("name".to_string(), "amai".to_string())]);
-    assert_eq!(f.composition.readiness_snapshot().phase, crate::readiness::ReadinessPhase::Ready);
+    assert_eq!(
+        f.composition.readiness_snapshot().phase,
+        crate::readiness::ReadinessPhase::Ready
+    );
     cleanup(&path);
 }
 
@@ -1098,10 +1137,17 @@ fn repair_b2_rehydration_idempotent_and_adoption() {
     drop(f);
     let store2 = SqlStore::open(&path);
     let bus2 = ChangeBus::<Key>::new();
-    let source2 = Arc::new(ProfileSource { store: store2.clone() });
+    let source2 = Arc::new(ProfileSource {
+        store: store2.clone(),
+    });
     let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
     let _p2 = queries2.observe(ProfileQuery);
-    let comp2 = Composition::new(Arc::new(store2.clone()), queries2, bus2, DeliveryPolicy { max_attempts: 5 });
+    let comp2 = Composition::new(
+        Arc::new(store2.clone()),
+        queries2,
+        bus2,
+        DeliveryPolicy { max_attempts: 5 },
+    );
     let h1 = comp2.rehydrated_handle().expect("adopt 1");
     let h2 = comp2.rehydrated_handle().expect("adopt 2 (idempotent)");
     assert_eq!(h1, h2, "repeated adoption is idempotent");
@@ -1118,9 +1164,16 @@ fn repair_b2_rehydration_idempotent_and_adoption() {
     );
     // begin_scope same namespace = adoption, generation unchanged.
     let hb = comp2.begin_scope("tenant-a").expect("adopt via begin");
-    assert_eq!(hb.durable_generation(), generation0, "same-namespace begin after restart adopts, never advances");
+    assert_eq!(
+        hb.durable_generation(),
+        generation0,
+        "same-namespace begin after restart adopts, never advances"
+    );
     // Pre-restart delivery record still claimable.
-    let claim = comp2.claim_next_guarded(&hb, "w1", 100, 10_000).unwrap().expect("claim");
+    let claim = comp2
+        .claim_next_guarded(&hb, "w1", 100, 10_000)
+        .unwrap()
+        .expect("claim");
     assert!(claim.operation_id.contains("item:x"));
     cleanup(&path);
 }
@@ -1135,10 +1188,17 @@ fn probe03_restart_replay_through_fresh_manager() {
     drop(f);
     let store2 = SqlStore::open(&path);
     let bus2 = ChangeBus::<Key>::new();
-    let source2 = Arc::new(ProfileSource { store: store2.clone() });
+    let source2 = Arc::new(ProfileSource {
+        store: store2.clone(),
+    });
     let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
     let profile2 = queries2.observe(ProfileQuery);
-    let comp2 = Composition::new(Arc::new(store2.clone()), queries2.clone(), bus2, DeliveryPolicy { max_attempts: 5 });
+    let comp2 = Composition::new(
+        Arc::new(store2.clone()),
+        queries2.clone(),
+        bus2,
+        DeliveryPolicy { max_attempts: 5 },
+    );
     let h = comp2.rehydrated_handle().expect("adopt");
     // Stamp the adopted generation into this manager's queries so
     // scoped loads are not suppressed as stale (probe premise fix).
@@ -1146,7 +1206,10 @@ fn probe03_restart_replay_through_fresh_manager() {
     run_bootstrap_m8_owned(&comp2, &h, &["profile"], &mapper_present, || None, |_| {});
     let snap = profile2.snapshot();
     assert!(
-        snap.data.as_ref().map(|v| v.contains(&"x".to_string())).unwrap_or(false),
+        snap.data
+            .as_ref()
+            .map(|v| v.contains(&"x".to_string()))
+            .unwrap_or(false),
         "restart replay must surface committed row: {snap:?}"
     );
     cleanup(&path);
@@ -1164,7 +1227,9 @@ fn repair_r2b2_cross_instance_fencing() {
     // own query manager, same file.
     let store_b = SqlStore::open(&path);
     let bus_b = ChangeBus::<Key>::new();
-    let source_b = Arc::new(ProfileSource { store: store_b.clone() });
+    let source_b = Arc::new(ProfileSource {
+        store: store_b.clone(),
+    });
     let queries_b = Arc::new(QueryManager::new(source_b, bus_b.clone()));
     let _pb = queries_b.observe(ProfileQuery);
     let comp_b = Arc::new(Composition::new(
@@ -1173,12 +1238,21 @@ fn repair_r2b2_cross_instance_fencing() {
         bus_b,
         DeliveryPolicy { max_attempts: 5 },
     ));
-    assert!(comp_b.owner_epoch() > f.composition.owner_epoch(), "B claimed a newer epoch");
+    assert!(
+        comp_b.owner_epoch() > f.composition.owner_epoch(),
+        "B claimed a newer epoch"
+    );
     // A is fenced: adoption refuses.
-    assert!(f.composition.rehydrated_handle().is_none(), "fenced instance cannot adopt");
+    assert!(
+        f.composition.rehydrated_handle().is_none(),
+        "fenced instance cannot adopt"
+    );
     // A execute: typed stale_scope, zero writes.
     let out_a = f.composition.execute(
-        &SaveItem { id: "z".into(), value: "9".into() },
+        &SaveItem {
+            id: "z".into(),
+            value: "9".into(),
+        },
         &(),
         "fp-z",
         &f.handle,
@@ -1188,30 +1262,55 @@ fn repair_r2b2_cross_instance_fencing() {
     );
     assert_eq!(
         out_a,
-        CommandOutcome::Rejected(Rejection::precondition(CommandId("save_item"), "stale_scope"))
+        CommandOutcome::Rejected(Rejection::precondition(
+            CommandId("save_item"),
+            "stale_scope"
+        ))
     );
     assert_eq!(f.store.value("z"), None);
     assert_eq!(f.store.receipt_count(), 1);
     // A claim: typed ScopeStale, no attempt consumed.
     assert_eq!(
-        f.composition.claim_next_guarded(&f.handle, "wa", 100, 10_000),
+        f.composition
+            .claim_next_guarded(&f.handle, "wa", 100, 10_000),
         Err(crate::delivery::DeliveryError::ScopeStale)
     );
     // A bootstrap: dropped before fetch.
     let fetched = Arc::new(AtomicBool::new(false));
     let fetched2 = fetched.clone();
-    let out_boot = run_bootstrap_m8_owned(&f.composition, &f.handle, &["profile"], &mapper_present, move || {
-        fetched2.store(true, Ordering::SeqCst);
-        None
-    }, |_| {});
+    let out_boot = run_bootstrap_m8_owned(
+        &f.composition,
+        &f.handle,
+        &["profile"],
+        &mapper_present,
+        move || {
+            fetched2.store(true, Ordering::SeqCst);
+            None
+        },
+        |_| {},
+    );
     assert_eq!(out_boot, BootstrapOutcome::DroppedStale);
-    assert!(!fetched.load(Ordering::SeqCst), "fenced bootstrap must not fetch");
+    assert!(
+        !fetched.load(Ordering::SeqCst),
+        "fenced bootstrap must not fetch"
+    );
     // B adopts the SAME generation (no advance) and stamps its
     // fresh manager: spine-derived baseline sees the record.
     let hb = comp_b.begin_scope("tenant-a").expect("B adoption");
     assert_eq!(hb.durable_generation(), gen0, "adoption does not advance");
-    let out_b = run_bootstrap_m8_owned(&comp_b, &hb, &["profile"], &mapper_present_or_unknown, || None, |_| {});
-    assert_eq!(out_b, BootstrapOutcome::Degraded, "B baseline present via stamped manager");
+    let out_b = run_bootstrap_m8_owned(
+        &comp_b,
+        &hb,
+        &["profile"],
+        &mapper_present_or_unknown,
+        || None,
+        |_| {},
+    );
+    assert_eq!(
+        out_b,
+        BootstrapOutcome::Degraded,
+        "B baseline present via stamped manager"
+    );
     // B claims; A cannot initiate the send; B completes it.
     let claim_b = comp_b
         .claim_next_guarded(&hb, "wb", 100, 10_000)
@@ -1224,7 +1323,10 @@ fn repair_r2b2_cross_instance_fencing() {
         TransportOutcome::Applied
     });
     assert_eq!(attempt_a.unwrap(), AttemptOutcome::ScopeStale);
-    assert!(!a_sent.load(Ordering::SeqCst), "fenced initiation must not invoke transport");
+    assert!(
+        !a_sent.load(Ordering::SeqCst),
+        "fenced initiation must not invoke transport"
+    );
     let b_sent = Arc::new(AtomicBool::new(false));
     let b_sent2 = b_sent.clone();
     let attempt_b = comp_b.attempt_guarded(&claim_b, 100, move |_| {
@@ -1236,11 +1338,24 @@ fn repair_r2b2_cross_instance_fencing() {
     // B clears; A re-begins: cleared head never re-adopts, generation
     // advances monotonically and A (now latest switcher) owns it.
     comp_b.clear_scope().expect("B clear");
-    assert!(comp_b.rehydrated_handle().is_none(), "cleared head has no adoption");
-    let ha2 = f.composition.begin_scope("tenant-a").expect("A re-begin after clear");
-    assert_eq!(ha2.durable_generation(), gen0 + 2, "clear + re-begin advanced exactly twice");
+    assert!(
+        comp_b.rehydrated_handle().is_none(),
+        "cleared head has no adoption"
+    );
+    let ha2 = f
+        .composition
+        .begin_scope("tenant-a")
+        .expect("A re-begin after clear");
+    assert_eq!(
+        ha2.durable_generation(),
+        gen0 + 2,
+        "clear + re-begin advanced exactly twice"
+    );
     let stale_b = comp_b.execute(
-        &SaveItem { id: "y".into(), value: "1".into() },
+        &SaveItem {
+            id: "y".into(),
+            value: "1".into(),
+        },
         &(),
         "fp-y",
         &hb,
@@ -1248,7 +1363,10 @@ fn repair_r2b2_cross_instance_fencing() {
         vec![Key::Values],
         None,
     );
-    assert!(matches!(stale_b, CommandOutcome::Rejected(_)), "B fenced after A switch: {stale_b:?}");
+    assert!(
+        matches!(stale_b, CommandOutcome::Rejected(_)),
+        "B fenced after A switch: {stale_b:?}"
+    );
     cleanup(&path);
 }
 
@@ -1272,7 +1390,9 @@ fn repair_r2m2_bootstrap_epoch_coherent() {
         conn.execute_batch("COMMIT").unwrap();
     }
     let bus = ChangeBus::<Key>::new();
-    let source = Arc::new(ProfileSource { store: store.clone() });
+    let source = Arc::new(ProfileSource {
+        store: store.clone(),
+    });
     let queries = Arc::new(QueryManager::new(source, bus.clone()));
     let m1 = queries.observe(MarkS1);
     let m2 = queries.observe(MarkS2);
@@ -1330,9 +1450,19 @@ fn repair_r2m2_bootstrap_epoch_coherent() {
         seen2.lock().unwrap().push(outcomes.to_vec());
         mapper_present(outcomes)
     };
-    let out = run_bootstrap_m8_owned(&composition, &handle, &["s1", "s2"], &mapper, || None, |_| {});
+    let out = run_bootstrap_m8_owned(
+        &composition,
+        &handle,
+        &["s1", "s2"],
+        &mapper,
+        || None,
+        |_| {},
+    );
     assert_eq!(out, BootstrapOutcome::Degraded);
-    assert!(flipped.load(Ordering::SeqCst), "listener flip interceded during baseline dispatch");
+    assert!(
+        flipped.load(Ordering::SeqCst),
+        "listener flip interceded during baseline dispatch"
+    );
     let calls = seen.lock().unwrap();
     assert!(!calls.is_empty());
     assert_eq!(
@@ -1342,7 +1472,11 @@ fn repair_r2m2_bootstrap_epoch_coherent() {
     );
     // The republish reload of m2 did land during dispatch
     // (markers flipped), proving the intercession was real.
-    assert!(m2.snapshot().data.is_some(), "m2 reload after flip visible: {:?}", m2.snapshot());
+    assert!(
+        m2.snapshot().data.is_some(),
+        "m2 reload after flip visible: {:?}",
+        m2.snapshot()
+    );
     drop(calls);
     cleanup(&path);
 }
@@ -1350,3 +1484,383 @@ fn repair_r2m2_bootstrap_epoch_coherent() {
 // R2-M5: a token minted by a foreign coordinator with equal
 // (namespace, generation) is a different token (issuer-bound) and
 // cannot drive the spine's readiness.
+
+// ===================== Module 9 Phase 10: composition producer =====================
+
+use crate::diagnostics::{
+    DiagnosticSink, DiagnosticsHandle, EvidenceDetail, EvidenceKind, EvidenceRecord, Level,
+    Module as DiagnosticModule, Outcome as DiagnosticOutcome, SessionConfig,
+};
+
+#[derive(Default)]
+struct CaptureSink {
+    records: Mutex<Vec<EvidenceRecord>>,
+}
+
+impl CaptureSink {
+    fn take(&self) -> Vec<EvidenceRecord> {
+        self.records.lock().unwrap().clone()
+    }
+}
+
+impl DiagnosticSink for CaptureSink {
+    fn record(&self, record: EvidenceRecord) {
+        self.records.lock().unwrap().push(record);
+    }
+}
+
+struct PanicSink;
+
+impl DiagnosticSink for PanicSink {
+    fn record(&self, _record: EvidenceRecord) {
+        panic!("sink exploded");
+    }
+}
+
+fn composition_detail(record: &EvidenceRecord) -> crate::diagnostics::CompositionEvidence {
+    match &record.detail {
+        EvidenceDetail::Composition(detail) => detail.clone(),
+        other => panic!("expected composition detail, got {other:?}"),
+    }
+}
+
+fn composition_records(sink: &CaptureSink) -> Vec<EvidenceRecord> {
+    sink.take()
+        .into_iter()
+        .filter(|r| r.module == DiagnosticModule::Composition)
+        .collect()
+}
+
+fn diag_fixture(name: &str, sink: Option<Arc<dyn DiagnosticSink>>) -> (Fixture, PathBuf) {
+    let path = temp_db(name);
+    let store = SqlStore::open(&path);
+    let bus = ChangeBus::<Key>::new();
+    let source = Arc::new(ProfileSource {
+        store: store.clone(),
+    });
+    let queries = Arc::new(QueryManager::new(source, bus.clone()));
+    let profile = queries.observe(ProfileQuery);
+    let composition = Arc::new(Composition::new(
+        Arc::new(store.clone()),
+        queries.clone(),
+        bus.clone(),
+        DeliveryPolicy { max_attempts: 5 },
+    ));
+    if let Some(sink) = sink {
+        composition.set_diagnostics(DiagnosticsHandle::new(
+            SessionConfig::test(Level::Light),
+            sink,
+        ));
+    }
+    let handle = composition.begin_scope("tenant-x").expect("begin scope");
+    (
+        Fixture {
+            store,
+            queries,
+            bus,
+            composition,
+            profile,
+            handle,
+        },
+        path,
+    )
+}
+
+#[test]
+fn scope_and_execute_evidence_ordering_dedupe_and_stale() {
+    let sink = Arc::new(CaptureSink::default());
+    let (f, path) = diag_fixture("diag-scope-exec", Some(sink.clone()));
+
+    let first = save(&f, "i1", "v1", "fp1", 10);
+    assert!(matches!(
+        first,
+        CommandOutcome::Committed {
+            delivery: DeliveryState::Enqueued,
+            ..
+        }
+    ));
+    let duplicate = save(&f, "i1", "v1", "fp1", 11);
+    assert!(matches!(duplicate, CommandOutcome::Committed { .. }));
+    let reuse = save(&f, "i1", "v2", "fp2", 12);
+    assert!(matches!(reuse, CommandOutcome::Rejected(_)));
+
+    let handle2 = f.composition.begin_scope("tenant-y").unwrap();
+    assert_eq!(handle2.durable_generation(), 2);
+    let stale = f.composition.execute(
+        &SaveItem {
+            id: "i2".to_string(),
+            value: "v".to_string(),
+        },
+        &(),
+        "fp3",
+        &f.handle,
+        13,
+        vec![Key::Values],
+        None,
+    );
+    assert!(matches!(stale, CommandOutcome::Rejected(_)));
+    assert!(!f.composition.publish_scoped(&f.handle, vec![Key::Values]));
+
+    let records = composition_records(&sink);
+    let reasons: Vec<&str> = records.iter().map(|r| r.reason_code).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "scope_begun",
+            "enqueued",
+            "duplicate",
+            "idempotency_key_reuse",
+            "scope_begun",
+            "stale_scope",
+            "suppressed_stale_scope",
+        ]
+    );
+    assert_eq!(composition_detail(&records[0]).generation, Some(1));
+    assert_eq!(composition_detail(&records[1]).enqueued, Some(true));
+    assert!(!composition_detail(&records[1]).duplicate);
+    assert!(composition_detail(&records[2]).duplicate);
+    assert_eq!(
+        records[1].entity.operation_id.as_deref(),
+        Some("ns:tenant-x:gen:1:item:i1")
+    );
+    assert_eq!(records[5].kind, EvidenceKind::GateRejected);
+    assert_eq!(
+        composition_detail(&records[6]).phase,
+        crate::diagnostics::CompositionPhase::Published
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn bootstrap_evidence_begun_finished_and_stale_rebegin() {
+    let sink = Arc::new(CaptureSink::default());
+    let (f, path) = diag_fixture("diag-bootstrap", Some(sink.clone()));
+    let unknown = |_: &[(String, bool)]| crate::readiness::DataAvailability::Unknown;
+
+    let arm = f
+        .composition
+        .begin_bootstrap(&f.handle, &["values"], &unknown)
+        .expect("begin bootstrap");
+    let outcome = f.composition.finish_bootstrap_with_remote(
+        arm,
+        RemoteSnapshot {
+            namespace: "tenant-x".to_string(),
+            generation: f.handle.durable_generation(),
+            revision: 1,
+            sections: vec![(
+                "values".to_string(),
+                vec![("k".to_string(), "v".to_string())],
+            )],
+        },
+        &mapper_present,
+        |_| {},
+    );
+    assert_eq!(outcome, BootstrapOutcome::Ready);
+
+    let records = composition_records(&sink);
+    let reasons: Vec<&str> = records.iter().map(|r| r.reason_code).collect();
+    assert!(reasons.contains(&"bootstrap_begun"));
+    assert!(reasons.contains(&"ready"));
+    let begun = records
+        .iter()
+        .find(|r| r.reason_code == "bootstrap_begun")
+        .unwrap();
+    assert_eq!(composition_detail(begun).baseline_has_data, Some(false));
+    let ready = records.iter().find(|r| r.reason_code == "ready").unwrap();
+    assert_eq!(ready.outcome, Some(DiagnosticOutcome::Succeeded));
+
+    // Re-begin on the reconciled token is dropped stale, evidenced.
+    let again = f
+        .composition
+        .begin_bootstrap(&f.handle, &["values"], &unknown);
+    assert_eq!(again.map(|_| ()), Err(BootstrapOutcome::DroppedStale));
+    let records = composition_records(&sink);
+    assert!(
+        records.iter().any(|r| r.reason_code == "dropped_stale"
+            && r.outcome == Some(DiagnosticOutcome::StaleIgnored))
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn clear_and_restart_adoption_evidence() {
+    let sink = Arc::new(CaptureSink::default());
+    let (f, path) = diag_fixture("diag-clear-adopt", Some(sink.clone()));
+    f.composition.clear_scope().unwrap();
+    let handle3 = f.composition.begin_scope("tenant-x").unwrap();
+    assert_eq!(handle3.durable_generation(), 3);
+
+    // Restart-style adoption: a fresh composition over the same
+    // store adopts the persisted head without advancing it.
+    let bus2 = ChangeBus::<Key>::new();
+    let source2 = Arc::new(ProfileSource {
+        store: f.store.clone(),
+    });
+    let queries2 = Arc::new(QueryManager::new(source2, bus2.clone()));
+    let comp2 = Arc::new(Composition::new(
+        Arc::new(f.store.clone()),
+        queries2,
+        bus2,
+        DeliveryPolicy { max_attempts: 5 },
+    ));
+    comp2.set_diagnostics(DiagnosticsHandle::new(
+        SessionConfig::test(Level::Light),
+        sink.clone(),
+    ));
+    let adopted = comp2.begin_scope("tenant-x").unwrap();
+    assert_eq!(adopted.durable_generation(), 3);
+
+    let records = composition_records(&sink);
+    let reasons: Vec<&str> = records.iter().map(|r| r.reason_code).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            "scope_begun",
+            "scope_cleared",
+            "scope_begun",
+            "scope_adopted"
+        ]
+    );
+    assert_eq!(composition_detail(&records[1]).generation, Some(2));
+    assert_eq!(composition_detail(&records[3]).generation, Some(3));
+    cleanup(&path);
+}
+
+#[test]
+fn guarded_claim_propagates_to_delivery_and_attempt_guard_stale() {
+    let sink = Arc::new(CaptureSink::default());
+    let (f, path) = diag_fixture("diag-guarded", Some(sink.clone()));
+    let saved = save(&f, "i1", "v1", "fp1", 10);
+    assert!(matches!(saved, CommandOutcome::Committed { .. }));
+
+    let claim = f
+        .composition
+        .claim_next_guarded(&f.handle, "w1", 10, 100)
+        .unwrap()
+        .expect("guarded claim");
+    let out = f
+        .composition
+        .attempt_guarded(&claim, 10, |_| TransportOutcome::Applied)
+        .unwrap();
+    assert_eq!(out, AttemptOutcome::Completed);
+
+    let all = sink.take();
+    assert!(
+        all.iter()
+            .any(|r| { r.module == DiagnosticModule::Delivery && r.reason_code == "claimed" })
+    );
+    assert!(
+        all.iter()
+            .any(|r| { r.module == DiagnosticModule::Delivery && r.reason_code == "completed" })
+    );
+
+    // After a scope switch the old claim's initiation guard fails.
+    let _handle2 = f.composition.begin_scope("tenant-z").unwrap();
+    let stale = f
+        .composition
+        .attempt_guarded(&claim, 20, |_| TransportOutcome::Applied)
+        .unwrap();
+    assert_eq!(stale, AttemptOutcome::ScopeStale);
+    let records = composition_records(&sink);
+    assert!(records.iter().any(|r| {
+        r.reason_code == "scope_stale"
+            && composition_detail(r).phase == crate::diagnostics::CompositionPhase::Guarded
+    }));
+    cleanup(&path);
+}
+
+#[test]
+fn outcomes_identical_with_none_noop_feed_and_panic_sink() {
+    fn run(mode: u8) -> (String, Vec<String>) {
+        let sink = Arc::new(CaptureSink::default());
+        let sink_arg: Option<Arc<dyn DiagnosticSink>> = match mode {
+            0 => None,
+            1 => Some(Arc::new(crate::diagnostics::NoopSink)),
+            2 => Some(sink.clone()),
+            _ => Some(Arc::new(PanicSink)),
+        };
+        let (f, path) = diag_fixture(&format!("diag-parity-{mode}"), sink_arg);
+        let first = save(&f, "i1", "v1", "fp1", 10);
+        let duplicate = save(&f, "i1", "v1", "fp1", 11);
+        f.composition.clear_scope().unwrap();
+        let profile_data = f.profile.snapshot().data;
+        let reasons = composition_records(&sink)
+            .iter()
+            .map(|r| r.reason_code.to_string())
+            .collect::<Vec<_>>();
+        cleanup(&path);
+        (format!("{first:?}|{duplicate:?}|{profile_data:?}"), reasons)
+    }
+    let baseline = run(0);
+    assert!(baseline.1.is_empty());
+    for mode in [1, 3] {
+        let got = run(mode);
+        assert_eq!(got.0, baseline.0, "mode {mode} changed application outcome");
+        assert!(
+            got.1.is_empty(),
+            "mode {mode} must not record composition evidence"
+        );
+    }
+    let fed = run(2);
+    assert_eq!(fed.0, baseline.0);
+    assert_eq!(
+        fed.1,
+        vec!["scope_begun", "enqueued", "duplicate", "scope_cleared"]
+    );
+}
+
+// --- Module 9 Phase 12a: composition inspection labelling ---
+
+#[test]
+fn inspect_readiness_and_head_are_labelled_with_watermark() {
+    let sink = Arc::new(CaptureSink::default());
+    let (f, path) = diag_fixture("diag-inspect-labelled", Some(sink.clone()));
+
+    let stamped_before = sink.take().len() as u64;
+    let readiness = f.composition.inspect_readiness();
+    assert_eq!(
+        readiness.consistency,
+        crate::diagnostics::Consistency::PerModuleAtomic
+    );
+    assert_eq!(readiness.value, f.composition.readiness_snapshot());
+    assert_eq!(readiness.at_seq(), Some(stamped_before));
+    assert_eq!(readiness.session_id(), Some("test-session"));
+    assert_eq!(readiness.limit, None);
+    assert!(!readiness.truncated);
+
+    let head = f.composition.inspect_head().expect("head inspection");
+    assert_eq!(head.value, f.composition.durable_head().unwrap());
+    assert_eq!(
+        head.consistency,
+        crate::diagnostics::Consistency::PerModuleAtomic,
+        "scope_head is a direct single-row read outside a transaction"
+    );
+    assert_eq!(head.session_id(), Some("test-session"));
+    cleanup(&path);
+}
+
+#[test]
+fn inspect_head_store_failure_is_typed_error_not_empty_head() {
+    let sink = Arc::new(CaptureSink::default());
+    let (f, path) = diag_fixture("diag-inspect-error", Some(sink.clone()));
+    f.store.fail_next_scope_head();
+    let err = f.composition.inspect_head().expect_err("store failure");
+    assert_eq!(err.module, crate::diagnostics::Module::Composition);
+    assert_eq!(err.code, "store");
+    // One-shot failure consumed: the next inspection succeeds.
+    assert!(f.composition.inspect_head().is_ok());
+    cleanup(&path);
+}
+
+#[test]
+fn unwired_composition_reports_no_watermark() {
+    let (f, path) = fixture("diag-inspect-unwired", "tenant-x");
+    let readiness = f.composition.inspect_readiness();
+    assert_eq!(readiness.watermark, None);
+    assert_eq!(readiness.at_seq(), None);
+    assert_eq!(readiness.value, f.composition.readiness_snapshot());
+    let head = f.composition.inspect_head().expect("head inspection");
+    assert_eq!(head.watermark, None);
+    assert_eq!(head.value, f.composition.durable_head().unwrap());
+    cleanup(&path);
+}

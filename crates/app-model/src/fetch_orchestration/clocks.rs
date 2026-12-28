@@ -32,7 +32,10 @@ pub struct ClockDecl {
 
 impl ClockDecl {
     pub fn election(&self, class: StampClass) -> Option<RestartElection> {
-        self.elections.iter().find(|(c, _)| *c == class).map(|(_, e)| *e)
+        self.elections
+            .iter()
+            .find(|(c, _)| *c == class)
+            .map(|(_, e)| *e)
     }
 }
 
@@ -50,15 +53,15 @@ pub struct ReanchorOutcome {
 /// Most-recent stamp of a class: max `virtual_ms`, tie-break max
 /// `wall_ms`; the `(virtual_ms, wall_ms, remaining_ms)` triple is
 /// taken atomically from that one record (§9).
-pub fn most_recent_stamp<'a>(stamps: &'a [StampRecord], class: StampClass) -> Option<&'a StampRecord> {
-    stamps
-        .iter()
-        .filter(|s| s.class == class)
-        .max_by(|a, b| {
-            a.virtual_ms
-                .cmp(&b.virtual_ms)
-                .then_with(|| a.wall_ms.cmp(&b.wall_ms))
-        })
+pub fn most_recent_stamp<'a>(
+    stamps: &'a [StampRecord],
+    class: StampClass,
+) -> Option<&'a StampRecord> {
+    stamps.iter().filter(|s| s.class == class).max_by(|a, b| {
+        a.virtual_ms
+            .cmp(&b.virtual_ms)
+            .then_with(|| a.wall_ms.cmp(&b.wall_ms))
+    })
 }
 
 /// Pure §9 re-anchor computation.
