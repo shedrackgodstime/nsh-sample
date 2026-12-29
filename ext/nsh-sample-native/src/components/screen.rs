@@ -7,24 +7,18 @@
 //! - FullScreenUnavailable: no usable content anywhere; calm unavailable.
 //!
 //! Forbidden: full-screen error when any section has usable content.
+//! Chrome is derived here in Rust from the section envelopes; TS derives nothing.
 
 use nsh_core::prelude::*;
 
-/// Minimal per-section state for chrome derivation. No raw errors.
-#[derive(Clone, Debug, Default, PartialEq, JsObject)]
-pub struct SectionState {
-    pub has_usable_data: bool,
-    pub loading_initial: bool,
-    pub empty: bool,
-    pub locked: bool,
-    pub offline_unavailable: bool,
-    pub unavailable: bool,
-}
+use crate::snapshots::{ActivityValue, AvailabilityValue, ProblemValue, SectionEnvelope};
 
+/// Props for [`Screen`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ScreenProps {
-    /// Per-section summaries (same order as children). Used only for chrome derivation.
-    pub sections: Prop<Vec<SectionState>>,
+    /// Per-section core snapshot envelopes (same sections as children).
+    /// Used only for chrome derivation.
+    pub sections: Prop<Vec<SectionEnvelope>>,
     /// Section components (each section renders itself independently).
     pub children: Prop<Children>,
 }
@@ -55,7 +49,8 @@ enum Chrome {
     FullScreenUnavailable,
 }
 
-fn derive_chrome(sections: &[SectionState]) -> Chrome {
+/// Mirrors `app_model::ui::screen_chrome` over envelopes.
+fn derive_chrome(sections: &[SectionEnvelope]) -> Chrome {
     let mut any_content = false;
     let mut any_loading = false;
     let mut any_empty_or_locked = false;
@@ -63,18 +58,21 @@ fn derive_chrome(sections: &[SectionState]) -> Chrome {
     let mut any_offline_unavailable = false;
 
     for s in sections {
-        if s.has_usable_data {
+        if s.has_data {
             any_content = true;
-        } else if s.loading_initial {
-            any_loading = true;
-        } else if s.empty || s.locked {
+        } else if s.availability == AvailabilityValue::Empty {
             any_empty_or_locked = true;
-        } else if s.offline_unavailable {
+        } else if s.availability == AvailabilityValue::None
+            && s.problem == ProblemValue::None
+            && matches!(s.activity, ActivityValue::LoadingInitial | ActivityValue::Warming)
+        {
+            any_loading = true;
+        } else if s.availability == AvailabilityValue::None
+            && s.problem == ProblemValue::OfflineNoLocalData
+        {
             any_offline_unavailable = true;
-        } else if s.unavailable {
-            any_non_offline_unavailable = true;
         } else {
-            // Unknown/no-data state: treat as unavailable (calm), not as content.
+            // No usable data and not loading/empty/offline: calm unavailable.
             any_non_offline_unavailable = true;
         }
     }

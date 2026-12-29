@@ -1,7 +1,10 @@
-import { NativeApp } from "nsh-sample-native";
+import { ActionNotice, DataSlot, Gate, NativeApp, Screen } from "nsh-sample-native";
 
-export { NativeApp };
+export { ActionNotice, DataSlot, Gate, NativeApp, Screen };
 export type {
+  ActionOutcome,
+  EmptyKindValue,
+  ActionOutcomeKind,
   ActivityValue,
   AvailabilityValue,
   BookmarkData,

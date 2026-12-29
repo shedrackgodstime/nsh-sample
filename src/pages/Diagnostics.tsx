@@ -1,6 +1,6 @@
 import { computed, signal, Text, View } from "nsh";
 import { Button } from "../ui/button";
-import { DataSlot } from "../ui/data-slot";
+import { DataSlot } from "../services/native";
 import {
   useBookmarks,
   useConnectivity,
@@ -140,7 +140,7 @@ export function Diagnostics(props: { onClose: () => void }) {
       </If>
 
       <View class="min-h-0 flex-1 gap-2 overflow-y-auto">
-        <DataSlot snapshot={diagnostics}>
+        <DataSlot snapshot={diagnostics()}>
           <View class="gap-2">
             <Each of={visibleEvents()}>
               {(event) => (

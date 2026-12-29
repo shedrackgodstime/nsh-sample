@@ -1,10 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
-import { Screen } from "nsh-sample-native";
 import { Button } from "../ui/button";
-import { DataSlot, toSectionState } from "../ui/data-slot";
-import { useActionError } from "../ui/action";
-import { nativeApp } from "../services/native";
+import { ActionNotice, DataSlot, nativeApp, Screen } from "../services/native";
 import {
   useBookmarks,
   useConnectivity,
@@ -24,17 +21,9 @@ export function Dashboard() {
   const bookmarks = useBookmarks();
   const connectivity = useConnectivity();
   const name = signal("");
-  // Operation failures are reported next to the control that
-  // caused them (core's message verbatim); query failures live
-  // in the section snapshot. Shared runner: see ui/action.ts.
-  const { opError, act } = useActionError();
-
-  const sections = () => [
-    toSectionState(connectivity()),
-    toSectionState(profile()),
-    toSectionState(lessons()),
-    toSectionState(bookmarks()),
-  ];
+  // Intent lifecycle is Rust-owned (ActionRunner signals); TSX only
+  // calls it and renders the Rust ActionNotice from its accessors.
+  const action = nativeApp.newAction();
 
   return (
     <View class="flex-1 gap-6 bg-background p-6">
@@ -44,14 +33,14 @@ export function Dashboard() {
           variant="ghost"
           size="sm"
           testID="sign-out"
-          onPress={() => act(() => nativeApp.signOut())}
+          onPress={() => { void action.run(() => nativeApp.signOut()); }}
         >
           Sign out
         </Button>
       </View>
 
-      <Screen sections={sections()}>
-      <DataSlot testID="connectivity-section" snapshot={connectivity}>
+      <Screen sections={[connectivity(), profile(), lessons(), bookmarks()]}>
+      <DataSlot testID="connectivity-section" snapshot={connectivity()}>
         <Text class="text-sm text-muted-foreground">
           {connectivity().data?.label}
         </Text>
@@ -61,9 +50,9 @@ export function Dashboard() {
         <Text class="text-base font-semibold text-foreground">Profile</Text>
         <DataSlot
           testID="profile-section"
-          snapshot={profile}
+          snapshot={profile()}
           actionLabel="Refresh"
-          onAction={() => act(() => nativeApp.refreshProfile())}
+          onAction={() => { void action.run(() => nativeApp.refreshProfile()); }}
         >
           <Text class="text-lg text-foreground">{profile().data?.name}</Text>
         </DataSlot>
@@ -77,7 +66,7 @@ export function Dashboard() {
           <Button
             testID="save-name"
             size="sm"
-            onPress={() => act(() => nativeApp.saveProfile(name()))}
+            onPress={() => { void action.run(() => nativeApp.saveProfile(name())); }}
           >
             Save name
           </Button>
@@ -88,9 +77,9 @@ export function Dashboard() {
         <Text class="text-base font-semibold text-foreground">Lessons</Text>
         <DataSlot
           testID="lessons-section"
-          snapshot={lessons}
+          snapshot={lessons()}
           actionLabel="Refresh"
-          onAction={() => act(() => nativeApp.refreshLessons())}
+          onAction={() => { void action.run(() => nativeApp.refreshLessons()); }}
         >
           <View class="gap-2">
             <Each of={lessons().data ?? []}>
@@ -101,11 +90,11 @@ export function Dashboard() {
                     variant="ghost"
                     size="sm"
                     testID={`bookmark-${lesson().id}`}
-                    onPress={() =>
-                      act(() => nativeApp.toggleBookmark(lesson().id))
-                    }
+                    onPress={() => {
+                      void action.run(() => nativeApp.toggleBookmark(lesson().id));
+                    }}
                   >
-                    {lesson().bookmarked ? "Remove" : "Bookmark"}
+                    {lesson().actionLabel}
                   </Button>
                 </View>
               )}
@@ -118,7 +107,7 @@ export function Dashboard() {
             size="sm"
             testID="refresh-lessons"
             disabled={lessons().refreshing}
-            onPress={() => act(() => nativeApp.refreshLessons())}
+            onPress={() => { void action.run(() => nativeApp.refreshLessons()); }}
           >
             Refresh lessons
           </Button>
@@ -127,7 +116,7 @@ export function Dashboard() {
 
       <View class="gap-2">
         <Text class="text-base font-semibold text-foreground">Bookmarks</Text>
-        <DataSlot testID="bookmarks-section" snapshot={bookmarks}>
+        <DataSlot testID="bookmarks-section" snapshot={bookmarks()}>
           <View class="gap-1">
             <Each of={bookmarks().data ?? []}>
               {(bookmark) => (
@@ -138,9 +127,7 @@ export function Dashboard() {
         </DataSlot>
       </View>
 
-      <If when={opError() != null}>
-        <Text class="text-sm text-muted-foreground">{opError()}</Text>
-      </If>
+      <ActionNotice state={action.state()} messageKey={action.messageKey() ?? undefined} />
       </Screen>
     </View>
   );

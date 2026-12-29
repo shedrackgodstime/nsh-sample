@@ -2,18 +2,82 @@
 //! the Rust application API. Application workflows live in core modules.
 
 use crate::NativeApp;
+
 use crate::platform;
 use crate::snapshots::{
-    BookmarksSnapshot, ConnectivitySnapshot, DiagnosticsSnapshot, LessonsSnapshot, ProfileSnapshot,
-    PushSnapshot, SessionSnapshot, bookmarks_snapshot, connectivity_snapshot,
-    diagnostics_snapshot, lessons_snapshot, profile_snapshot, push_snapshot, session_snapshot,
+    ActionOutcome, ActionOutcomeKind, BookmarksSnapshot, ConnectivitySnapshot,
+    DiagnosticsSnapshot, LessonsSnapshot, ProfileSnapshot, PushSnapshot, SessionSnapshot,
+    bookmarks_snapshot, connectivity_snapshot, diagnostics_snapshot, lessons_snapshot,
+    profile_snapshot, push_snapshot, session_snapshot,
 };
 use nsh_core::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-fn app_error(e: sample_core::app::AppError) -> String {
-    e.to_string()
+/// The one outcome mapping every intent follows. TS never sees a raw
+/// error string: core-owned copy crosses verbatim only where core
+/// states a user-safe rule/message; anything else is a calm typed
+/// failure and the Rust ActionNotice fallback speaks.
+fn outcome<T>(r: Result<T, sample_core::app::AppError>) -> ActionOutcome {
+    use sample_core::app::AppError;
+    match r {
+        Ok(_) => ActionOutcome {
+            kind: ActionOutcomeKind::Success,
+            message_key: None,
+            value: None,
+        },
+        Err(AppError::Validation(msg)) => ActionOutcome {
+            kind: ActionOutcomeKind::InlineFix,
+            message_key: Some(msg),
+            value: None,
+        },
+        Err(AppError::NotSignedIn) => ActionOutcome {
+            kind: ActionOutcomeKind::InlineFix,
+            message_key: Some(AppError::NotSignedIn.to_string()),
+            value: None,
+        },
+        Err(AppError::LessonNotFound(_)) => ActionOutcome {
+            kind: ActionOutcomeKind::StaleIgnored,
+            message_key: None,
+            value: None,
+        },
+        Err(AppError::CommitFailed(_)
+        | AppError::QueryFailed(_)
+        | AppError::Repo(_)) => ActionOutcome {
+            kind: ActionOutcomeKind::Failed,
+            message_key: None,
+            value: None,
+        },
+    }
+}
+
+/// Async facade paths still report `Result<(), String>` inside core
+/// (disposable sample core); the boundary drops the string — detail
+/// lives in diagnostics, TS receives only the typed outcome.
+fn outcome_str(r: Result<(), String>) -> ActionOutcome {
+    match r {
+        Ok(()) => ActionOutcome {
+            kind: ActionOutcomeKind::Success,
+            message_key: None,
+            value: None,
+        },
+        Err(_) => ActionOutcome {
+            kind: ActionOutcomeKind::Failed,
+            message_key: None,
+            value: None,
+        },
+    }
+}
+
+fn outcome_bool(r: Result<bool, sample_core::app::AppError>) -> ActionOutcome {
+    match r {
+        Ok(v) => ActionOutcome {
+            kind: ActionOutcomeKind::Success,
+            message_key: None,
+            value: Some(v),
+        },
+        Err(e) => outcome::<bool>(Err(e)),
+    }
 }
 
 /// The one subscription path every section follows: subscribe to a
@@ -35,6 +99,11 @@ where
 
 #[class]
 impl NativeApp {
+    /// A new Rust-owned action runner for one action lifecycle.
+    pub fn new_action(&self) -> crate::components::action_runner::ActionRunner {
+        crate::components::action_runner::ActionRunner::new()
+    }
+
     /// Creates the Rust application and installs NSH host capabilities.
     pub fn new() -> Self {
         NativeApp {
@@ -125,25 +194,25 @@ impl NativeApp {
 
     /// Signs in with a display name (placeholder auth: validates
     /// and stores the session; real auth arrives behind a port).
-    pub fn sign_in(&mut self, name: String) -> Result<(), String> {
-        self.app.sign_in(&name).map_err(app_error)
+    pub fn sign_in(&mut self, name: String) -> ActionOutcome {
+        outcome(self.app.sign_in(&name))
     }
 
     /// Signs out: clears the stored session.
-    pub fn sign_out(&mut self) -> Result<(), String> {
-        self.app.sign_out().map_err(app_error)
+    pub fn sign_out(&mut self) -> ActionOutcome {
+        outcome(self.app.sign_out())
     }
 
     /// Saves the profile name; resolves when committed locally.
     /// On failure the application error is returned unchanged.
-    pub fn save_profile(&mut self, name: String) -> Result<(), String> {
-        self.app.save_profile(&name).map_err(app_error)
+    pub fn save_profile(&mut self, name: String) -> ActionOutcome {
+        outcome(self.app.save_profile(&name))
     }
 
     /// Toggles a lesson's bookmark; the direction decision is
     /// application policy's. Returns the new bookmarked state.
-    pub fn toggle_bookmark(&mut self, lesson_id: String) -> Result<bool, String> {
-        self.app.toggle_bookmark(&lesson_id).map_err(app_error)
+    pub fn toggle_bookmark(&mut self, lesson_id: String) -> ActionOutcome {
+        outcome_bool(self.app.toggle_bookmark(&lesson_id))
     }
 
     /// Current profile snapshot, synchronously (seeds the TS mirror
@@ -178,22 +247,22 @@ impl NativeApp {
     }
 
     /// Refreshes the profile through the application use case.
-    pub async fn refresh_profile(this: Instance<Self>) -> Result<(), String> {
+    pub async fn refresh_profile(this: Instance<Self>) -> ActionOutcome {
         let app = this.with(|a| a.app.clone());
-        app.refresh_profile().await
+        outcome_str(app.refresh_profile().await)
     }
 
     /// Refreshes lessons through the application use case.
-    pub async fn refresh_lessons(this: Instance<Self>) -> Result<(), String> {
+    pub async fn refresh_lessons(this: Instance<Self>) -> ActionOutcome {
         let app = this.with(|a| a.app.clone());
-        app.refresh_lessons().await
+        outcome_str(app.refresh_lessons().await)
     }
 
     /// Starts push registration with the platform push service.
     /// The token arrives asynchronously via the application push event.
     /// Async for the same reason as `on_connectivity`: the
     /// registrar spawns a task, which needs a reactive runtime.
-    pub async fn register_push(this: Instance<Self>) -> Result<(), String> {
-        this.with(|app| app.app.register_push())
+    pub async fn register_push(this: Instance<Self>) -> ActionOutcome {
+        outcome_str(this.with(|app| app.app.register_push()))
     }
 }

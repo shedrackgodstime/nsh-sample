@@ -15,7 +15,7 @@
 
 use nsh_core::prelude::*;
 
-use crate::snapshots::{ActivityValue, AvailabilityValue, ProblemValue, RecoveryValue};
+use crate::snapshots::{ActivityValue, AvailabilityValue, ProblemValue, RecoveryValue, SectionEnvelope};
 
 /// Host classification for an authoritative empty state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
@@ -29,34 +29,17 @@ pub enum EmptyKindValue {
 /// Props for [`DataSlot`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct DataSlotProps {
-    /// Data availability (none/empty/partial/full).
-    #[prop(default)]
-    pub availability: Prop<AvailabilityValue>,
-    /// Current activity (idle/loading/refreshing/...).
-    #[prop(default)]
-    pub activity: Prop<ActivityValue>,
-    /// Typed problem (user-safe).
-    #[prop(default)]
-    pub problem: Prop<ProblemValue>,
-    /// Recovery hint (auto/none/connectivity/userActionSafe).
-    #[prop(default)]
-    pub recovery: Prop<RecoveryValue>,
-    /// Core-owned, user-safe message text for the current state.
-    /// Never a raw transport/dev error.
-    pub message_key: Prop<Option<SharedString>>,
-    /// True while a load/refresh is running.
-    #[prop(default)]
-    pub refreshing: Prop<bool>,
-    /// True when usable data exists (full/partial). Controls content placement.
-    #[prop(default)]
-    pub has_data: Prop<bool>,
+    /// The one core snapshot envelope (Rust-populated verbatim). TS passes
+    /// the snapshot object through untouched; every derivation
+    /// (`has_data`, `refreshing`, section state) happens here in Rust.
+    pub snapshot: Prop<SectionEnvelope>,
     /// Host-classified empty kind (used when availability == Empty).
     #[prop(default)]
     pub empty_kind: Prop<EmptyKindValue>,
     /// Locked/prerequisite state (no usable data because a prerequisite is not met).
     #[prop(default)]
     pub locked: Prop<bool>,
-    /// Optional calm reason key/text for locked state.
+    /// Optional calm reason key/text for locked state (host/core-owned).
     pub locked_reason_key: Prop<Option<SharedString>>,
     /// Contextual recovery action label. Rendered ONLY when no usable data,
     /// problem != None, recovery == UserActionSafe, and a label is provided.
@@ -127,12 +110,13 @@ fn unavailable_fallback(problem: ProblemValue) -> &'static str {
 
 #[component]
 pub fn DataSlot(props: DataSlotProps, cx: Scope<DataSlotEvent>) -> impl IntoElement {
-    let availability = move || props.availability.get();
-    let problem = move || props.problem.get();
-    let recovery = move || props.recovery.get();
-    let activity = move || props.activity.get();
-    let refreshing = move || props.refreshing.get();
-    let has_data = move || props.has_data.get();
+    let snap = move || props.snapshot.get();
+    let availability = move || snap().availability;
+    let problem = move || snap().problem;
+    let recovery = move || snap().recovery;
+    let activity = move || snap().activity;
+    let refreshing = move || snap().refreshing;
+    let has_data = move || snap().has_data;
     let locked = move || props.locked.get();
 
     let is_loading = move || {
@@ -157,7 +141,7 @@ pub fn DataSlot(props: DataSlotProps, cx: Scope<DataSlotEvent>) -> impl IntoElem
             || a == ActivityValue::LoadingInitial
     };
 
-    let msg = move || props.message_key.get();
+    let msg = move || snap().message_key.map(SharedString::from);
     let msg_or = move |fallback: &'static str| msg().unwrap_or_else(|| fallback.into());
 
     let show_action = move || {

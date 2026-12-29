@@ -1,6 +1,5 @@
 import { cleanup, computed, resource, signal } from "nsh";
 import { nativeApp } from "./native";
-import type { SectionView } from "../ui/data-slot";
 import type {
   ActivityValue,
   AvailabilityValue,
@@ -25,6 +24,25 @@ import type {
 } from "./native";
 
 /**
+ * TS mirror of a core query snapshot. Every field is populated in Rust
+ * converters; TS computes nothing. This type lives here (with the
+ * mirrors), not in a UI wrapper — rendering policy is the Rust
+ * DataSlot's, which accepts this object as its envelope untouched.
+ */
+export interface SectionView<T> {
+  availability: AvailabilityValue;
+  freshness: FreshnessValue;
+  activity: ActivityValue;
+  problem: ProblemValue;
+  recovery: RecoveryValue;
+  origin: OriginValue;
+  messageKey: string | null;
+  hasData: boolean;
+  refreshing: boolean;
+  data: T | null;
+}
+
+/**
  * Section accessors: the TS mirror of each core query, seeded
  * synchronously from the real core snapshot (`initial_*`) and
  * replaced by every posted snapshot after. No fabricated initial
@@ -39,6 +57,8 @@ interface RawSnapshot<D> {
   recovery: RecoveryValue;
   origin: OriginValue;
   messageKey?: string | null;
+  hasData: boolean;
+  refreshing: boolean;
   data?: D | null;
 }
 
@@ -51,9 +71,9 @@ function toView<D>(s: RawSnapshot<D>): SectionView<D> {
     recovery: s.recovery,
     origin: s.origin,
     messageKey: s.messageKey ?? null,
-    // Mechanical derivation for controls that disable while a
-    // load/refresh runs; display policy proper lives in DataSlot.
-    refreshing: s.activity === "refreshing" || s.activity === "loadingInitial",
+    // Pass-through: hasData/refreshing are populated in Rust.
+    hasData: s.hasData,
+    refreshing: s.refreshing,
     data: s.data ?? null,
   };
 }

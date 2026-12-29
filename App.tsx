@@ -3,13 +3,13 @@ import { Window } from "nsh/desktop";
 import { Dashboard } from "./src/pages/Dashboard";
 import { Diagnostics } from "./src/pages/Diagnostics";
 import { LoginPage } from "./src/pages/Login";
-import { nativeApp } from "./src/services/native";
+import { Gate, nativeApp } from "./src/services/native";
 import { useSession } from "./src/services/sections";
 import { Button } from "./src/ui/button";
 
 // The shell owns no startup sequencing: it mounts immediately and
-// selects the page purely from the session snapshot (signed in →
-// main sections, otherwise → login). No session ⇒ login page.
+// the Rust Gate selects the page from the session snapshot
+// (usable session data → main sections, otherwise → login).
 mount(() => {
   const session = useSession();
   const diagnosticsOpen = signal(false);
@@ -18,7 +18,7 @@ mount(() => {
   return (
     <Window id="main">
       <View class="relative flex-1">
-        {session().data != null ? <Dashboard /> : <LoginPage />}
+        <Gate snapshot={session()} present={<Dashboard />} absent={<LoginPage />} />
         <If when={diagnosticsEnabled && !diagnosticsOpen()}>
           <Button
             testID="open-diagnostics"

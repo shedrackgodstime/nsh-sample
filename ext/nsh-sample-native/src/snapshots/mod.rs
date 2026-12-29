@@ -34,8 +34,9 @@ fn availability_value(v: Availability) -> AvailabilityValue {
 }
 
 /// Freshness as TS sees it.
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
 pub enum FreshnessValue {
+    #[default]
     Fresh,
     Stale,
     Unknown,
@@ -117,8 +118,9 @@ fn recovery_value(v: Recovery) -> RecoveryValue {
 }
 
 /// Data origin as TS sees it.
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
 pub enum OriginValue {
+    #[default]
     Unknown,
     Seed,
     LocalCache,
@@ -132,6 +134,59 @@ fn origin_value(v: DataOrigin) -> OriginValue {
         DataOrigin::LocalCache => OriginValue::LocalCache,
         DataOrigin::RemoteApplied => OriginValue::RemoteApplied,
     }
+}
+
+/// Rust-owned derivation: usable content exists iff the core snapshot
+/// carries data with full/partial availability. TS never recomputes this.
+pub(crate) fn has_data<T>(state: &QueryState<T>) -> bool {
+    matches!(
+        state.availability,
+        Availability::Full | Availability::Partial
+    ) && state.data.is_some()
+}
+
+/// Rust-owned derivation: a load/refresh is running.
+pub(crate) fn refreshing(state_activity: Activity) -> bool {
+    matches!(
+        state_activity,
+        Activity::Refreshing | Activity::LoadingInitial
+    )
+}
+
+/// The one snapshot envelope Rust UI components accept. Every core
+/// section snapshot carries these fields (populated in Rust converters);
+/// TS passes the snapshot object through untouched — it cannot fabricate
+/// or recompute any field.
+#[derive(Clone, Debug, Default, PartialEq, JsObject)]
+pub struct SectionEnvelope {
+    pub availability: AvailabilityValue,
+    pub freshness: FreshnessValue,
+    pub activity: ActivityValue,
+    pub problem: ProblemValue,
+    pub recovery: RecoveryValue,
+    pub origin: OriginValue,
+    pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
+}
+
+/// Typed action outcome kind (never a raw error string).
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
+pub enum ActionOutcomeKind {
+    #[default]
+    Success,
+    InlineFix,
+    StaleIgnored,
+    Failed,
+}
+
+/// Typed result of a TSX intent call. `message_key` is core-owned copy
+/// verbatim when present; `None` lets the Rust ActionNotice fallback speak.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct ActionOutcome {
+    pub kind: ActionOutcomeKind,
+    pub message_key: Option<String>,
+    pub value: Option<bool>,
 }
 
 /// A profile as shown on screen.
@@ -153,6 +208,8 @@ pub struct ProfileSnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub data: Option<ProfileData>,
 }
 
@@ -162,6 +219,8 @@ pub struct LessonData {
     pub id: String,
     pub title: String,
     pub bookmarked: bool,
+    /// Rust-owned label for the bookmark toggle (data-dependent copy).
+    pub action_label: String,
 }
 
 /// Complete lessons-section snapshot.
@@ -174,6 +233,8 @@ pub struct LessonsSnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub data: Option<Vec<LessonData>>,
 }
 
@@ -193,6 +254,8 @@ pub struct BookmarksSnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub data: Option<Vec<BookmarkData>>,
 }
 
@@ -218,6 +281,8 @@ pub struct ConnectivitySnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub data: Option<ConnectivityData>,
 }
 
@@ -271,6 +336,8 @@ pub struct DiagnosticsSnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub events: Option<Vec<DiagnosticEventData>>,
 }
 
@@ -301,6 +368,8 @@ pub struct PushSnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub data: Option<PushData>,
 }
 
@@ -376,6 +445,8 @@ pub(crate) fn diagnostics_snapshot(
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         events: state
             .data
             .as_ref()
@@ -400,6 +471,8 @@ pub(crate) fn push_snapshot(state: &QueryState<PushState>) -> PushSnapshot {
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         data: state.data.as_ref().map(|push| PushData {
             token: push.token.clone(),
             registration_error: push.registration_error.clone(),
@@ -426,6 +499,8 @@ pub struct SessionSnapshot {
     pub recovery: RecoveryValue,
     pub origin: OriginValue,
     pub message_key: Option<String>,
+    pub has_data: bool,
+    pub refreshing: bool,
     pub data: Option<SessionData>,
 }
 
@@ -438,6 +513,8 @@ pub(crate) fn session_snapshot(state: &QueryState<Session>) -> SessionSnapshot {
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         data: state.data.as_ref().map(|s| SessionData {
             user_id: s.user_id.clone(),
             display_name: s.display_name.clone(),
@@ -454,6 +531,8 @@ pub(crate) fn profile_snapshot(state: &QueryState<Profile>) -> ProfileSnapshot {
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         data: state.data.as_ref().map(|p| ProfileData {
             id: p.id.clone(),
             name: p.name.clone(),
@@ -470,6 +549,8 @@ pub(crate) fn lessons_snapshot(state: &QueryState<Vec<LessonView>>) -> LessonsSn
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         data: state.data.as_ref().map(|lessons| {
             lessons
                 .iter()
@@ -477,6 +558,11 @@ pub(crate) fn lessons_snapshot(state: &QueryState<Vec<LessonView>>) -> LessonsSn
                     id: l.lesson.id.clone(),
                     title: l.lesson.title.clone(),
                     bookmarked: l.bookmarked,
+                    action_label: if l.bookmarked {
+                        "Remove".to_string()
+                    } else {
+                        "Bookmark".to_string()
+                    },
                 })
                 .collect()
         }),
@@ -492,6 +578,8 @@ pub(crate) fn bookmarks_snapshot(state: &QueryState<Vec<Bookmark>>) -> Bookmarks
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         data: state.data.as_ref().map(|bookmarks| {
             bookmarks
                 .iter()
@@ -512,6 +600,8 @@ pub(crate) fn connectivity_snapshot(state: &QueryState<Connectivity>) -> Connect
         recovery: recovery_value(state.recovery),
         origin: origin_value(state.origin),
         message_key: state.message_key.clone(),
+        has_data: has_data(state),
+        refreshing: refreshing(state.activity),
         data: state.data.as_ref().map(|c| ConnectivityData {
             online: c.online,
             label: c.label(),

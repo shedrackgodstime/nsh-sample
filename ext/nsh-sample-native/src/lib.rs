@@ -1,36 +1,27 @@
-//! NSH host adapter over the Rust-owned `sample-core` application API.
-//! Everything here translates between NSH and the application API:
+//! NSH host adapter over the Rust app API (`sample-core`).
 //!
-//! - `snapshots` — JsObject snapshot types + app→TS conversion
-//! - `operations` — the TSX-facing binding surface
-//! - `platform/` — NSH implementations of application capabilities
-//! - `host` — application creation plus NSH capability installation
+//! Contract: this crate translates between NSH and the application API.
+//! It owns no use-case orchestration, no domain policy, no store/transport,
+//! and no UI state-machine policy.
 //!
-//! It owns no use-case orchestration or application policy. Replacing
-//! NSH means replacing this adapter; the Rust application remains.
+//! - `bindings/`   — TSX-facing facade methods (thin delegation only)
+//! - `snapshots/`  — boundary DTOs (JsObject/PropEnum) + pure conversions
+//! - `host/`       — app composition / NSH capability installation
+//! - `platform/`   — NSH implementations of app capability ports
+//! - `components/` — reusable Rust UI contract components exported to TSX
 
+mod app;
+mod bindings;
 mod components;
 mod host;
-mod operations;
-pub mod platform;
+mod platform;
 mod snapshots;
 
 use nsh_core::prelude::*;
-use sample_core::app::ComposedApp;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
-pub(crate) type Application = ComposedApp;
+pub(crate) use app::{Application, NativeApp};
 
-/// The application facade, as TSX sees it. Methods live in
-/// `operations.rs`; capability wiring lives in `platform/`.
-#[class]
-pub struct NativeApp {
-    pub(crate) app: Arc<Application>,
-    pub(crate) connectivity_started: Arc<AtomicBool>,
-}
-
-/// What TSX imports from `nsh-sample-native`.
+/// TSX import surface: `import { ... } from "nsh-sample-native"`.
 #[native_module("nsh-sample-native")]
 fn native(registry: &mut Registry) {
     registry.class::<NativeApp>();
