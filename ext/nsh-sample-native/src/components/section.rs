@@ -183,6 +183,10 @@ pub fn Section(props: SectionProps) -> impl IntoElement {
                                         let app = app.clone();
                                         let outcome_message = outcome_message.clone();
                                         nsh_base::button()
+                                            .test_id(&format!(
+                                                "row-action-{}",
+                                                row_for_action.get().id
+                                            ))
                                             .px(px(10.0))
                                             .py(px(6.0))
                                             .child(text(move || {

@@ -5,4 +5,12 @@
  * No data types, no snapshots, no raw app instance, no imperative facade.
  * Demo/example surface lives in `src/examples/native.ts` (quarantined).
  */
-export { ActionNotice, DataSlot, Gate, Screen, Section } from "nsh-sample-native";
+export {
+  ActionNotice,
+  DataSlot,
+  Gate,
+  Screen,
+  Section,
+  SectionGate,
+  TextForm,
+} from "nsh-sample-native";

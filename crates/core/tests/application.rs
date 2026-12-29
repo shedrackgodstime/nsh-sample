@@ -309,3 +309,30 @@ fn generic_section_model_and_action_are_domain_free_at_the_boundary() {
     assert_eq!(profile.rows[0].text, "Amina");
     assert!(profile.rows[0].action_id.is_none());
 }
+
+#[test]
+fn generic_text_form_and_session_section_drive_login() {
+    let app = compose_app();
+
+    // Signed out: session section carries no rows.
+    let session = app.section_model("session").expect("session section");
+    assert!(session.rows.is_empty());
+
+    // Empty login is rejected by core with its user-safe message.
+    let outcome = app.run_text_form("login", "   ");
+    assert_eq!(outcome.kind, IntentOutcomeKind::InlineFix);
+    assert_eq!(outcome.message_key.as_deref(), Some("name must not be empty"));
+
+    // Valid login succeeds typed; session section now carries the name.
+    let outcome = app.run_text_form("login", "Amina");
+    assert_eq!(outcome.kind, IntentOutcomeKind::Success);
+    let session = app.section_model("session").expect("session section");
+    assert_eq!(session.rows.len(), 1);
+    assert_eq!(session.rows[0].text, "Amina");
+
+    // Unknown forms fail typed, never panic.
+    assert_eq!(
+        app.run_text_form("nope", "x").kind,
+        IntentOutcomeKind::Failed
+    );
+}

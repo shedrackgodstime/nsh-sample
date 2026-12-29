@@ -1,18 +1,29 @@
-// Headless proof for the template skin: generic Rust `Section`
-// components placed by opaque core id render their static titles,
-// and signed-out sections show no data (no row text reaches the skin).
+// Headless proof for the template skin flow: the frozen Rust
+// TextForm signs in through core, the SectionGate flips to the
+// Home sections, and a generic row button toggles its label —
+// TSX holds no state, data, or messages at any point.
 import { expect, open, test } from "nsh/test";
 
-test("skin places generic sections by id with static titles", async () => {
+test("empty login shows the core validation message", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("text:Lessons");
-  expect(app.texts()).toContain("Profile");
-  expect(app.texts()).toContain("Bookmarks");
+  await app.waitFor("text:Sign in");
+  await app.type("id:login-input", "   ");
+  await app.press("id:login-submit");
+  await app.waitFor("text:name must not be empty");
 });
 
-test("signed-out sections render no data rows", async () => {
+test("login unlocks sections and row toggle flips its label", async () => {
   const app = await open("./App.tsx");
-  await app.waitFor("text:Lessons");
-  expect(app.texts()).not.toContain("Lesson a");
-  expect(app.texts()).not.toContain("Amina");
+  await app.waitFor("text:Sign in");
+  await app.type("id:login-input", "Amina");
+  await app.press("id:login-submit");
+
+  // Seeded lessons + profile render through generic Sections.
+  await app.waitFor("text:Lesson a");
+  expect(app.texts()).toContain("Amina");
+
+  // Row action dispatches by opaque id; the label re-derives in core.
+  await app.waitFor("text:Bookmark");
+  await app.press("id:row-action-a");
+  await app.waitFor("text:Remove");
 });

@@ -53,12 +53,24 @@ impl<S: Store> ApplicationWith<S> {
     /// sections are added here in core, never in the host adapter.
     pub fn section_model(&self, id: &str) -> Option<SectionRenderModel> {
         match id {
+            "session" => Some(session_section_model(&self.core.observe_session().snapshot())),
             "profile" => Some(profile_section_model(&self.core.observe_profile().snapshot())),
             "lessons" => Some(lessons_section_model(&self.core.observe_lessons().snapshot())),
             "bookmarks" => Some(bookmarks_section_model(
                 &self.core.observe_bookmarks().snapshot(),
             )),
             _ => None,
+        }
+    }
+
+    /// Submit a generic one-field form (opaque form id + typed
+    /// value) and return its typed, user-safe outcome. Unknown
+    /// forms fail typed, never panic.
+    pub fn run_text_form(&self, form_id: &str, value: &str) -> IntentOutcome {
+        match form_id {
+            "login" => intent_outcome(self.core.sign_in(value)),
+            "rename" => intent_outcome(self.core.rename_profile(value)),
+            _ => IntentOutcome::failed(),
         }
     }
 
@@ -72,6 +84,13 @@ impl<S: Store> ApplicationWith<S> {
         listener: impl Fn(SectionRenderModel) + 'static,
     ) -> Option<SectionSubscription> {
         match id {
+            "session" => Some(SectionSubscription {
+                inner: SectionSubscriptionInner::Session(
+                    self.core
+                        .observe_session()
+                        .subscribe_local(move |state| listener(session_section_model(state))),
+                ),
+            }),
             "profile" => Some(SectionSubscription {
                 inner: SectionSubscriptionInner::Profile(
                     self.core
@@ -104,12 +123,7 @@ impl<S: Store> ApplicationWith<S> {
         if let Some(lesson_id) = action_id.strip_prefix("toggle_bookmark:") {
             return match self.core.toggle_bookmark(lesson_id) {
                 Ok(_) => IntentOutcome::success(),
-                Err(crate::AppError::LessonNotFound(_)) => IntentOutcome::stale_ignored(),
-                Err(crate::AppError::Validation(msg)) => IntentOutcome::inline_fix(msg),
-                Err(crate::AppError::NotSignedIn) => {
-                    IntentOutcome::inline_fix(crate::AppError::NotSignedIn.to_string())
-                }
-                Err(_) => IntentOutcome::failed(),
+                Err(error) => intent_outcome_from_error(error),
             };
         }
         IntentOutcome::failed()
@@ -407,9 +421,47 @@ pub struct SectionSubscription {
 }
 
 enum SectionSubscriptionInner {
+    Session(crate::LocalSubscription<Session>),
     Profile(crate::LocalSubscription<Profile>),
     Lessons(crate::LocalSubscription<Vec<LessonView>>),
     Bookmarks(crate::LocalSubscription<Vec<Bookmark>>),
+}
+
+/// Map a facade result to the generic typed intent outcome.
+/// TS/hosts never see raw error strings beyond core-owned
+/// user-safe validation messages.
+fn intent_outcome<T>(result: crate::AppResult<T>) -> IntentOutcome {
+    match result {
+        Ok(_) => IntentOutcome::success(),
+        Err(error) => intent_outcome_from_error(error),
+    }
+}
+
+fn intent_outcome_from_error(error: crate::AppError) -> IntentOutcome {
+    match error {
+        crate::AppError::Validation(msg) => IntentOutcome::inline_fix(msg),
+        crate::AppError::NotSignedIn => {
+            IntentOutcome::inline_fix(crate::AppError::NotSignedIn.to_string())
+        }
+        crate::AppError::LessonNotFound(_) => IntentOutcome::stale_ignored(),
+        _ => IntentOutcome::failed(),
+    }
+}
+
+fn session_section_model(state: &crate::QueryState<Session>) -> SectionRenderModel {
+    let rows = state
+        .data
+        .as_ref()
+        .map(|session| {
+            vec![RowView {
+                id: "session:name".to_string(),
+                text: session.display_name.clone(),
+                action_id: None,
+                action_label: None,
+            }]
+        })
+        .unwrap_or_default();
+    section_render_model(state, rows)
 }
 
 fn profile_section_model(
