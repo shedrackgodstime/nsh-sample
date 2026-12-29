@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { Section } from "../services/native";
+import { Field, Section } from "../services/native";
 
 /**
  * Template skin screen.
@@ -17,6 +17,11 @@ export function Home() {
       <Section id="lessons" title="Lessons" testID="lessons-section" />
       <Section id="profile" title="Profile" testID="profile-section" />
       <Section id="bookmarks" title="Bookmarks" testID="bookmarks-section" />
+      <View class="gap-2">
+        <Text class="text-base font-semibold text-foreground">Settings</Text>
+        <Field form="settings" id="notifications" kind="toggle" label="Notifications" />
+        <Field form="settings" id="digest" kind="toggle" label="Weekly digest" />
+      </View>
     </View>
   );
 }

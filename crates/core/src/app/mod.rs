@@ -15,7 +15,8 @@ pub use application::{
     ApplicationWith, PendingRefresh, RemoteData, RemoteFuture, SectionSubscription,
 };
 pub use app_model::ui::{
-    IntentOutcome, IntentOutcomeKind, RowView, SectionNotice, SectionRenderModel, SectionView,
+    FieldError, FieldKind, FieldModel, FieldValue, FormModel, FormOutcome, IntentOutcome,
+    IntentOutcomeKind, RowView, SectionNotice, SectionRenderModel, SectionView,
 };
 pub use composition::{ComposedApp, compose_app, compose_with};
 pub use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};

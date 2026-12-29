@@ -6,7 +6,8 @@ use crate::{
 use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};
 use sample_storage::Store;
 use app_model::ui::{
-    IntentOutcome, RowView, SectionRenderModel, section_render_model,
+    FieldError, FieldKind, FieldModel, FieldValue, FormModel, FormOutcome, IntentOutcome,
+    RowView, SectionRenderModel, section_render_model,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -36,15 +37,123 @@ pub struct ApplicationWith<S: Store> {
     core: Arc<AppCore<S>>,
     remote: Arc<dyn RemoteData>,
     pending: Mutex<Vec<PendingRefresh>>,
+    /// Sample preference toggles backing the generic settings form.
+    preferences: Mutex<std::collections::HashMap<String, bool>>,
 }
 
 impl<S: Store> ApplicationWith<S> {
     pub(crate) fn new(core: AppCore<S>, remote: Arc<dyn RemoteData>) -> Self {
+        let mut preferences = std::collections::HashMap::new();
+        preferences.insert("notifications".to_string(), true);
+        preferences.insert("digest".to_string(), false);
         ApplicationWith {
             core: Arc::new(core),
             remote,
             pending: Mutex::new(Vec::new()),
+            preferences: Mutex::new(preferences),
         }
+    }
+
+    /// Generic form definition for a form id (`"login"`, `"profile"`,
+    /// `"settings"`), or `None` for an unknown id. Field values are
+    /// seeded from core state; hosts never invent initial values.
+    pub fn form_model(&self, form_id: &str) -> Option<FormModel> {
+        match form_id {
+            "login" => Some(FormModel {
+                id: "login".to_string(),
+                fields: vec![
+                    text_field("name", FieldKind::Text, ""),
+                    text_field("password", FieldKind::Password, ""),
+                ],
+            }),
+            "profile" => {
+                let initial = self
+                    .core
+                    .observe_profile()
+                    .snapshot()
+                    .data
+                    .map(|profile| profile.name)
+                    .unwrap_or_default();
+                Some(FormModel {
+                    id: "profile".to_string(),
+                    fields: vec![text_field("name", FieldKind::Text, &initial)],
+                })
+            }
+            "settings" => {
+                let prefs = lock(&self.preferences);
+                Some(FormModel {
+                    id: "settings".to_string(),
+                    fields: vec![
+                        toggle_field("notifications", prefs.get("notifications").copied().unwrap_or(false)),
+                        toggle_field("digest", prefs.get("digest").copied().unwrap_or(false)),
+                    ],
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Submit a generic form. Validation lives here in core:
+    /// per-field errors are returned typed, never invented by hosts.
+    pub fn submit_form(
+        &self,
+        form_id: &str,
+        values: &[(String, FieldValue)],
+    ) -> FormOutcome {
+        match form_id {
+            "login" => {
+                let name = text_value(values, "name");
+                let password = text_value(values, "password");
+                let mut errors = Vec::new();
+                if name.trim().is_empty() {
+                    errors.push(FieldError {
+                        field_id: "name".to_string(),
+                        message_key: "name must not be empty".to_string(),
+                    });
+                }
+                if password.is_empty() {
+                    errors.push(FieldError {
+                        field_id: "password".to_string(),
+                        message_key: "password must not be empty".to_string(),
+                    });
+                }
+                if !errors.is_empty() {
+                    return FormOutcome::with_errors(errors);
+                }
+                FormOutcome::from_intent(intent_outcome(self.core.sign_in(name.trim())))
+            }
+            "profile" => {
+                let name = text_value(values, "name");
+                if name.trim().is_empty() {
+                    return FormOutcome::with_errors(vec![FieldError {
+                        field_id: "name".to_string(),
+                        message_key: "name must not be empty".to_string(),
+                    }]);
+                }
+                FormOutcome::from_intent(intent_outcome(self.core.rename_profile(name.trim())))
+            }
+            _ => FormOutcome::failed(),
+        }
+    }
+
+    /// Commit one generic field immediately (settings pattern:
+    /// no submit step). Unknown targets fail typed, never panic.
+    pub fn set_field(
+        &self,
+        form_id: &str,
+        field_id: &str,
+        value: FieldValue,
+    ) -> FormOutcome {
+        if form_id == "settings" {
+            if let FieldValue::Bool(on) = value {
+                let mut prefs = lock(&self.preferences);
+                if prefs.contains_key(field_id) {
+                    prefs.insert(field_id.to_string(), on);
+                    return FormOutcome::success();
+                }
+            }
+        }
+        FormOutcome::failed()
     }
 
     /// Current generic render model for a section id (`"profile"`,
@@ -425,6 +534,33 @@ enum SectionSubscriptionInner {
     Profile(crate::LocalSubscription<Profile>),
     Lessons(crate::LocalSubscription<Vec<LessonView>>),
     Bookmarks(crate::LocalSubscription<Vec<Bookmark>>),
+}
+
+fn text_field(id: &str, kind: FieldKind, value: &str) -> FieldModel {
+    FieldModel {
+        id: id.to_string(),
+        kind,
+        value: FieldValue::Text(value.to_string()),
+    }
+}
+
+fn toggle_field(id: &str, on: bool) -> FieldModel {
+    FieldModel {
+        id: id.to_string(),
+        kind: FieldKind::Toggle,
+        value: FieldValue::Bool(on),
+    }
+}
+
+fn text_value(values: &[(String, FieldValue)], field_id: &str) -> String {
+    values
+        .iter()
+        .find(|(id, _)| id == field_id)
+        .map(|(_, value)| match value {
+            FieldValue::Text(text) => text.clone(),
+            FieldValue::Bool(_) => String::new(),
+        })
+        .unwrap_or_default()
 }
 
 /// Map a facade result to the generic typed intent outcome.

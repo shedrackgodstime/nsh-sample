@@ -336,3 +336,63 @@ fn generic_text_form_and_session_section_drive_login() {
         IntentOutcomeKind::Failed
     );
 }
+
+#[test]
+fn generic_form_submit_validates_per_field_and_settings_commit_instantly() {
+    let app = compose_app();
+
+    // Login form model: two fields with kinds, empty initials.
+    let login = app.form_model("login").expect("login form");
+    assert_eq!(login.fields.len(), 2);
+    assert_eq!(login.fields[1].kind, sample_core::app::FieldKind::Password);
+
+    // Both fields empty -> both field errors, no sign-in.
+    let outcome = app.submit_form(
+        "login",
+        &[
+            ("name".to_string(), sample_core::app::FieldValue::Text("  ".to_string())),
+            ("password".to_string(), sample_core::app::FieldValue::Text(String::new())),
+        ],
+    );
+    assert_eq!(outcome.kind, IntentOutcomeKind::InlineFix);
+    assert_eq!(outcome.field_errors.len(), 2);
+    assert_eq!(outcome.field_errors[0].field_id, "name");
+    assert_eq!(outcome.field_errors[1].field_id, "password");
+    assert!(app.section_model("session").unwrap().rows.is_empty());
+
+    // Valid submit signs in; session section carries the name.
+    let outcome = app.submit_form(
+        "login",
+        &[
+            ("name".to_string(), sample_core::app::FieldValue::Text("Amina".to_string())),
+            ("password".to_string(), sample_core::app::FieldValue::Text("secret".to_string())),
+        ],
+    );
+    assert_eq!(outcome.kind, IntentOutcomeKind::Success);
+    assert_eq!(app.section_model("session").unwrap().rows[0].text, "Amina");
+
+    // Settings: instant field commits persist into the form model.
+    let settings = app.form_model("settings").expect("settings form");
+    assert_eq!(
+        settings.fields[0].value,
+        sample_core::app::FieldValue::Bool(true)
+    );
+    let outcome = app.set_field(
+        "settings",
+        "notifications",
+        sample_core::app::FieldValue::Bool(false),
+    );
+    assert_eq!(outcome.kind, IntentOutcomeKind::Success);
+    assert_eq!(
+        app.form_model("settings").unwrap().fields[0].value,
+        sample_core::app::FieldValue::Bool(false)
+    );
+
+    // Unknown form/field targets fail typed.
+    assert_eq!(app.submit_form("nope", &[]).kind, IntentOutcomeKind::Failed);
+    assert_eq!(
+        app.set_field("settings", "nope", sample_core::app::FieldValue::Bool(true)).kind,
+        IntentOutcomeKind::Failed
+    );
+    assert!(app.form_model("nope").is_none());
+}

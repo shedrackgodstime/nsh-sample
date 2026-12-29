@@ -783,6 +783,93 @@ pub struct IntentOutcome {
     pub message_key: Option<String>,
 }
 
+/// Generic form field kind. Hosts map each kind to the matching
+/// native primitive; core owns validation and values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FieldKind {
+    #[default]
+    Text,
+    Password,
+    Toggle,
+}
+
+/// Generic field value transported between core and hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldValue {
+    Text(String),
+    Bool(bool),
+}
+
+impl Default for FieldValue {
+    fn default() -> Self {
+        FieldValue::Text(String::new())
+    }
+}
+
+/// One generic form field: identity, kind, and core-owned value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldModel {
+    pub id: String,
+    pub kind: FieldKind,
+    pub value: FieldValue,
+}
+
+/// A complete generic form definition for one form id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormModel {
+    pub id: String,
+    pub fields: Vec<FieldModel>,
+}
+
+/// One field-level validation error (core-owned user-safe copy).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldError {
+    pub field_id: String,
+    pub message_key: String,
+}
+
+/// Typed result of a generic form submit or field commit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormOutcome {
+    pub kind: IntentOutcomeKind,
+    pub message_key: Option<String>,
+    pub field_errors: Vec<FieldError>,
+}
+
+impl FormOutcome {
+    pub fn success() -> Self {
+        FormOutcome {
+            kind: IntentOutcomeKind::Success,
+            message_key: None,
+            field_errors: Vec::new(),
+        }
+    }
+
+    pub fn failed() -> Self {
+        FormOutcome {
+            kind: IntentOutcomeKind::Failed,
+            message_key: None,
+            field_errors: Vec::new(),
+        }
+    }
+
+    pub fn with_errors(field_errors: Vec<FieldError>) -> Self {
+        FormOutcome {
+            kind: IntentOutcomeKind::InlineFix,
+            message_key: None,
+            field_errors,
+        }
+    }
+
+    pub fn from_intent(outcome: IntentOutcome) -> Self {
+        FormOutcome {
+            kind: outcome.kind,
+            message_key: outcome.message_key,
+            field_errors: Vec::new(),
+        }
+    }
+}
+
 impl IntentOutcome {
     pub fn success() -> Self {
         IntentOutcome {
