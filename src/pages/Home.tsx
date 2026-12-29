@@ -1,23 +1,18 @@
 import { Text, View } from "nsh";
-import { createNavStack, NavPage, NavStack } from "nsh/base";
+import { NavPage, NavStack } from "nsh/base";
+import { nav, type Route } from "../nav";
 import { Field, Section } from "../services/native";
-
-type Route =
-  | { kind: "home" }
-  | { kind: "detail"; id: string; title: string };
 
 /**
  * Template skin screen (example).
  *
- * Navigation is skin-owned: this file owns the NavStack, routes
- * and page composition. Section content/state/intents come from
- * core by opaque id; a row's nav target is an opaque section id
- * emitted by the frozen Section component and forwarded here as a
- * route. No routes, no navigation state, and no data live in core.
+ * Navigation is skin-owned: routes/stack live in ../nav and this
+ * page composes them. Section content/state/intents come from core
+ * by opaque id; a row's nav target is an opaque section id emitted
+ * by the frozen Section component and forwarded here as a route.
+ * No routes, no navigation state, and no data live in core.
  */
 export function Home() {
-  const nav = createNavStack<Route>([{ kind: "home" }]);
-
   return (
     <NavStack state={nav}>
       {(route: Route) => {
