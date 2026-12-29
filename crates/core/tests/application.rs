@@ -438,3 +438,29 @@ fn ui_host_trait_object_serves_the_generic_surface() {
     assert_eq!(*seen.lock().unwrap(), 2);
     drop(sub);
 }
+
+#[test]
+fn parameterized_section_id_resolves_detail_rows() {
+    use sample_core::app::UiHost;
+
+    let app = compose_app();
+    // Sign in so lessons are content.
+    let _ = app.submit_form(
+        "login",
+        &[
+            ("name".to_string(), sample_core::app::FieldValue::Text("Amina".to_string())),
+            ("password".to_string(), sample_core::app::FieldValue::Text("secret".to_string())),
+        ],
+    );
+
+    let host: std::sync::Arc<dyn UiHost> = std::sync::Arc::new(app);
+    let detail = host.section_model("lesson:a").expect("parameterized section");
+    assert!(matches!(detail.view, sample_core::app::SectionView::Content { .. }));
+    assert_eq!(detail.rows[0].text, "Lesson a");
+    assert_eq!(detail.rows[0].nav_id, None);
+    assert!(detail.rows[1].text.contains("Lesson a"));
+
+    // Unknown id resolves to empty content-shaped model (no rows).
+    let missing = host.section_model("lesson:missing").expect("parameterized section");
+    assert!(missing.rows.is_empty());
+}

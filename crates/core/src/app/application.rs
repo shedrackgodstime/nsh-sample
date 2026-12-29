@@ -161,6 +161,12 @@ impl<S: Store> ApplicationWith<S> {
     /// Hosts render this without knowing domain data types; new
     /// sections are added here in core, never in the host adapter.
     pub fn section_model(&self, id: &str) -> Option<SectionRenderModel> {
+        if let Some(lesson_id) = id.strip_prefix("lesson:") {
+            return Some(lesson_detail_model(
+                &self.core.observe_lessons().snapshot(),
+                lesson_id,
+            ));
+        }
         match id {
             "session" => Some(session_section_model(&self.core.observe_session().snapshot())),
             "profile" => Some(profile_section_model(&self.core.observe_profile().snapshot())),
@@ -192,6 +198,16 @@ impl<S: Store> ApplicationWith<S> {
         id: &str,
         listener: impl Fn(SectionRenderModel) + 'static,
     ) -> Option<SectionSubscription> {
+        if let Some(lesson_id) = id.strip_prefix("lesson:") {
+            let lesson_id = lesson_id.to_string();
+            return Some(SectionSubscription {
+                inner: SectionSubscriptionInner::Lessons(
+                    self.core.observe_lessons().subscribe_local(
+                        move |state| listener(lesson_detail_model(state, &lesson_id)),
+                    ),
+                ),
+            });
+        }
         match id {
             "session" => Some(SectionSubscription {
                 inner: SectionSubscriptionInner::Session(
@@ -634,6 +650,7 @@ fn session_section_model(state: &crate::QueryState<Session>) -> SectionRenderMod
                 text: session.display_name.clone(),
                 action_id: None,
                 action_label: None,
+                nav_id: None,
             }]
         })
         .unwrap_or_default();
@@ -652,6 +669,7 @@ fn profile_section_model(
                 text: profile.name.clone(),
                 action_id: None,
                 action_label: None,
+                nav_id: None,
             }]
         })
         .unwrap_or_default();
@@ -671,6 +689,7 @@ fn lessons_section_model(
                     id: lesson.lesson.id.clone(),
                     text: lesson.lesson.title.clone(),
                     action_id: Some(format!("toggle_bookmark:{}", lesson.lesson.id)),
+                    nav_id: Some(format!("lesson:{}", lesson.lesson.id)),
                     action_label: Some(if lesson.bookmarked {
                         "Remove".to_string()
                     } else {
@@ -678,6 +697,36 @@ fn lessons_section_model(
                     }),
                 })
                 .collect()
+        })
+        .unwrap_or_default();
+    section_render_model(state, rows)
+}
+
+fn lesson_detail_model(
+    state: &crate::QueryState<Vec<LessonView>>,
+    lesson_id: &str,
+) -> SectionRenderModel {
+    let rows = state
+        .data
+        .as_ref()
+        .and_then(|lessons| lessons.iter().find(|l| l.lesson.id == lesson_id))
+        .map(|lesson| {
+            vec![
+                RowView {
+                    id: lesson.lesson.id.clone(),
+                    text: lesson.lesson.title.clone(),
+                    action_id: None,
+                    action_label: None,
+                    nav_id: None,
+                },
+                RowView {
+                    id: format!("{}:detail", lesson.lesson.id),
+                    text: format!("Detail for {}", lesson.lesson.title),
+                    action_id: None,
+                    action_label: None,
+                    nav_id: None,
+                },
+            ]
         })
         .unwrap_or_default();
     section_render_model(state, rows)
@@ -697,6 +746,7 @@ fn bookmarks_section_model(
                     text: bookmark.lesson_id.clone(),
                     action_id: None,
                     action_label: None,
+                    nav_id: None,
                 })
                 .collect()
         })

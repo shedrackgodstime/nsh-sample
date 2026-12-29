@@ -735,6 +735,11 @@ pub struct RowView {
     pub action_id: Option<String>,
     /// Data-dependent action label (e.g. toggled state), if any.
     pub action_label: Option<String>,
+    /// Optional navigation target for a row press (usually a
+    /// parameterized section id, e.g. `detail:<id>`). When set,
+    /// pressing the row emits a navigate event to the skin —
+    /// navigation itself is skin-owned, never core's.
+    pub nav_id: Option<String>,
 }
 
 /// The complete generic render model for one section: the reusable

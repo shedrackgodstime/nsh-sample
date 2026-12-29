@@ -20,8 +20,18 @@ use app_model::ui::{RowView, SectionNotice, SectionRenderModel, SectionView};
 pub struct SectionProps {
     /// Opaque core section identifier (static, chosen by the skin).
     pub id: Prop<SharedString>,
-    /// Static section heading (skin-owned copy).
+    /// Static section heading (skin-owned copy). Empty hides the heading.
+    #[prop(default)]
     pub title: Prop<SharedString>,
+}
+
+/// Events emitted by [`Section`] to the skin. Navigation itself
+/// is skin-owned: a row press carrying a navigation target emits
+/// it here and the skin decides where it leads.
+#[derive(Debug, Clone, PartialEq, Event)]
+pub enum SectionEvent {
+    /// A row targeted navigation to this opaque section id.
+    Navigate(String),
 }
 
 fn empty_model() -> SectionRenderModel {
@@ -51,7 +61,7 @@ fn skeleton() -> impl IntoElement {
 }
 
 #[component]
-pub fn Section(props: SectionProps) -> impl IntoElement {
+pub fn Section(props: SectionProps, cx: Scope<SectionEvent>) -> impl IntoElement {
     let app = crate::app::shared_app();
     let section_id = props.id.get().to_string();
     let initial = app.section_model(&section_id).unwrap_or_else(empty_model);
@@ -124,11 +134,19 @@ pub fn Section(props: SectionProps) -> impl IntoElement {
     let rows_outcome = outcome_message.clone();
     let model_for_rows = model.clone();
 
+    let title = props.title.clone();
+    let has_title = {
+        let title = title.clone();
+        move || !title.get().is_empty()
+    };
+
     view()
         .flex_col()
         .gap(px(8.0))
         .p(px(16.0))
-        .child(text(move || props.title.get()).text_size(px(16.0)))
+        .child(when(has_title, move || {
+            text(move || title.get()).text_size(px(16.0))
+        }))
         .child(when(is_loading, skeleton))
         .child(when(
             {
@@ -165,6 +183,8 @@ pub fn Section(props: SectionProps) -> impl IntoElement {
                         let outcome_message = rows_outcome.clone();
                         move |row: ReadSignal<RowView>, _index: ReadSignal<usize>| {
                             let row_for_text = row;
+                            let row_for_nav = row;
+                            let row_for_nav_check = row;
                             let row_for_button = row;
                             let row_for_action = row;
                             let app = app.clone();
@@ -174,9 +194,34 @@ pub fn Section(props: SectionProps) -> impl IntoElement {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
-                                .child(text(move || {
-                                    SharedString::from(row_for_text.get().text.clone())
-                                }))
+                                .child(when(
+                                    move || row_for_nav_check.get().nav_id.is_some(),
+                                    move || {
+                                        let nav_cx = cx;
+                                        nsh_base::button()
+                                            .test_id(&format!(
+                                                "row-nav-{}",
+                                                row_for_nav.get().id
+                                            ))
+                                            .py(px(4.0))
+                                            .child(text(move || {
+                                                SharedString::from(row_for_nav.get().text.clone())
+                                            }))
+                                            .on_press(move || {
+                                                if let Some(nav_id) = row_for_nav.get().nav_id.clone() {
+                                                    nav_cx.emit(SectionEvent::Navigate(nav_id));
+                                                }
+                                            })
+                                    },
+                                ))
+                                .child(when(
+                                    move || row_for_text.get().nav_id.is_none(),
+                                    move || {
+                                        text(move || {
+                                            SharedString::from(row_for_text.get().text.clone())
+                                        })
+                                    },
+                                ))
                                 .child(when(
                                     move || row_for_button.get().action_label.is_some(),
                                     move || {
