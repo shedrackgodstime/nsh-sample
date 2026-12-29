@@ -2,3 +2,6 @@
 target/
 
 opencode.json
+
+# local scratch
+temp/
