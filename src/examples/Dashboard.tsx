@@ -1,13 +1,13 @@
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button } from "../ui/button";
-import { ActionNotice, DataSlot, nativeApp, Screen } from "../services/native";
+import { ActionNotice, DataSlot, nativeApp, Screen } from "./native";
 import {
   useBookmarks,
   useConnectivity,
   useLessons,
   useProfile,
-} from "../services/sections";
+} from "./sections";
 
 /**
  * Sample dashboard proving the tunnel: three independent sections,

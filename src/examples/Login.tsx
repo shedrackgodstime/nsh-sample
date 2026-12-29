@@ -1,7 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Button } from "../ui/button";
-import { ActionNotice, nativeApp } from "../services/native";
+import { ActionNotice, nativeApp } from "./native";
 
 /**
  * The no-session page. Draft credentials stay local; submitting an

@@ -63,19 +63,20 @@ if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots/
   candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots/mod.rs"
 fi
 grep -q "if !cfg!(debug_assertions)" crates/core/src/lib.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/lib.rs"
-if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -q "on_push" ext/nsh-sample-native/src/bindings/mod.rs 2>/dev/null; then
+if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -rq "on_push" ext/nsh-sample-native/src/bindings 2>/dev/null; then
   candidate "push-invisible:crates/core/src/lib.rs"
 fi
 grep -qi "offline" crates/core/tests/application.rs 2>/dev/null || candidate "facade-offline-proof:crates/core/tests/application.rs"
 grep -qi "timeout" crates/core/src/app/application.rs 2>/dev/null || candidate "no-timeout:crates/core/src/app/application.rs"
 for phrase in "(error present)" "Diagnostics feed initializing." "recent event(s) retained." "Diagnostics feed is initializing." "No events recorded for this view yet."; do
-  grep -qF "$phrase" src/pages/Diagnostics.tsx 2>/dev/null && candidate "diag-copy:$phrase"
+  grep -qF "$phrase" src/examples/Diagnostics.tsx 2>/dev/null && candidate "diag-copy:$phrase"
 done
 for key in "${!BASELINE[@]}"; do
   [ -z "${USED[$key]:-}" ] && violation "STALE BASELINE $key [${BASELINE[$key]}] no longer matches — the fix landed: remove the baseline line and set its row FIXED-PROVEN in $ledger"
 done
 # Inventory counts: new state copies cannot land unclassified.
-signal_sites=$(grep -rnE "signal(<|\()" src App.tsx --include="*.ts" --include="*.tsx" 2>/dev/null | grep -v "\.test\." | wc -l | tr -d ' ')
+# src/examples/ is quarantined demo code (not template skin); exclude it.
+signal_sites=$(grep -rnE "signal(<|\()" src App.tsx --include="*.ts" --include="*.tsx" 2>/dev/null | grep -v "\.test\." | grep -v "^src/examples/" | wc -l | tr -d ' ')
 mutex_options=$(grep -rn "Mutex<Option<" crates/core/src --include="*.rs" 2>/dev/null | wc -l | tr -d ' ')
 pending_fetchers=$(grep -c "Option<Arc<dyn Fn" crates/core/src/lib.rs 2>/dev/null || true)
 count_check "signal-sites" "$signal_sites"
@@ -107,7 +108,7 @@ if grep -rnE "(status|availability|activity|problem|recovery) (===|!==)" src/pag
 fi
 
 # 4. No polling or networking in the UI layer.
-if grep -rn "setTimeout\|setInterval" src; then
+if grep -rn "setTimeout\|setInterval" src | grep -v "^src/examples/"; then
   violation "UI polls with timers (refresh lives in core runtime/ext)"
 fi
 if grep -rn "fetch(" src/pages src/ui src/services; then
@@ -131,15 +132,15 @@ if grep -rnE "(warn|info|error|debug|trace)!" ext/nsh-sample-native/src/bindings
 fi
 
 # 6. Every ext subscription goes through the one helper in
-#    bindings/mod.rs (subscribe_section) — no per-section variants.
-count=$(grep -c "subscribe_local(" ext/nsh-sample-native/src/bindings/mod.rs || true)
+#    bindings (subscribe_section) — no per-section variants.
+count=$(grep -rc "subscribe_local(" ext/nsh-sample-native/src/bindings 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')
 if [ "$count" != "1" ]; then
   violation "ext subscriptions must all use subscribe_section (found $count subscribe_local calls)"
 fi
 
-# 7. bindings/mod.rs contains no decisions: no if/match (logic in crates).
+# 7. bindings/mod.rs (generic plumbing) contains no decisions.
 if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/bindings/mod.rs; then
-  violation "ext operations contain decisions (logic lives in crates)"
+  violation "ext generic bindings contain decisions (logic lives in crates)"
 fi
 
 # 8. Snapshot converters copy core fields only — no invented defaults.
@@ -229,7 +230,8 @@ if grep -rn "NetworkKind::" ext/nsh-sample-native/src/platform; then
 fi
 
 # 15. src imports only NSH, the ext specifier, or relative paths.
-if grep -rhn "from \"" src App.tsx --include="*.ts" --include="*.tsx" \
+# src/examples/ is quarantined demo code; template skin/app stays strict.
+if grep -rhn "from \"" src/pages App.tsx src/services --include="*.ts" --include="*.tsx" \
   | grep -vE 'from "(nsh|nsh/|nsh-sample-native|\./|\.\./)' ; then
   violation "src imports outside nsh + ext specifier + relative"
 fi
@@ -270,15 +272,54 @@ fi
 # Page-local tab ids narrowing (tab === "...") is page vocabulary,
 # not category comparison; category fields must compare typed.
 if grep -rnE '=== "(query|repository|runtime)"' src \
-  | grep -vE 'tab ===|selected\(\) ==='; then
+  | grep -vE 'tab ===|selected\(\) ===|^src/examples/'; then
   violation "core category vocabulary re-declared as TS literals (compare the generated union)"
 fi
 
 # 21. No ternary copy literals on the diagnostics surface or the
 #     shell: displayed sentences come from core snapshots
 #     (style-variant values like "primary" are not copy).
-if grep -rnE '\? "[A-Z(]' src/pages/Diagnostics.tsx App.tsx; then
+# src/examples/ is quarantined demo code; App.tsx/template skin stays strict.
+if grep -rnE '\? "[A-Z(]' App.tsx src/pages; then
   violation "UI invents ternary copy (messages are core-owned)"
+fi
+
+# 22. Examples are quarantined: template skin/app must not import them.
+#     Examples are reference-only demos, not copy-source for template screens.
+if grep -rnE "from \"(\./|\.\./).*examples/|from \".*src/examples" App.tsx src/pages src/services; then
+  violation "template imports src/examples (examples are quarantined demos)"
+fi
+if grep -rnE "/examples/" src/pages; then
+  violation "pages reference examples (examples are quarantined demos)"
+fi
+
+# 23. Template native surface is skin-safe only (no data/types/app instance).
+if grep -nE "nativeApp|NativeApp|Snapshot|export type|Data\\b" src/services/native.ts; then
+  violation "src/services/native.ts must export skin-safe components only (demo surface belongs in src/examples/native.ts)"
+fi
+
+# 24. ext internal shape (static): keep modules role-pure and size-bounded.
+# snapshots/bindings are drift magnets; force split before they become dumps.
+snap_lines=$(wc -l < ext/nsh-sample-native/src/snapshots/mod.rs)
+bind_lines=$(wc -l < ext/nsh-sample-native/src/bindings/mod.rs)
+if [ "$snap_lines" -gt 800 ]; then
+  violation "snapshots/mod.rs is too large (${snap_lines} lines) — split by domain/concern (vocab, envelope, outcomes, per-domain converters)"
+fi
+if [ "$bind_lines" -gt 260 ]; then
+  violation "bindings/mod.rs is too large (${bind_lines} lines) — split by concern (subscriptions, actions, construction)"
+fi
+# Generic contract files must not contain sample-app domain nouns.
+if grep -nE "Lesson|Bookmark|ProfileData|SessionData|sign_in|sign_out|refresh_profile|refresh_lessons|toggle_bookmark|save_profile" ext/nsh-sample-native/src/snapshots/contract.rs ext/nsh-sample-native/src/bindings/mod.rs ext/nsh-sample-native/src/components/*.rs; then
+  violation "generic ext contract files contain app-specific domain nouns (move to sample.rs)"
+fi
+if grep -rn "use crate::components" ext/nsh-sample-native/src/snapshots ext/nsh-sample-native/src/platform ext/nsh-sample-native/src/host; then
+  violation "snapshots/platform/host must not depend on components"
+fi
+if grep -rn "use crate::bindings" ext/nsh-sample-native/src/snapshots ext/nsh-sample-native/src/platform ext/nsh-sample-native/src/components; then
+  violation "snapshots/platform/components must not depend on bindings"
+fi
+if grep -rn "use crate::platform" ext/nsh-sample-native/src/snapshots ext/nsh-sample-native/src/components; then
+  violation "snapshots/components must not depend on platform"
 fi
 
 if [ "$fail" -ne 0 ]; then

@@ -5,6 +5,9 @@ use crate::{
 };
 use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};
 use sample_storage::Store;
+use app_model::ui::{
+    IntentOutcome, RowView, SectionRenderModel, section_render_model,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -42,6 +45,74 @@ impl<S: Store> ApplicationWith<S> {
             remote,
             pending: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Current generic render model for a section id (`"profile"`,
+    /// `"lessons"`, `"bookmarks"`), or `None` for an unknown id.
+    /// Hosts render this without knowing domain data types; new
+    /// sections are added here in core, never in the host adapter.
+    pub fn section_model(&self, id: &str) -> Option<SectionRenderModel> {
+        match id {
+            "profile" => Some(profile_section_model(&self.core.observe_profile().snapshot())),
+            "lessons" => Some(lessons_section_model(&self.core.observe_lessons().snapshot())),
+            "bookmarks" => Some(bookmarks_section_model(
+                &self.core.observe_bookmarks().snapshot(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Subscribe to a section's generic render model. The listener
+    /// is replayed the current model, then receives every change.
+    /// Returns `None` for an unknown id; drop the returned handle
+    /// (on this thread) to unsubscribe.
+    pub fn subscribe_section(
+        &self,
+        id: &str,
+        listener: impl Fn(SectionRenderModel) + 'static,
+    ) -> Option<SectionSubscription> {
+        match id {
+            "profile" => Some(SectionSubscription {
+                inner: SectionSubscriptionInner::Profile(
+                    self.core
+                        .observe_profile()
+                        .subscribe_local(move |state| listener(profile_section_model(state))),
+                ),
+            }),
+            "lessons" => Some(SectionSubscription {
+                inner: SectionSubscriptionInner::Lessons(
+                    self.core
+                        .observe_lessons()
+                        .subscribe_local(move |state| listener(lessons_section_model(state))),
+                ),
+            }),
+            "bookmarks" => Some(SectionSubscription {
+                inner: SectionSubscriptionInner::Bookmarks(
+                    self.core.observe_bookmarks().subscribe_local(
+                        move |state| listener(bookmarks_section_model(state)),
+                    ),
+                ),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Dispatch one generic row intent (opaque action id produced
+    /// by [`Self::section_model`] rows) and return its typed,
+    /// user-safe outcome. Unknown actions fail typed, never panic.
+    pub fn run_section_action(&self, action_id: &str) -> IntentOutcome {
+        if let Some(lesson_id) = action_id.strip_prefix("toggle_bookmark:") {
+            return match self.core.toggle_bookmark(lesson_id) {
+                Ok(_) => IntentOutcome::success(),
+                Err(crate::AppError::LessonNotFound(_)) => IntentOutcome::stale_ignored(),
+                Err(crate::AppError::Validation(msg)) => IntentOutcome::inline_fix(msg),
+                Err(crate::AppError::NotSignedIn) => {
+                    IntentOutcome::inline_fix(crate::AppError::NotSignedIn.to_string())
+                }
+                Err(_) => IntentOutcome::failed(),
+            };
+        }
+        IntentOutcome::failed()
     }
 
     pub fn observe_session(&self) -> crate::ObservableQuery<Session> {
@@ -326,6 +397,83 @@ mod refresh {
             }
         }
     }
+}
+
+/// Live handle for a [`ApplicationWith::subscribe_section`]
+/// subscription. Dropping it (on the subscribing thread)
+/// unsubscribes.
+pub struct SectionSubscription {
+    inner: SectionSubscriptionInner,
+}
+
+enum SectionSubscriptionInner {
+    Profile(crate::LocalSubscription<Profile>),
+    Lessons(crate::LocalSubscription<Vec<LessonView>>),
+    Bookmarks(crate::LocalSubscription<Vec<Bookmark>>),
+}
+
+fn profile_section_model(
+    state: &crate::QueryState<Profile>,
+) -> SectionRenderModel {
+    let rows = state
+        .data
+        .as_ref()
+        .map(|profile| {
+            vec![RowView {
+                id: "profile:name".to_string(),
+                text: profile.name.clone(),
+                action_id: None,
+                action_label: None,
+            }]
+        })
+        .unwrap_or_default();
+    section_render_model(state, rows)
+}
+
+fn lessons_section_model(
+    state: &crate::QueryState<Vec<LessonView>>,
+) -> SectionRenderModel {
+    let rows = state
+        .data
+        .as_ref()
+        .map(|lessons| {
+            lessons
+                .iter()
+                .map(|lesson| RowView {
+                    id: lesson.lesson.id.clone(),
+                    text: lesson.lesson.title.clone(),
+                    action_id: Some(format!("toggle_bookmark:{}", lesson.lesson.id)),
+                    action_label: Some(if lesson.bookmarked {
+                        "Remove".to_string()
+                    } else {
+                        "Bookmark".to_string()
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    section_render_model(state, rows)
+}
+
+fn bookmarks_section_model(
+    state: &crate::QueryState<Vec<Bookmark>>,
+) -> SectionRenderModel {
+    let rows = state
+        .data
+        .as_ref()
+        .map(|bookmarks| {
+            bookmarks
+                .iter()
+                .map(|bookmark| RowView {
+                    id: bookmark.lesson_id.clone(),
+                    text: bookmark.lesson_id.clone(),
+                    action_id: None,
+                    action_label: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    section_render_model(state, rows)
 }
 
 #[cfg(test)]

@@ -11,6 +11,11 @@ pub use crate::{
     HostEvidence, ObservableQuery, Problem, PushNotification, PushRegistrar, PushState, QueryState,
     Recovery,
 };
-pub use application::{ApplicationWith, PendingRefresh, RemoteData, RemoteFuture};
+pub use application::{
+    ApplicationWith, PendingRefresh, RemoteData, RemoteFuture, SectionSubscription,
+};
+pub use app_model::ui::{
+    IntentOutcome, IntentOutcomeKind, RowView, SectionNotice, SectionRenderModel, SectionView,
+};
 pub use composition::{ComposedApp, compose_app, compose_with};
 pub use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};

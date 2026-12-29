@@ -1,7 +1,7 @@
 use sample_core::app::{
     Activity, Availability, Connectivity, DiagnosticModule, DiagnosticOutcome, EvidenceDetail,
-    EvidenceKind, Lesson, PendingRefresh, Problem, Profile, Recovery, RemoteData, RemoteFuture,
-    compose_app, compose_with,
+    EvidenceKind, IntentOutcomeKind, Lesson, PendingRefresh, Problem, Profile, Recovery,
+    RemoteData, RemoteFuture, compose_app, compose_with,
 };
 use sample_storage::MemoryStore;
 use std::future::Future;
@@ -262,4 +262,50 @@ fn rename_requires_a_session_and_never_invents_identity() {
         "id derives from the session, never invented"
     );
     assert_eq!(profile.name, "Bello");
+}
+
+#[test]
+fn generic_section_model_and_action_are_domain_free_at_the_boundary() {
+    let app = compose_app();
+    app.sign_in("Amina").unwrap();
+
+    // Generic sections carry display rows + opaque action ids only.
+    let lessons = app.section_model("lessons").expect("lessons section");
+    assert_eq!(lessons.rows.len(), 2);
+    let row = &lessons.rows[0];
+    assert!(!row.text.is_empty());
+    let action_id = row.action_id.clone().expect("row action");
+    assert!(action_id.starts_with("toggle_bookmark:"));
+    assert!(row.action_label.is_some());
+
+    // Dispatching the opaque id runs the intent; rows re-derive.
+    let outcome = app.run_section_action(&action_id);
+    assert_eq!(outcome.kind, IntentOutcomeKind::Success);
+    let after = app.section_model("lessons").expect("lessons section");
+    assert_ne!(after.rows[0].action_label, lessons.rows[0].action_label);
+
+    // Subscription replays the current model.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let seen2 = seen.clone();
+    let sub = app
+        .subscribe_section("lessons", move |model| {
+            *seen2.lock().unwrap() = model.rows.len();
+        })
+        .expect("subscription");
+    assert_eq!(*seen.lock().unwrap(), 2);
+    drop(sub);
+
+    // Unknown ids/actions are typed, never panics.
+    assert!(app.section_model("nope").is_none());
+    assert!(app.subscribe_section("nope", |_| {}).is_none());
+    assert_eq!(
+        app.run_section_action("nope:1").kind,
+        IntentOutcomeKind::Failed
+    );
+
+    // Text-only section (no actions).
+    let profile = app.section_model("profile").expect("profile section");
+    assert_eq!(profile.rows.len(), 1);
+    assert_eq!(profile.rows[0].text, "Amina");
+    assert!(profile.rows[0].action_id.is_none());
 }

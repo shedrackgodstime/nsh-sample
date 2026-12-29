@@ -8,6 +8,7 @@ pub(crate) mod gate;
 mod data_slot;
 mod list_footer;
 mod screen;
+mod section;
 
 use nsh_core::prelude::Registry;
 
@@ -18,4 +19,5 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.register::<data_slot::DataSlot>();
     registry.register::<list_footer::ListFooter>();
     registry.register::<screen::Screen>();
+    registry.register::<section::Section>();
 }

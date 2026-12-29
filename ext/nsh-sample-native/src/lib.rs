@@ -24,6 +24,12 @@ pub(crate) use app::{Application, NativeApp};
 /// TSX import surface: `import { ... } from "nsh-sample-native"`.
 #[native_module("nsh-sample-native")]
 fn native(registry: &mut Registry) {
+    // Install the one shared application once per engine, before
+    // any component runs. Generic components read it via
+    // `app::shared_app()`; TSX skin never creates or holds it.
+    registry.setup(|| {
+        let _ = crate::app::shared_app();
+    });
     registry.class::<NativeApp>();
     components::register(registry);
 }

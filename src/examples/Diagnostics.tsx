@@ -1,6 +1,6 @@
 import { computed, signal, Text, View } from "nsh";
 import { Button } from "../ui/button";
-import { DataSlot } from "../services/native";
+import { DataSlot } from "./native";
 import {
   useBookmarks,
   useConnectivity,
@@ -8,7 +8,7 @@ import {
   useLessons,
   useProfile,
   usePush,
-} from "../services/sections";
+} from "./sections";
 
 type DiagnosticsTab =
   | "overview"

@@ -719,6 +719,100 @@ pub fn item_sync_from_outcome(outcome: &CommandOutcome) -> ItemSyncView {
     }
 }
 
+/// One generic content row in a section.
+///
+/// Rows are the frozen core→host vocabulary: hosts render `text`
+/// verbatim and, when `action_id` is present, a button labelled
+/// `action_label` whose press is dispatched back through the host's
+/// generic intent executor. No host ever learns domain row shapes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowView {
+    /// Stable per-row identity (list keying).
+    pub id: String,
+    /// Display text, owned by core (data-dependent copy lives in core).
+    pub text: String,
+    /// Opaque intent identifier for the row action, if any.
+    pub action_id: Option<String>,
+    /// Data-dependent action label (e.g. toggled state), if any.
+    pub action_label: Option<String>,
+}
+
+/// The complete generic render model for one section: the reusable
+/// [`SectionView`] decision plus display rows and the query's
+/// user-safe message, ready for a host to render without knowing
+/// the underlying data type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SectionRenderModel {
+    pub view: SectionView,
+    pub rows: Vec<RowView>,
+    pub message_key: Option<String>,
+}
+
+impl Default for SectionView {
+    fn default() -> Self {
+        SectionView::LoadingInitial
+    }
+}
+
+/// Build a [`SectionRenderModel`] from a query snapshot and rows
+/// the host application derived from the snapshot's data.
+pub fn section_render_model<T>(state: &QueryState<T>, rows: Vec<RowView>) -> SectionRenderModel {
+    SectionRenderModel {
+        view: section_view(state),
+        rows,
+        message_key: state.message_key.clone(),
+    }
+}
+
+/// Typed outcome kind of a generic intent dispatch (never raw errors).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IntentOutcomeKind {
+    #[default]
+    Success,
+    InlineFix,
+    StaleIgnored,
+    Failed,
+}
+
+/// Typed result of one generic intent dispatch. `message_key` is
+/// core-owned user-safe copy when present; hosts fall back to their
+/// own generic calm copy otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntentOutcome {
+    pub kind: IntentOutcomeKind,
+    pub message_key: Option<String>,
+}
+
+impl IntentOutcome {
+    pub fn success() -> Self {
+        IntentOutcome {
+            kind: IntentOutcomeKind::Success,
+            message_key: None,
+        }
+    }
+
+    pub fn inline_fix(message_key: String) -> Self {
+        IntentOutcome {
+            kind: IntentOutcomeKind::InlineFix,
+            message_key: Some(message_key),
+        }
+    }
+
+    pub fn stale_ignored() -> Self {
+        IntentOutcome {
+            kind: IntentOutcomeKind::StaleIgnored,
+            message_key: None,
+        }
+    }
+
+    pub fn failed() -> Self {
+        IntentOutcome {
+            kind: IntentOutcomeKind::Failed,
+            message_key: None,
+        }
+    }
+}
+
 /// Transition per-item sync state after a delivery attempt result.
 ///
 /// # Why
