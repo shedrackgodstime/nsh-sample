@@ -16,7 +16,7 @@ test("empty login shows core per-field validation errors", async () => {
   expect(app.texts()).toContain("password must not be empty");
 });
 
-test("login unlocks sections, row toggle flips, settings commit instantly", async () => {
+test("login unlocks sections, row toggle, settings commit, nav detail", async () => {
   const app = await open("./App.tsx");
   await app.waitFor("text:Sign in");
   await app.type("id:login-name-input", "Amina");
@@ -37,18 +37,10 @@ test("login unlocks sections, row toggle flips, settings commit instantly", asyn
   expect(app.texts()).toContain("On");
   await app.press("id:settings-notifications-toggle");
   expect(app.texts()).not.toContain("On");
-});
-
-test("navigable row pushes a detail section by opaque id (tsx-owned nav)", async () => {
-  const app = await open("./App.tsx");
-  await app.waitFor("text:Sign in");
-  await app.type("id:login-name-input", "Amina");
-  await app.type("id:login-password-input", "secret");
-  await app.press("id:login-submit");
-  await app.waitFor("text:Lesson a");
 
   // Row nav emits to skin; skin pushes NavStack route; detail is a
-  // generic Section resolved by core from the opaque id.
+  // generic Section resolved by core from the opaque id. Nav is
+  // TSX-owned (NavStack) — core only resolves the section id.
   await app.press("id:row-nav-a");
   await app.waitFor("text:Detail for Lesson a");
   expect(app.texts()).toContain("Lesson a");
