@@ -63,14 +63,8 @@ if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots/
   candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots/mod.rs"
 fi
 grep -q "if !cfg!(debug_assertions)" crates/core/src/lib.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/lib.rs"
-if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -rq "on_push" ext/nsh-sample-native/src/bindings 2>/dev/null; then
-  candidate "push-invisible:crates/core/src/lib.rs"
-fi
 grep -qi "offline" crates/core/tests/application.rs 2>/dev/null || candidate "facade-offline-proof:crates/core/tests/application.rs"
 grep -qi "timeout" crates/core/src/app/application.rs 2>/dev/null || candidate "no-timeout:crates/core/src/app/application.rs"
-for phrase in "(error present)" "Diagnostics feed initializing." "recent event(s) retained." "Diagnostics feed is initializing." "No events recorded for this view yet."; do
-  grep -qF "$phrase" src/examples/Diagnostics.tsx 2>/dev/null && candidate "diag-copy:$phrase"
-done
 for key in "${!BASELINE[@]}"; do
   [ -z "${USED[$key]:-}" ] && violation "STALE BASELINE $key [${BASELINE[$key]}] no longer matches — the fix landed: remove the baseline line and set its row FIXED-PROVEN in $ledger"
 done
@@ -122,35 +116,18 @@ if grep -rnE '\?\? "[^"]' src/pages src/services --include="*.tsx" --include="*.
   violation "UI layer invents fallback copy (messages are core-owned)"
 fi
 
-# 5c. ext operations/platform compose no strings: conversion and
+# 5c. ext platform composes no strings: conversion and
 #     forwarding only (sample composition in lib.rs is allowlisted).
-if grep -rn "format!" ext/nsh-sample-native/src/bindings/mod.rs ext/nsh-sample-native/src/platform; then
+if grep -rn "format!" ext/nsh-sample-native/src/platform; then
   violation "ext composes strings (copy is core's; ext converts only)"
 fi
-if grep -rnE "(warn|info|error|debug|trace)!" ext/nsh-sample-native/src/bindings/mod.rs ext/nsh-sample-native/src/platform; then
+if grep -rnE "(warn|info|error|debug|trace)!" ext/nsh-sample-native/src/platform; then
   violation "ext logs composed strings (no copy in ext, logs included)"
-fi
-
-# 6. Every ext subscription goes through the one helper in
-#    bindings (subscribe_section) — no per-section variants.
-count=$(grep -rc "subscribe_local(" ext/nsh-sample-native/src/bindings 2>/dev/null | awk -F: '{s+=$2} END {print s+0}')
-if [ "$count" != "1" ]; then
-  violation "ext subscriptions must all use subscribe_section (found $count subscribe_local calls)"
-fi
-
-# 7. bindings/mod.rs (generic plumbing) contains no decisions.
-if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/bindings/mod.rs; then
-  violation "ext generic bindings contain decisions (logic lives in crates)"
 fi
 
 # 8. Snapshot converters copy core fields only — no invented defaults.
 if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots/mod.rs; then
   violation "snapshot converters invent defaults (copy core fields only)"
-fi
-
-# 9. NSH operations delegate workflows to the application facade.
-if grep -nE "begin_.*refresh|commit_.*refresh|fail_.*refresh|crate::demo" ext/nsh-sample-native/src/bindings/mod.rs; then
-  violation "bindings/mod.rs orchestrates application workflows"
 fi
 
 # 10. platform/ knows no app sections: no domain type names there
@@ -197,15 +174,6 @@ fi
 #     comes from core snapshots (message/error/label fields).
 if grep -rnE '"(Online|Offline|Loading|Refreshing|Nothing|Something)' src/pages App.tsx; then
   violation "UI layer composes state wording (core owns all state text)"
-fi
-
-# 12. bindings/mod.rs contains no transport/demo details: no timers,
-#     no demo content literals — bindings only.
-if grep -rn "Duration\|timer(" ext/nsh-sample-native/src/bindings/mod.rs; then
-  violation "bindings/mod.rs contains transport timing (belongs in demo/platform)"
-fi
-if grep -rn '"Amina"\|"Lesson' ext/nsh-sample-native/src/bindings/mod.rs; then
-  violation "bindings/mod.rs contains demo content literals"
 fi
 
 # 13. Vocabularies cross as generated PropEnum unions, never raw
@@ -295,22 +263,27 @@ fi
 
 # 23. Template native surface is skin-safe only (no data/types/app instance).
 if grep -nE "nativeApp|NativeApp|Snapshot|export type|Data\\b" src/services/native.ts; then
-  violation "src/services/native.ts must export skin-safe components only (demo surface belongs in src/examples/native.ts)"
+  violation "src/services/native.ts must export skin-safe components only"
 fi
 
 # 24. ext internal shape (static): keep modules role-pure and size-bounded.
 # snapshots/bindings are drift magnets; force split before they become dumps.
 snap_lines=$(wc -l < ext/nsh-sample-native/src/snapshots/mod.rs)
-bind_lines=$(wc -l < ext/nsh-sample-native/src/bindings/mod.rs)
 if [ "$snap_lines" -gt 800 ]; then
   violation "snapshots/mod.rs is too large (${snap_lines} lines) — split by domain/concern (vocab, envelope, outcomes, per-domain converters)"
 fi
-if [ "$bind_lines" -gt 260 ]; then
-  violation "bindings/mod.rs is too large (${bind_lines} lines) — split by concern (subscriptions, actions, construction)"
-fi
 # Generic contract files must not contain sample-app domain nouns.
-if grep -nE "Lesson|Bookmark|ProfileData|SessionData|sign_in|sign_out|refresh_profile|refresh_lessons|toggle_bookmark|save_profile" ext/nsh-sample-native/src/snapshots/contract.rs ext/nsh-sample-native/src/bindings/mod.rs ext/nsh-sample-native/src/components/*.rs; then
-  violation "generic ext contract files contain app-specific domain nouns (move to sample.rs)"
+if grep -nE "Lesson|Bookmark|ProfileData|SessionData|sign_in|sign_out|refresh_profile|refresh_lessons|toggle_bookmark|save_profile" ext/nsh-sample-native/src/snapshots/contract.rs ext/nsh-sample-native/src/components/*.rs; then
+  violation "generic ext contract files contain app-specific domain nouns (sections belong in core)"
+fi
+# 25. ext is frozen-generic: no sample layer may reappear here.
+#     Per-app snapshots/bindings/classes belong in core (registered
+#     sections) or a future app-specific crate — never in this crate.
+if [ -e ext/nsh-sample-native/src/bindings ] || [ -e ext/nsh-sample-native/src/snapshots/sample.rs ]; then
+  violation "ext contains a sample layer (bindings/ or snapshots/sample.rs) — ext is frozen-generic; register sections in core"
+fi
+if grep -rnE "Lesson|Bookmark|ProfileData|SessionData|sign_in|sign_out|toggle_bookmark|save_profile" ext/nsh-sample-native/src --include="*.rs"; then
+  violation "ext contains sample-app domain nouns (ext is frozen-generic; sections belong in core)"
 fi
 if grep -rn "use crate::components" ext/nsh-sample-native/src/snapshots ext/nsh-sample-native/src/platform ext/nsh-sample-native/src/host; then
   violation "snapshots/platform/host must not depend on components"

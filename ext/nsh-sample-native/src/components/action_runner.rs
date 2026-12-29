@@ -9,7 +9,7 @@
 //!
 //! This module knows no application language: no domain nouns, no
 //! intent names, no copy. Intents live behind the app facade
-//! (`bindings/`); this is the reusable runner every intent shares.
+//! (the application facade); this is the reusable runner every intent shares.
 
 use nsh_core::element::{CallbackRet, JsIn, PropError, TsTypes};
 use nsh_core::prelude::*;
