@@ -59,19 +59,15 @@ count_check() {
 # Pattern candidates: each fires only while its red-ledger defect exists.
 grep -q '"u1"' crates/core/src/services.rs 2>/dev/null && candidate "hardcoded-identity:crates/core/src/services.rs"
 while IFS= read -r f; do [ -n "$f" ] && candidate "root-import:$f"; done <<< "$(grep -rnE "use sample_core::[A-Za-z]" ext/nsh-sample-native/src 2>/dev/null | grep -v "sample_core::app" | cut -d: -f1 | sort -u)"
-grep -qE "\.data (!=|==) null \?" App.tsx 2>/dev/null && candidate "shell-data-gate:App.tsx"
-if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots.rs 2>/dev/null && ! sed -n '/pub struct DiagnosticsSnapshot/,/^}/p' ext/nsh-sample-native/src/snapshots.rs | grep -q "pub availability"; then
-  candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots.rs"
+if grep -q "pub struct DiagnosticsSnapshot" ext/nsh-sample-native/src/snapshots/mod.rs 2>/dev/null && ! sed -n '/pub struct DiagnosticsSnapshot/,/^}/p' ext/nsh-sample-native/src/snapshots/mod.rs | grep -q "pub availability"; then
+  candidate "diagnostics-shape:ext/nsh-sample-native/src/snapshots/mod.rs"
 fi
 grep -q "if !cfg!(debug_assertions)" crates/core/src/lib.rs 2>/dev/null && candidate "release-diagnostics-off:crates/core/src/lib.rs"
-if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -q "on_push" ext/nsh-sample-native/src/operations.rs 2>/dev/null; then
+if ! grep -q "observe_push" crates/core/src/lib.rs 2>/dev/null || ! grep -q "on_push" ext/nsh-sample-native/src/bindings/mod.rs 2>/dev/null; then
   candidate "push-invisible:crates/core/src/lib.rs"
 fi
 grep -qi "offline" crates/core/tests/application.rs 2>/dev/null || candidate "facade-offline-proof:crates/core/tests/application.rs"
 grep -qi "timeout" crates/core/src/app/application.rs 2>/dev/null || candidate "no-timeout:crates/core/src/app/application.rs"
-if grep -q 'availability === "empty"' src/ui/data-slot.tsx 2>/dev/null && ! grep -A16 'availability === "empty"' src/ui/data-slot.tsx | grep -q "refreshing"; then
-  candidate "empty-refreshing-invisible:src/ui/data-slot.tsx"
-fi
 for phrase in "(error present)" "Diagnostics feed initializing." "recent event(s) retained." "Diagnostics feed is initializing." "No events recorded for this view yet."; do
   grep -qF "$phrase" src/pages/Diagnostics.tsx 2>/dev/null && candidate "diag-copy:$phrase"
 done
@@ -107,7 +103,7 @@ fi
 #    mechanical mirror layer: it may derive display booleans from
 #    core fields, but decides no policy.)
 if grep -rnE "(status|availability|activity|problem|recovery) (===|!==)" src/pages App.tsx; then
-  violation "pages/shell branch on snapshot state (belongs in ui/data-slot)"
+  violation "pages/shell branch on snapshot state (belongs in the Rust DataSlot)"
 fi
 
 # 4. No polling or networking in the UI layer.
@@ -121,39 +117,39 @@ fi
 # 5b. No fallback copy in DataSlot/pages: every displayed string
 #     comes from a core snapshot (error/message fields) verbatim.
 #     (Design-system defaults in ui/button.tsx are not copy.)
-if grep -rnE '\?\? "[^"]' src/ui/data-slot.tsx src/pages --include="*.tsx" --include="*.ts"; then
+if grep -rnE '\?\? "[^"]' src/pages src/services --include="*.tsx" --include="*.ts"; then
   violation "UI layer invents fallback copy (messages are core-owned)"
 fi
 
 # 5c. ext operations/platform compose no strings: conversion and
 #     forwarding only (sample composition in lib.rs is allowlisted).
-if grep -rn "format!" ext/nsh-sample-native/src/operations.rs ext/nsh-sample-native/src/platform; then
+if grep -rn "format!" ext/nsh-sample-native/src/bindings/mod.rs ext/nsh-sample-native/src/platform; then
   violation "ext composes strings (copy is core's; ext converts only)"
 fi
-if grep -rnE "(warn|info|error|debug|trace)!" ext/nsh-sample-native/src/operations.rs ext/nsh-sample-native/src/platform; then
+if grep -rnE "(warn|info|error|debug|trace)!" ext/nsh-sample-native/src/bindings/mod.rs ext/nsh-sample-native/src/platform; then
   violation "ext logs composed strings (no copy in ext, logs included)"
 fi
 
 # 6. Every ext subscription goes through the one helper in
-#    operations.rs (subscribe_section) — no per-section variants.
-count=$(grep -c "subscribe_local(" ext/nsh-sample-native/src/operations.rs || true)
+#    bindings/mod.rs (subscribe_section) — no per-section variants.
+count=$(grep -c "subscribe_local(" ext/nsh-sample-native/src/bindings/mod.rs || true)
 if [ "$count" != "1" ]; then
   violation "ext subscriptions must all use subscribe_section (found $count subscribe_local calls)"
 fi
 
-# 7. operations.rs contains no decisions: no if/match (logic in crates).
-if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/operations.rs; then
+# 7. bindings/mod.rs contains no decisions: no if/match (logic in crates).
+if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/bindings/mod.rs; then
   violation "ext operations contain decisions (logic lives in crates)"
 fi
 
 # 8. Snapshot converters copy core fields only — no invented defaults.
-if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots.rs; then
+if grep -rn "unwrap_or" ext/nsh-sample-native/src/snapshots/mod.rs; then
   violation "snapshot converters invent defaults (copy core fields only)"
 fi
 
 # 9. NSH operations delegate workflows to the application facade.
-if grep -nE "begin_.*refresh|commit_.*refresh|fail_.*refresh|crate::demo" ext/nsh-sample-native/src/operations.rs; then
-  violation "operations.rs orchestrates application workflows"
+if grep -nE "begin_.*refresh|commit_.*refresh|fail_.*refresh|crate::demo" ext/nsh-sample-native/src/bindings/mod.rs; then
+  violation "bindings/mod.rs orchestrates application workflows"
 fi
 
 # 10. platform/ knows no app sections: no domain type names there
@@ -165,8 +161,8 @@ fi
 
 # 11. Ext never names a concrete store outside host composition;
 #     application composition owns store choice.
-if grep -rn "sample_storage" ext/nsh-sample-native/src | grep -v "host.rs"; then
-  violation "ext names a concrete store outside host.rs (composition lives in crates/core)"
+if grep -rn "sample_storage" ext/nsh-sample-native/src | grep -v "host/mod.rs"; then
+  violation "ext names a concrete store outside host/mod.rs (composition lives in crates/core)"
 fi
 
 # Core composition is a deliberately small dependency builder:
@@ -198,24 +194,24 @@ fi
 
 # 11. No state wording literals in pages/DataSlot: state text
 #     comes from core snapshots (message/error/label fields).
-if grep -rnE '"(Online|Offline|Loading|Refreshing|Nothing|Something)' src/pages src/ui/data-slot.tsx; then
+if grep -rnE '"(Online|Offline|Loading|Refreshing|Nothing|Something)' src/pages App.tsx; then
   violation "UI layer composes state wording (core owns all state text)"
 fi
 
-# 12. operations.rs contains no transport/demo details: no timers,
+# 12. bindings/mod.rs contains no transport/demo details: no timers,
 #     no demo content literals — bindings only.
-if grep -rn "Duration\|timer(" ext/nsh-sample-native/src/operations.rs; then
-  violation "operations.rs contains transport timing (belongs in demo/platform)"
+if grep -rn "Duration\|timer(" ext/nsh-sample-native/src/bindings/mod.rs; then
+  violation "bindings/mod.rs contains transport timing (belongs in demo/platform)"
 fi
-if grep -rn '"Amina"\|"Lesson' ext/nsh-sample-native/src/operations.rs; then
-  violation "operations.rs contains demo content literals"
+if grep -rn '"Amina"\|"Lesson' ext/nsh-sample-native/src/bindings/mod.rs; then
+  violation "bindings/mod.rs contains demo content literals"
 fi
 
 # 13. Vocabularies cross as generated PropEnum unions, never raw
 #     String fields (connectivity kind, diagnostics category/
 #     outcome/changed keys) — TS compares typed unions, and the
 #     Rust converters are exhaustive over core enums.
-if grep -rnE "pub (kind|category|outcome): String|changed_keys: Vec<String>" ext/nsh-sample-native/src/snapshots.rs; then
+if grep -rnE "pub (kind|category|outcome): String|changed_keys: Vec<String>" ext/nsh-sample-native/src/snapshots/mod.rs; then
   violation "snapshot vocabularies must be PropEnum unions, not String"
 fi
 
@@ -250,13 +246,13 @@ if grep -rni "demo" ext/nsh-sample-native/src; then
   violation "ext references demo (sample fixtures belong inside core composition)"
 fi
 
-# 18. host.rs stays thin composition: size cap, no branching.
-host_lines=$(wc -l < ext/nsh-sample-native/src/host.rs)
+# 18. host/mod.rs stays thin composition: size cap, no branching.
+host_lines=$(wc -l < ext/nsh-sample-native/src/host/mod.rs)
 if [ "$host_lines" -gt 30 ]; then
-  violation "host.rs grows beyond thin composition (<=30 lines)"
+  violation "host/mod.rs grows beyond thin composition (<=30 lines)"
 fi
-if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/host.rs; then
-  violation "host.rs branches (composition only, no policy)"
+if grep -nE "^[[:space:]]*(if|match)[[:space:](]" ext/nsh-sample-native/src/host/mod.rs; then
+  violation "host/mod.rs branches (composition only, no policy)"
 fi
 
 # 19. Pages/services never gate rendering on snapshot data

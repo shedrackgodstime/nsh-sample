@@ -9,7 +9,7 @@
 
 use nsh_core::prelude::*;
 use sample_core::app::{
-    Activity, Availability, Bookmark, Connectivity, DataKey, DataOrigin, DiagnosticOutcome,
+    Activity, AppError, Availability, Bookmark, Connectivity, DataOrigin, DiagnosticOutcome,
     EvidenceDetail, EvidenceKind, EvidenceRecord, Freshness, LessonView, Problem, Profile,
     PushNotification, PushState, QueryState, Recovery, Session,
 };
@@ -187,6 +187,71 @@ pub struct ActionOutcome {
     pub kind: ActionOutcomeKind,
     pub message_key: Option<String>,
     pub value: Option<bool>,
+}
+
+/// The one outcome mapping every intent follows. TS never sees a raw
+/// error string: core-owned copy crosses verbatim only where core
+/// states a user-safe rule/message; anything else is a calm typed
+/// failure and the Rust ActionNotice fallback speaks.
+pub(crate) fn outcome<T>(r: Result<T, AppError>) -> ActionOutcome {
+    match r {
+        Ok(_) => ActionOutcome {
+            kind: ActionOutcomeKind::Success,
+            message_key: None,
+            value: None,
+        },
+        Err(AppError::Validation(msg)) => ActionOutcome {
+            kind: ActionOutcomeKind::InlineFix,
+            message_key: Some(msg),
+            value: None,
+        },
+        Err(AppError::NotSignedIn) => ActionOutcome {
+            kind: ActionOutcomeKind::InlineFix,
+            message_key: Some(AppError::NotSignedIn.to_string()),
+            value: None,
+        },
+        Err(AppError::LessonNotFound(_)) => ActionOutcome {
+            kind: ActionOutcomeKind::StaleIgnored,
+            message_key: None,
+            value: None,
+        },
+        Err(AppError::CommitFailed(_)
+        | AppError::QueryFailed(_)
+        | AppError::Repo(_)) => ActionOutcome {
+            kind: ActionOutcomeKind::Failed,
+            message_key: None,
+            value: None,
+        },
+    }
+}
+
+/// Async facade paths still report `Result<(), String>` inside core
+/// (disposable sample core); the boundary drops the string — detail
+/// lives in diagnostics, TS receives only the typed outcome.
+pub(crate) fn outcome_str(r: Result<(), String>) -> ActionOutcome {
+    match r {
+        Ok(()) => ActionOutcome {
+            kind: ActionOutcomeKind::Success,
+            message_key: None,
+            value: None,
+        },
+        Err(_) => ActionOutcome {
+            kind: ActionOutcomeKind::Failed,
+            message_key: None,
+            value: None,
+        },
+    }
+}
+
+pub(crate) fn outcome_bool(r: Result<bool, AppError>) -> ActionOutcome {
+    match r {
+        Ok(v) => ActionOutcome {
+            kind: ActionOutcomeKind::Success,
+            message_key: None,
+            value: Some(v),
+        },
+        Err(e) => outcome::<bool>(Err(e)),
+    }
 }
 
 /// A profile as shown on screen.
