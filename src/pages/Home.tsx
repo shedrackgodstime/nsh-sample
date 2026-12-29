@@ -1,5 +1,5 @@
 import { Text, View } from "nsh";
-import { createNavStack, NavPage, NavStack } from "nsh/navigation";
+import { createNavStack, NavPage, NavStack } from "nsh/base";
 import { Field, Section } from "../services/native";
 
 type Route =
@@ -16,7 +16,7 @@ type Route =
  * route. No routes, no navigation state, and no data live in core.
  */
 export function Home() {
-  const nav = createNavStack<Route>({ kind: "home" });
+  const nav = createNavStack<Route>([{ kind: "home" }]);
 
   return (
     <NavStack state={nav}>
@@ -38,8 +38,8 @@ export function Home() {
                 id="lessons"
                 title="Lessons"
                 testID="lessons-section"
-                onNavigate={(id: string) =>
-                  nav.push({ kind: "detail", id, title: "Detail" })
+                onNavigate={(e: { value: string }) =>
+                  nav.push({ kind: "detail", id: e.value, title: "Detail" })
                 }
               />
               <Section id="profile" title="Profile" testID="profile-section" />
