@@ -1162,6 +1162,7 @@ dependencies = [
 name = "nsh-sample-native"
 version = "0.1.0"
 dependencies = [
+ "app-model",
  "nsh-base",
  "nsh-core",
  "nsh-extra",

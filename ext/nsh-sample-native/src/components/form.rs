@@ -12,16 +12,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use nsh_core::prelude::*;
-use sample_core::app::{FieldValue, FormModel};
-
-use crate::Application;
+use app_model::ui::{FieldValue, FormModel, UiHost};
 
 /// Shared form state provided to descendant fields/submit.
 #[derive(Clone)]
 pub(crate) struct FormContext {
     pub(crate) form_id: String,
-    pub(crate) app: Arc<Application>,
-    pub(crate) fields: Vec<sample_core::app::FieldModel>,
+    pub(crate) app: Arc<dyn UiHost>,
+    pub(crate) fields: Vec<app_model::ui::FieldModel>,
     pub(crate) values: Arc<Mutex<HashMap<String, Signal<FieldValue>>>>,
     pub(crate) errors: Signal<HashMap<String, String>>,
     pub(crate) message: Signal<Option<SharedString>>,

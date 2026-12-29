@@ -4,7 +4,7 @@
 //! Everything else — state policy (loading/empty/unavailable/content
 //! never blanking usable rows), row rendering, row actions, outcome
 //! messages — is derived here from the application's generic section
-//! model (`sample_core::app::section_model`) and its generic intent
+//! model (the core's [`UiHost`] implementation) and its generic intent
 //! executor. This component knows no domain nouns and no section
 //! names; new sections appear by registering them in core only.
 //!
@@ -13,7 +13,7 @@
 //! core updates re-render bindings in place and TSX never sees data.
 
 use nsh_core::prelude::*;
-use sample_core::app::{RowView, SectionNotice, SectionRenderModel, SectionView};
+use app_model::ui::{RowView, SectionNotice, SectionRenderModel, SectionView};
 
 /// Props for [`Section`].
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -58,9 +58,9 @@ pub fn Section(props: SectionProps) -> impl IntoElement {
     let model = signal(initial);
 
     let model_for_update = model.clone();
-    if let Some(subscription) = app.subscribe_section(&section_id, move |next| {
+    if let Some(subscription) = app.subscribe_section(&section_id, Box::new(move |next| {
         model_for_update.set(next);
-    }) {
+    })) {
         cleanup(move || drop(subscription));
     }
 

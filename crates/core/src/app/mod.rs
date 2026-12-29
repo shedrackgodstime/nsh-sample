@@ -16,7 +16,7 @@ pub use application::{
 };
 pub use app_model::ui::{
     FieldError, FieldKind, FieldModel, FieldValue, FormModel, FormOutcome, IntentOutcome,
-    IntentOutcomeKind, RowView, SectionNotice, SectionRenderModel, SectionView,
+    IntentOutcomeKind, RowView, SectionNotice, SectionRenderModel, SectionView, UiHost,
 };
 pub use composition::{ComposedApp, compose_app, compose_with};
 pub use sample_domain::{Bookmark, Lesson, LessonView, Profile, Session};

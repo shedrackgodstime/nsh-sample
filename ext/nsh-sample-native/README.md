@@ -19,6 +19,8 @@ NSH host adapter over the Rust app API (`sample-core`). This crate is a **frozen
 
 New app sections are registered in **core** (opaque id → generic render model + intent executor) and placed by TSX skin via the generic `Section` component. Adding a section never touches this crate.
 
+Generic components depend only on the generic `app_model::ui::UiHost` trait (section/form models, subscriptions, intent/form dispatch by opaque id). The sample application in `crates/core` is one example implementation of that trait — it is not part of this crate's contract and can be replaced wholesale. Only `host/` composition and `platform/` port adapters reference the concrete application, as the single per-app wiring point.
+
 ## Layout (where new code goes)
 
 - `src/lib.rs` — module wiring + `#[native_module]` registry (exports only) + `setup` shared-app install.

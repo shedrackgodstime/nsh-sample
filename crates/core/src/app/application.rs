@@ -522,6 +522,46 @@ mod refresh {
     }
 }
 
+/// Example host implementation: forwards the generic [`UiHost`]
+/// surface to this sample application's inherent facade methods.
+/// A real application implements the same trait over its own
+/// facade; frozen hosts depend on the trait only.
+impl<S: Store> app_model::ui::UiHost for ApplicationWith<S> {
+    fn section_model(&self, id: &str) -> Option<SectionRenderModel> {
+        ApplicationWith::section_model(self, id)
+    }
+
+    fn subscribe_section(
+        &self,
+        id: &str,
+        listener: Box<dyn Fn(SectionRenderModel)>,
+    ) -> Option<Box<dyn std::any::Any>> {
+        ApplicationWith::subscribe_section(self, id, move |model| listener(model))
+            .map(|subscription| Box::new(subscription) as Box<dyn std::any::Any>)
+    }
+
+    fn run_section_action(&self, action_id: &str) -> IntentOutcome {
+        ApplicationWith::run_section_action(self, action_id)
+    }
+
+    fn form_model(&self, form_id: &str) -> Option<FormModel> {
+        ApplicationWith::form_model(self, form_id)
+    }
+
+    fn submit_form(&self, form_id: &str, values: &[(String, FieldValue)]) -> FormOutcome {
+        ApplicationWith::submit_form(self, form_id, values)
+    }
+
+    fn set_field(
+        &self,
+        form_id: &str,
+        field_id: &str,
+        value: FieldValue,
+    ) -> FormOutcome {
+        ApplicationWith::set_field(self, form_id, field_id, value)
+    }
+}
+
 /// Live handle for a [`ApplicationWith::subscribe_section`]
 /// subscription. Dropping it (on the subscribing thread)
 /// unsubscribes.

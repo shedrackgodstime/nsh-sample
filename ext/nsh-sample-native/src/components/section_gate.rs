@@ -7,7 +7,7 @@
 //! itself — page selection is core state, rendered here.
 
 use nsh_core::prelude::*;
-use sample_core::app::{SectionRenderModel, SectionView};
+use app_model::ui::{SectionRenderModel, SectionView};
 
 /// Props for [`SectionGate`].
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -32,9 +32,9 @@ pub fn SectionGate(props: SectionGateProps) -> impl IntoElement {
     let model = signal(initial);
 
     let model_for_update = model.clone();
-    if let Some(subscription) = app.subscribe_section(&section_id, move |next| {
+    if let Some(subscription) = app.subscribe_section(&section_id, Box::new(move |next| {
         model_for_update.set(next);
-    }) {
+    })) {
         cleanup(move || drop(subscription));
     }
 

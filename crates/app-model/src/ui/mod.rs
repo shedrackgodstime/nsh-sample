@@ -754,6 +754,45 @@ impl Default for SectionView {
     }
 }
 
+/// The generic surface every application core exposes to frozen
+/// UI hosts (ext adapters / Rust components).
+///
+/// Hosts depend **only** on this trait plus the generic models in
+/// this module. An application implements it by registering its
+/// sections/forms (opaque string ids → generic models) and
+/// dispatching generic intents; adding a section or form never
+/// requires changing the host. Example applications demonstrate
+/// one implementation; the trait itself contains no app nouns.
+pub trait UiHost: Send + Sync {
+    /// Current generic render model for a section id, if known.
+    fn section_model(&self, id: &str) -> Option<SectionRenderModel>;
+
+    /// Subscribe to a section's generic render model. The
+    /// listener is replayed the current model, then receives
+    /// every change. The returned opaque handle unsubscribes
+    /// when dropped (on the subscribing thread).
+    fn subscribe_section(
+        &self,
+        id: &str,
+        listener: Box<dyn Fn(SectionRenderModel)>,
+    ) -> Option<Box<dyn std::any::Any>>;
+
+    /// Dispatch one generic row intent (opaque action id from a
+    /// section model's rows) and return its typed outcome.
+    fn run_section_action(&self, action_id: &str) -> IntentOutcome;
+
+    /// Generic form definition for a form id, if known. Field
+    /// values are seeded from application state.
+    fn form_model(&self, form_id: &str) -> Option<FormModel>;
+
+    /// Submit a generic form; validation and per-field errors
+    /// are application-owned and returned typed.
+    fn submit_form(&self, form_id: &str, values: &[(String, FieldValue)]) -> FormOutcome;
+
+    /// Commit one generic field immediately (settings pattern).
+    fn set_field(&self, form_id: &str, field_id: &str, value: FieldValue) -> FormOutcome;
+}
+
 /// Build a [`SectionRenderModel`] from a query snapshot and rows
 /// the host application derived from the snapshot's data.
 pub fn section_render_model<T>(state: &QueryState<T>, rows: Vec<RowView>) -> SectionRenderModel {

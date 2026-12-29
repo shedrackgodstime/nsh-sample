@@ -396,3 +396,45 @@ fn generic_form_submit_validates_per_field_and_settings_commit_instantly() {
     );
     assert!(app.form_model("nope").is_none());
 }
+
+#[test]
+fn ui_host_trait_object_serves_the_generic_surface() {
+    use sample_core::app::UiHost;
+
+    let app = compose_app();
+    let host: std::sync::Arc<dyn UiHost> = std::sync::Arc::new(app);
+
+    // Sections/forms are served through the trait alone.
+    assert!(host.section_model("lessons").is_some());
+    assert!(host.form_model("login").is_some());
+    assert!(host.section_model("nope").is_none());
+
+    // Form dispatch through the trait.
+    let outcome = host.submit_form(
+        "login",
+        &[
+            (
+                "name".to_string(),
+                sample_core::app::FieldValue::Text("Amina".to_string()),
+            ),
+            (
+                "password".to_string(),
+                sample_core::app::FieldValue::Text("secret".to_string()),
+            ),
+        ],
+    );
+    assert_eq!(outcome.kind, IntentOutcomeKind::Success);
+    assert_eq!(host.section_model("session").unwrap().rows[0].text, "Amina");
+
+    // Subscription through the trait replays the signed-in model
+    // and stays live until the opaque handle is dropped.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let seen2 = seen.clone();
+    let sub = host
+        .subscribe_section("lessons", Box::new(move |model| {
+            *seen2.lock().unwrap() = model.rows.len();
+        }))
+        .expect("subscription");
+    assert_eq!(*seen.lock().unwrap(), 2);
+    drop(sub);
+}

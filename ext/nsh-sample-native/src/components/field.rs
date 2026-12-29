@@ -8,7 +8,7 @@
 //! and picks the generic `kind`; core owns values and validation.
 
 use nsh_core::prelude::*;
-use sample_core::app::{FieldValue, FormOutcome};
+use app_model::ui::{FieldValue, FormOutcome};
 
 use super::form::FormContext;
 
