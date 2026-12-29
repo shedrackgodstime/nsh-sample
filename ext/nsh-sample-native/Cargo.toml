@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-nsh-core = "0.9.0"
-nsh-extra = { version = "0.9.0", features = ["push"] }
-nsh-base = { version = "0.9.0", default-features = false }
+nsh-core = "0.11.0"
+nsh-extra = { version = "0.11.0", features = ["push"] }
+nsh-base = { version = "0.11.0", default-features = false }
 sample-core = { path = "../../crates/core" }

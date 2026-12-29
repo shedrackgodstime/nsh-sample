@@ -1,7 +1,8 @@
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { Screen } from "nsh-sample-native";
 import { Button } from "../ui/button";
-import { DataSlot } from "../ui/data-slot";
+import { DataSlot, toSectionState } from "../ui/data-slot";
 import { useActionError } from "../ui/action";
 import { nativeApp } from "../services/native";
 import {
@@ -28,6 +29,13 @@ export function Dashboard() {
   // in the section snapshot. Shared runner: see ui/action.ts.
   const { opError, act } = useActionError();
 
+  const sections = () => [
+    toSectionState(connectivity()),
+    toSectionState(profile()),
+    toSectionState(lessons()),
+    toSectionState(bookmarks()),
+  ];
+
   return (
     <View class="flex-1 gap-6 bg-background p-6">
       <View class="flex-row items-center justify-between gap-2">
@@ -42,6 +50,7 @@ export function Dashboard() {
         </Button>
       </View>
 
+      <Screen sections={sections()}>
       <DataSlot testID="connectivity-section" snapshot={connectivity}>
         <Text class="text-sm text-muted-foreground">
           {connectivity().data?.label}
@@ -53,13 +62,8 @@ export function Dashboard() {
         <DataSlot
           testID="profile-section"
           snapshot={profile}
-          onRetry={() => act(() => nativeApp.refreshProfile())}
-          skeleton={
-            <View class="gap-2">
-              <View class="h-6 w-1/3 rounded bg-muted" />
-              <View class="h-4 w-1/2 rounded bg-muted" />
-            </View>
-          }
+          actionLabel="Refresh"
+          onAction={() => act(() => nativeApp.refreshProfile())}
         >
           <Text class="text-lg text-foreground">{profile().data?.name}</Text>
         </DataSlot>
@@ -85,7 +89,8 @@ export function Dashboard() {
         <DataSlot
           testID="lessons-section"
           snapshot={lessons}
-          onRetry={() => act(() => nativeApp.refreshLessons())}
+          actionLabel="Refresh"
+          onAction={() => act(() => nativeApp.refreshLessons())}
         >
           <View class="gap-2">
             <Each of={lessons().data ?? []}>
@@ -134,8 +139,9 @@ export function Dashboard() {
       </View>
 
       <If when={opError() != null}>
-        <Text class="text-sm text-destructive">{opError()}</Text>
+        <Text class="text-sm text-muted-foreground">{opError()}</Text>
       </If>
+      </Screen>
     </View>
   );
 }

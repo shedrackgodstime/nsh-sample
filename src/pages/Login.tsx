@@ -34,7 +34,7 @@ export function LoginPage() {
           Sign in
         </Button>
         <If when={opError() != null}>
-          <Text class="text-sm text-destructive">{opError()}</Text>
+          <Text class="text-sm text-muted-foreground">{opError()}</Text>
         </If>
       </View>
     </View>

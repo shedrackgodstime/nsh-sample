@@ -15,8 +15,9 @@ use sample_core::app::{
 };
 
 /// Data availability as TS sees it.
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
 pub enum AvailabilityValue {
+    #[default]
     None,
     Empty,
     Partial,
@@ -49,8 +50,9 @@ fn freshness_value(v: Freshness) -> FreshnessValue {
 }
 
 /// Activity as TS sees it.
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
 pub enum ActivityValue {
+    #[default]
     Idle,
     LoadingInitial,
     Refreshing,
@@ -69,8 +71,9 @@ fn activity_value(v: Activity) -> ActivityValue {
 }
 
 /// Problem as TS sees it (typed, user-safe; never raw error text).
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
 pub enum ProblemValue {
+    #[default]
     None,
     OfflineNoLocalData,
     RefreshDeferred,
@@ -95,8 +98,9 @@ fn problem_value(v: Problem) -> ProblemValue {
 }
 
 /// Recovery as TS sees it.
-#[derive(Clone, Copy, Debug, PartialEq, PropEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, PropEnum)]
 pub enum RecoveryValue {
+    #[default]
     None,
     AutoWhenOnline,
     ConnectivityRequired,

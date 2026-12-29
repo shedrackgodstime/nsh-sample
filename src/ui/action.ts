@@ -1,39 +1,62 @@
 import { signal } from "nsh";
 
-/**
- * The one intent runner every screen uses. Runs a core intent
- * (sync throw or async rejection, both carrying core's message),
- * clears the previous operation error on success, and shows the
- * caught message verbatim next to the control. Non-Error throws
- * are rethrown — never dressed up with invented copy.
- */
-export function useActionError() {
-  const opError = signal<string | null>(null);
+export type ActionNoticeState =
+  | "idle"
+  | "submitting"
+  | "success"
+  | "successPendingSync"
+  | "inlineFix"
+  | "staleIgnored"
+  | "connectivityRequired"
+  | "failed"
+  | "needsReview";
 
-  // Return values are ignored by design: intent results arrive
-  // as updated snapshots, never as values to render from.
+/**
+ * Intent runner for UI actions.
+ *
+ * Contract: never surface raw/dev error strings to users. Unknown failures map
+ * to a calm typed state; details belong in diagnostics/logs, not the UI.
+ */
+export function useAction() {
+  const state = signal<ActionNoticeState>("idle");
+  const messageKey = signal<string | null>(null);
+
   const act = (fn: () => unknown) => {
-    const show = (e: unknown) => {
-      if (e instanceof Error) {
-        opError.set(e.message);
-      } else {
-        throw e;
-      }
+    state.set("submitting");
+    messageKey.set(null);
+    const fail = (e: unknown) => {
+      // Never show raw error text. Keep it for diagnostics only.
+      console.warn("action failed", e);
+      state.set("failed");
+      messageKey.set("Couldn't complete that right now.");
     };
     try {
       const result = fn();
       if (result instanceof Promise) {
         void result.then(
-          () => opError.set(null),
-          (e) => show(e),
+          () => {
+            state.set("success");
+            messageKey.set(null);
+          },
+          (e) => fail(e),
         );
       } else {
-        opError.set(null);
+        state.set("success");
+        messageKey.set(null);
       }
     } catch (e) {
-      show(e);
+      fail(e);
     }
   };
 
-  return { opError, act };
+  return { state, messageKey, act };
+}
+
+// Back-compat name (migration shim). Prefer useAction().
+export function useActionError() {
+  const a = useAction();
+  return {
+    opError: () => (a.messageKey() ?? (a.state() === "failed" ? "Couldn't complete that right now." : null)),
+    act: a.act,
+  };
 }
