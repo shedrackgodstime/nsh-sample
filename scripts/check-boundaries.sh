@@ -105,7 +105,9 @@ fi
 if grep -rn "setTimeout\|setInterval" src | grep -v "^src/examples/"; then
   violation "UI polls with timers (refresh lives in core runtime/ext)"
 fi
-if grep -rn "fetch(" src/pages src/ui src/services; then
+UI_DIRS="src/pages src/services"
+[ -d src/ui ] && UI_DIRS="$UI_DIRS src/ui"
+if grep -rn "fetch(" $UI_DIRS; then
   violation "UI fetches network directly (ext/runtime owns fetching)"
 fi
 

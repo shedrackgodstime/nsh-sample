@@ -9,6 +9,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+fn noop_waker() -> Waker {
+    struct N;
+    impl Wake for N {
+        fn wake(self: Arc<Self>) {}
+    }
+    Arc::new(N).into()
+}
+
+fn block_on<F: std::future::Future>(mut fut: F) -> F::Output {
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = unsafe { std::pin::Pin::new_unchecked(&mut fut) };
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(v) => v,
+        Poll::Pending => panic!("unexpectedly pending"),
+    }
+}
+
 struct UpdatedRemote;
 
 impl RemoteData for UpdatedRemote {
@@ -463,4 +481,24 @@ fn parameterized_section_id_resolves_detail_rows() {
     // Unknown id resolves to empty content-shaped model (no rows).
     let missing = host.section_model("lesson:missing").expect("parameterized section");
     assert!(missing.rows.is_empty());
+}
+
+#[test]
+fn async_section_action_default_wraps_sync_outcome() {
+    use sample_core::app::UiHost;
+
+    let app = compose_app();
+    let host: std::sync::Arc<dyn UiHost> = std::sync::Arc::new(app);
+
+    // Sign in first so bookmark action is meaningful (but action itself is sync).
+    let _ = host.submit_form(
+        "login",
+        &[
+            ("name".to_string(), sample_core::app::FieldValue::Text("Amina".to_string())),
+            ("password".to_string(), sample_core::app::FieldValue::Text("secret".to_string())),
+        ],
+    );
+
+    let outcome = block_on(host.run_section_action_async("toggle_bookmark:a"));
+    assert_eq!(outcome.kind, IntentOutcomeKind::Success);
 }

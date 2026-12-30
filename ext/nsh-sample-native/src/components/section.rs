@@ -75,6 +75,7 @@ pub fn Section(props: SectionProps, cx: Scope<SectionEvent>) -> impl IntoElement
     }
 
     let outcome_message = signal(None::<SharedString>);
+    let pending = signal(false);
 
     let is_loading = {
         let model = model.clone();
@@ -132,6 +133,7 @@ pub fn Section(props: SectionProps, cx: Scope<SectionEvent>) -> impl IntoElement
 
     let rows_app = app.clone();
     let rows_outcome = outcome_message.clone();
+    let rows_pending = pending.clone();
     let model_for_rows = model.clone();
 
     let title = props.title.clone();
@@ -227,6 +229,8 @@ pub fn Section(props: SectionProps, cx: Scope<SectionEvent>) -> impl IntoElement
                                     move || {
                                         let app = app.clone();
                                         let outcome_message = outcome_message.clone();
+                                        let pending = rows_pending.clone();
+                                        let pending_for_disable = rows_pending.clone();
                                         nsh_base::button()
                                             .test_id(&format!(
                                                 "row-action-{}",
@@ -234,6 +238,7 @@ pub fn Section(props: SectionProps, cx: Scope<SectionEvent>) -> impl IntoElement
                                             ))
                                             .px(px(10.0))
                                             .py(px(6.0))
+                                            .disabled(move || pending_for_disable.get())
                                             .child(text(move || {
                                                 SharedString::from(
                                                     row_for_action
@@ -244,13 +249,25 @@ pub fn Section(props: SectionProps, cx: Scope<SectionEvent>) -> impl IntoElement
                                                 )
                                             }))
                                             .on_press(move || {
+                                                if pending.get_untracked() {
+                                                    return;
+                                                }
                                                 if let Some(action_id) =
                                                     row_for_action.get().action_id.clone()
                                                 {
-                                                    let outcome =
-                                                        app.run_section_action(&action_id);
-                                                    outcome_message
-                                                        .set(outcome.message_key.map(SharedString::from));
+                                                    pending.set(true);
+                                                    let app = app.clone();
+                                                    let outcome_message = outcome_message.clone();
+                                                    let pending = pending.clone();
+                                                    spawn(async move {
+                                                        let outcome = app
+                                                            .run_section_action_async(&action_id)
+                                                            .await;
+                                                        outcome_message.set(
+                                                            outcome.message_key.map(SharedString::from),
+                                                        );
+                                                        pending.set(false);
+                                                    });
                                                 }
                                             })
                                     },

@@ -7,6 +7,7 @@
  */
 export {
   ActionNotice,
+  Button,
   DataSlot,
   Field,
   Form,

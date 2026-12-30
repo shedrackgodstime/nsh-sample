@@ -597,6 +597,7 @@ fn text_field(id: &str, kind: FieldKind, value: &str) -> FieldModel {
         id: id.to_string(),
         kind,
         value: FieldValue::Text(value.to_string()),
+        options: Vec::new(),
     }
 }
 
@@ -605,6 +606,7 @@ fn toggle_field(id: &str, on: bool) -> FieldModel {
         id: id.to_string(),
         kind: FieldKind::Toggle,
         value: FieldValue::Bool(on),
+        options: Vec::new(),
     }
 }
 

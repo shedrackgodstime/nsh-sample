@@ -5,6 +5,7 @@
 pub(crate) mod action_notice;
 pub(crate) mod action_runner;
 pub(crate) mod gate;
+mod button;
 mod data_slot;
 mod field;
 mod form;
@@ -27,4 +28,5 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.register::<form::Form>();
     registry.register::<form::FormSubmit>();
     registry.register::<field::Field>();
+    registry.register::<button::Button>();
 }

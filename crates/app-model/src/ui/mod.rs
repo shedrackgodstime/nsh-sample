@@ -786,6 +786,17 @@ pub trait UiHost: Send + Sync {
     /// section model's rows) and return its typed outcome.
     fn run_section_action(&self, action_id: &str) -> IntentOutcome;
 
+    /// Dispatch one generic row intent asynchronously. The
+    /// component owns the pending UI and spawns this future.
+    /// Default wraps the synchronous [`UiHost::run_section_action`].
+    fn run_section_action_async(
+        &self,
+        action_id: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = IntentOutcome> + 'static>> {
+        let outcome = self.run_section_action(action_id);
+        Box::pin(async move { outcome })
+    }
+
     /// Generic form definition for a form id, if known. Field
     /// values are seeded from application state.
     fn form_model(&self, form_id: &str) -> Option<FormModel>;
@@ -835,6 +846,10 @@ pub enum FieldKind {
     Text,
     Password,
     Toggle,
+    /// Fixed-length one-time code (OTP/PIN).
+    Code,
+    /// Single-choice selection from core-owned options.
+    Choice,
 }
 
 /// Generic field value transported between core and hosts.
@@ -850,12 +865,21 @@ impl Default for FieldValue {
     }
 }
 
+/// One option in a generic choice field (core-owned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldOption {
+    pub value: String,
+    pub label: String,
+}
+
 /// One generic form field: identity, kind, and core-owned value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldModel {
     pub id: String,
     pub kind: FieldKind,
     pub value: FieldValue,
+    /// Options for [`FieldKind::Choice`] (empty otherwise).
+    pub options: Vec<FieldOption>,
 }
 
 /// A complete generic form definition for one form id.
